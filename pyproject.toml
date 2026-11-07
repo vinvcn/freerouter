@@ -1,0 +1,8 @@
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+extend-exclude = ["capture", ".venv", ".venv-check"]
+
+[tool.ruff.lint]
+# Default is pyflakes-style checks, which is what this repo needs most.
+select = ["F"]

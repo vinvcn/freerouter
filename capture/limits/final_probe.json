@@ -1,0 +1,46 @@
+{
+  "tpm": [
+    {
+      "label": "TPM-A",
+      "status": 200,
+      "p": 39712,
+      "cached": 0,
+      "c": 8,
+      "first": 3.654,
+      "end": 4.221,
+      "errtext": ""
+    },
+    {
+      "label": "TPM-B",
+      "status": 200,
+      "p": 39712,
+      "cached": 0,
+      "c": 8,
+      "first": 3.366,
+      "end": 3.861,
+      "errtext": ""
+    }
+  ],
+  "cache_unique": [
+    {
+      "label": "CACHE-U1 cold",
+      "status": 200,
+      "p": 1030,
+      "cached": 0,
+      "c": 8,
+      "first": 0.958,
+      "end": 1.283,
+      "errtext": ""
+    },
+    {
+      "label": "CACHE-U2 repeat",
+      "status": 200,
+      "p": 1030,
+      "cached": 1024,
+      "c": 8,
+      "first": 1.033,
+      "end": 1.151,
+      "errtext": ""
+    }
+  ]
+}

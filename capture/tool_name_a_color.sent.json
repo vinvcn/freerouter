@@ -1,0 +1,30 @@
+{
+  "paletteTitle": "Medium Slate Blue",
+  "colors": [
+    {
+      "name": "Medium Slate Blue",
+      "hex": "#7b68ee",
+      "tagline": "Blue so bright it leans purple, named like a sample swatch of roofing slate.",
+      "rgb": {
+        "r": 123,
+        "g": 104,
+        "b": 238
+      },
+      "hsl": {
+        "h": 249,
+        "s": 79.7619,
+        "l": 67.05882
+      },
+      "lab": {
+        "l": 51.28303,
+        "a": 33.83731,
+        "b": -66.47858
+      },
+      "luminance": 76.25976,
+      "luminanceWCAG": 0.20285,
+      "bestContrast": "black",
+      "requestedHex": "#7b68ee",
+      "distance": 0
+    }
+  ]
+}

@@ -1,0 +1,399 @@
+# kimi-k3.1-pro Playground request repro
+
+Reverse-engineered the network interaction of
+`https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground` (with **Tools**
+enabled) and reproduced it from Python.
+
+Read [ANALYSIS.md](ANALYSIS.md) for the full capture: headers, payloads, SSE
+format, the tool-call loop, and the captcha-token experiments.
+
+## OpenAI-compatible wrapper
+
+`nim_openai/` serves the Playground as a local OpenAI-compatible API. It uses
+the Playground tab only to mint one fresh hCaptcha token per upstream call; the
+request itself goes to `buildapi`.
+
+```bash
+python -m nim_openai --backend playground --port 8000
+```
+
+The wrapper finds a Chrome tab matching the Playground URL. If the default
+profile is stuck behind AWS WAF, open the Playground in an incognito window;
+the broker picks the first matching tab that has a loaded hCaptcha widget.
+`/healthz` reports the chosen tab and widget.
+
+OpenAI SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="dummy")
+r = client.chat.completions.create(
+    model="kimi-k3.1-pro",
+    messages=[{"role": "user", "content": "Say OK."}],
+)
+print(r.choices[0].message.content)
+```
+
+Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (stream and
+non-stream), `GET /healthz` (also `/health`), plus `GET /openapi.json`
+(OpenAPI 3.0.3), `GET /docs` (Swagger UI), and `GET /redoc` (ReDoc).
+Streaming includes `reasoning_content` unless `--no-reasoning` is passed.
+Client tools are passed through; the wrapper never executes them.
+
+Interactive docs are at <http://127.0.0.1:8000/docs>. The Swagger UI and ReDoc
+pages load their JS from a CDN; the spec itself is fully local.
+
+Tool calls work with arbitrary schemas:
+
+```python
+tools = [{"type": "function", "function": {
+    "name": "get_weather",
+    "description": "Get the current weather for a city.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"]},
+}}]
+r = client.chat.completions.create(
+    model="kimi-k3.1-pro",
+    messages=[{"role": "user", "content": "Check Paris weather."}],
+    tools=tools,
+    tool_choice="required",
+)
+print(r.choices[0].message.tool_calls)
+```
+
+CDP transport: `auto` uses the browser-harness daemon socket when present,
+otherwise Chrome's `DevToolsActivePort`. Force with `--cdp-transport ws` or
+`--cdp-transport harness`; override the endpoint with `--cdp-ws` or
+`--harness-socket`.
+
+The official NIM backend uses an API key and the public `kimi-k2.6` model:
+
+```bash
+python -m nim_openai --backend nim --nim-api-key "$NVIDIA_API_KEY"
+```
+
+## Use with OpenCode
+
+Register the wrapper as a custom OpenAI-compatible provider in
+`~/.config/opencode/opencode.json` (OpenCode V2 shape):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "nimlocal": {
+      "name": "NVIDIA Playground (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "dummy",
+        "headerTimeout": 600000
+      },
+      "models": {
+        "kimi-k3.1-pro": {
+          "name": "Kimi K3.1 Pro (Playground)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "medium", "high", "max"]
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": false,
+            "maxTokensField": "max_tokens",
+            "streamUsage": true
+          },
+          "settings": { "reasoningEffort": "low" },
+          "limit": { "context": 248576, "output": 65536 }
+        }
+      }
+    }
+  }
+}
+```
+
+Pick `nimlocal/kimi-k3.1-pro` in `/models`, or run it directly:
+
+```bash
+opencode run --model nimlocal/kimi-k3.1-pro "Explain this repo"
+```
+
+Reasoning variants: `nimlocal/kimi-k3.1-pro#low`, `#medium`, `#high`, `#max`
+(forwarded as upstream `reasoning_effort`). Config changes reload automatically.
+
+Verified through OpenCode v2.2.5 on 2026-11-07 against the live Playground:
+
+```
+"Reply with exactly: opencode-ok"                -> opencode-ok
+read tool (README.md)                            -> Read used, correct heading
+parallel read calls (README.md + LIMITS.md)      -> two Read calls in one turn
+write tool (/tmp/opencode/opencode-write-test.txt) -> file contained "write-ok"
+--thinking                                       -> reasoning_content displayed
+all HTTP responses                               -> 49 × 200, no errors
+```
+
+Keep the wrapper and the Playground tab running while OpenCode uses it.
+OpenCode polls `/health` and `/v1/models`; a 503 from `/health` means the tab
+lost its hCaptcha widget and chat calls will fail until it is reloaded.
+
+## Route upstream through Clash Verge (PH 01)
+
+The wrapper can send its upstream NVIDIA calls through a specific Clash node.
+This setup uses a dedicated Clash listener pinned to
+`🇵🇭 Philippines丨01` and a separate Chrome whose entire traffic uses the same
+listener, so the Playground, hCaptcha, and `buildapi` requests share one egress
+IP.
+
+### Clash listener
+
+Add to the profile extension config
+`~/.local/share/io.github.clash-verge-rev.clash-verge-rev/profiles/mYZ1FZ38iupG.yaml`:
+
+```yaml
+listeners:
+  - name: nim-openai-out
+    type: mixed
+    listen: 127.0.0.1
+    port: 17897
+    proxy: "🇵🇭 Philippines丨01"
+```
+
+Mirror the same block into the running `clash-verge.yaml`, then reload:
+
+```bash
+SOCK="$HOME/.local/share/io.github.clash-verge-rev.clash-verge-rev/verge-mihomo.sock"
+curl -s --unix-socket "$SOCK" -X PUT 'http://localhost/configs?force=true' \
+  -H 'content-type: application/json' \
+  -d '{"path":"/home/pc/.local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"}'
+```
+
+`listeners` replaces the listener list from the base profile (currently none).
+The listener is profile-specific, so switching away from this subscription
+disables it. If the subscription renames the PH node, update `proxy:` too.
+Reloading Clash briefly drops active proxy connections.
+
+### Dedicated Chrome
+
+```bash
+python3 scripts/ph_chrome.py start     # launch + open labeled tabs
+python3 scripts/ph_chrome.py status
+python3 scripts/ph_chrome.py stop
+```
+
+It launches a separate Chrome with:
+
+- `--user-data-dir=~/.local/share/nim-openai/chrome-ph-profile`
+- `--remote-debugging-port=9333`
+- `--proxy-server=http://127.0.0.1:17897`
+
+Tabs are labeled:
+
+- `PH-CHROME · NVIDIA token factory · proxy 17897 · 🇵🇭 Philippines丨01`
+- `PH-TOKEN · kimi-k3.1-pro Playground · egress 🇵🇭 PH01`
+
+The browser WebSocket URL is saved to
+`~/.local/share/nim-openai/ph-chrome.ws`. Run `start` before starting the
+wrapper. While the wrapper is attached it owns the browser-level CDP
+connection, so use `status` rather than `start` until the wrapper is stopped.
+
+### Start the wrapper
+
+```bash
+cd /home/pc/projects/intercept_nvidia_nim_web
+WS=$(cat ~/.local/share/nim-openai/ph-chrome.ws)
+python3 -m nim_openai --backend playground --port 8000 \
+  --max-concurrency 2 \
+  --proxy http://127.0.0.1:17897 \
+  --cdp-transport ws --cdp-ws "$WS"
+```
+
+`/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
+the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
+
+Verified live on 2026-11-07:
+
+```
+PH listener exit IP                 -> 61.245.11.7 (PH)
+build.nvidia.com / api.hcaptcha.com -> 🇵🇭 Philippines丨01
+buildapi.ngc.nvidia.com             -> 🇵🇭 Philippines丨01
+chat "ph-proxy-ok"                  -> 200, content ph-proxy-ok
+OpenCode read tool via PH           -> 200, correct heading
+```
+
+The dedicated Chrome is independent of the normal desktop browser. Do not
+close it; `ph_chrome.py start` can reopen it and prints a new WS URL. Restart
+the wrapper with that URL.
+
+Tests:
+
+```bash
+python -m pytest -q
+python scripts/live_smoke.py   # wrapper must be running
+```
+
+The live smoke test was verified with non-stream, stream, a custom tool call,
+and a tool-result round trip.
+
+Verified live on 2026-11-07:
+
+```
+GET /health          -> ok, target 8275…, widget 0tcn…, hcaptcha object
+non-stream "Say OK." -> "OK", usage 89p/34c (26 reasoning), 1.9s
+stream "1 to 5"      -> "1, 2, 3, 4, 5", usage 94p/59c, 4.4s
+tool call            -> get_weather({"city":"Paris"}), finish=tool_calls
+tool result          -> "Paris is currently 21°C with clear skies."
+two concurrent       -> both 200 in ~3.0s
+```
+
+Latency varies with backend scheduling; one non-stream run took 15.8s.
+
+## What the page does
+
+1. Mints a single-use invisible-hCaptcha token (`P1_…`) and puts it in
+   `nv-captcha-token`.
+2. `POST https://buildapi.ngc.nvidia.com/v2/predict/models/qc69jvmznzxy/kimi-k3_1-pro`
+   with an OpenAI-style body (`tools`, `tool_choice: auto`, `stream: true`,
+   `reasoning_effort: low`, `max_tokens: 16384`, `seed: 0`).
+3. Streams SSE: `reasoning_content` → `tool_calls` → `finish_reason=tool_calls`.
+4. Executes `name_a_color` against `https://api.color.pizza/v1/?values=…`,
+   strips `swatchImg`, appends `assistant.tool_calls` + `role=tool`, and sends a
+   second LLM request with a **new** captcha token.
+5. Streams the final `content` (`Medium Slate Blue`) with `finish_reason=stop`.
+
+The public `integrate.api.nvidia.com` route is not used: at capture time it did
+not expose `kimi-k3.1-pro` (only `moonshotai/kimi-k2.6`), and the Playground
+proxy does not accept `nvapi-` keys.
+
+## Quick start
+
+```bash
+pip install requests
+
+# One fresh token per expected LLM call (this prompt needs two).
+export NV_CAPTCHA_TOKENS="P1_xxx,P1_yyy"
+
+python3 kimi_k3_1_pro.py \
+  "Use the name_a_color tool with color_hex #7B68EE, then tell me the color name it returns. Keep the answer short."
+```
+
+Options:
+
+```
+--token P1_…            repeatable; one per LLM call
+--tokens-file FILE      JSON list of tokens or captured request objects
+--reasoning-effort      low|medium|high|max   (default low)
+--max-tokens INT        default 16384
+--seed INT              default 0
+--show-payload          print each request body
+--hide-reasoning        don't echo reasoning_content
+```
+
+`--tokens-file` accepts either `["P1_…", "P1_…"]` or the captured objects with
+`headers["nv-captcha-token"]`.
+
+## Getting a fresh, unused token
+
+Tokens are **single-use**, so copying one from a request the page already sent
+will fail with `Token is invalid`. The page's invisible hCaptcha widget can
+mint a fresh one on demand without sending a request:
+
+```js
+// DevTools console, on the Playground page (window.hcaptcha is defined once
+// the chat mounts).
+const widget = document.querySelector("iframe[data-hcaptcha-widget-id]")
+  .dataset.hcaptchaWidgetId;
+const { response } = await hcaptcha.execute(widget, { async: true });
+copy(response); // P1_…
+```
+
+Run `hcaptcha.execute(...)` once per LLM call. If `window.hcaptcha` is still
+`undefined`, the page is probably still behind the AWS WAF challenge — wait for
+the composer to render and retry.
+
+Alternative without touching the hCaptcha API: arm a one-shot blocker, click
+**Send**, and read the token from the request the page was about to make:
+
+```js
+window.__blocked = null;
+const orig = window.fetch;
+window.fetch = async function (input, init) {
+  const url = typeof input === "string" ? input : input?.url || "";
+  if (url.includes("buildapi.ngc.nvidia.com/v2/predict/models")) {
+    window.fetch = orig;
+    const headers = {};
+    new Headers(init?.headers || {}).forEach((v, k) => (headers[k] = v));
+    window.__blocked = { headers, body: init?.body };
+    return new Response("data: [DONE]\n\n", {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+  return orig.apply(this, arguments);
+};
+// now click Send, then:
+// copy(window.__blocked.headers["nv-captcha-token"])
+```
+
+That fake response leaves the chat UI in an error state, so reload afterwards.
+
+Tokens are short-lived (a 15-minute-old token was rejected) and single-use, so
+run the script right away. Mint two up front if the model is expected to make a
+tool call.
+
+> The captcha is an anti-automation control. This repo is for request analysis
+> and local experimentation; use the official NIM API with an API key for
+> production workloads once the model is published there.
+
+## Validated run
+
+```
+=== LLM request #1 ===
+I'll call name_a_color with #7B68EE then short response.
+--- finish=tool_calls | tokens=425p/70c(reasoning 65) | ttft=945ms | total=3006ms | chunks=71 ---
+
+[tool] name_a_color({"color_hex":"#7B68EE"})
+[tool] -> {"paletteTitle":"Medium Slate Blue","colors":[…]}
+
+=== LLM request #2 ===
+Kimi needs a short answer. "Medium Slate Blue."Medium Slate Blue
+--- finish=stop | tokens=652p/28c(reasoning 18) | ttft=1118ms | total=1644ms | chunks=29 ---
+
+Final answer: Medium Slate Blue
+```
+
+`652p/28c` matches the browser capture exactly, and the script's request #2
+payload compares equal to `capture/request_2.json` (including the compact
+`swatchImg`-stripped tool message).
+
+## Limits and caching
+
+See [LIMITS.md](LIMITS.md). No `429` appeared up to 10 concurrent requests,
+12 requests at 1/s, or ~80k tokens in an 8s burst. Overflow requests are
+delayed, not rejected. The prompt cache is 128-token block granular, and cache
+hits are best-effort across backend replicas.
+
+## Files
+
+```
+kimi_k3_1_pro.py                 repro / tool-loop client
+nim_openai/                      OpenAI-compatible wrapper (Starlette)
+scripts/live_smoke.py            OpenAI SDK smoke test
+scripts/ph_chrome.py             dedicated PH-proxy Chrome / token factory
+tests/                           unit tests
+DESIGN.md                        UML/Mermaid design
+ANALYSIS.md                      full interaction write-up
+LIMITS.md                        RPM, TPM, concurrency and cache probe
+capture/request_1.json           POST #1 body
+capture/request_2.json           POST #2 body (tool-loop follow-up)
+capture/response_1.sse           raw SSE, tool-call turn
+capture/response_2.sse           raw SSE, final answer
+capture/tool_name_a_color.raw.json    raw color.pizza payload
+capture/tool_name_a_color.sent.json   payload after swatchImg stripping
+capture/request_headers.json     headers, token redacted
+capture/limits/                  raw probe results
+```

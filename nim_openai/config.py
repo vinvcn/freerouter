@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+BUILDAPI_URL = (
+    "https://buildapi.ngc.nvidia.com/v2/predict/models/"
+    "qc69jvmznzxy/kimi-k3_1-pro"
+)
+FUNCTION_ID = "b79234a1-64e1-479e-87e7-1c8e3af74262"
+UPSTREAM_MODEL = "moonshotai/kimi-k3.1-pro"
+PAGE_URL_SUBSTR = "build.nvidia.com/moonshotai/kimi-k3_1-pro"
+PAGE_URL = "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground"
+DEFAULT_MAX_TOKENS = 16384
+DEFAULT_REASONING_EFFORT = "low"
+DEFAULT_SEED = 0
+
+
+@dataclass
+class Config:
+    backend: str = "playground"
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+    # playground backend
+    cdp_transport: str = "auto"  # auto | ws | harness
+    cdp_ws: str | None = None
+    harness_socket: str | None = None
+    harness_name: str = "default"
+    chrome_profile: str | None = None
+    page_url_substr: str = PAGE_URL_SUBSTR
+    page_url: str = PAGE_URL
+    buildapi_url: str = BUILDAPI_URL
+    function_id: str = FUNCTION_ID
+    model: str = UPSTREAM_MODEL
+    model_aliases: tuple[str, ...] = (
+        "kimi-k3.1-pro",
+        "moonshotai/kimi-k3.1-pro",
+    )
+    default_max_tokens: int = DEFAULT_MAX_TOKENS
+    default_reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    default_seed: int = DEFAULT_SEED
+
+    # official NIM backend
+    nim_api_key: str | None = None
+    nim_base_url: str = "https://integrate.api.nvidia.com/v1/chat/completions"
+    nim_model: str = "moonshotai/kimi-k2.6"
+
+    # server behavior
+    expose_reasoning: bool = True
+    local_api_key: str | None = None
+    max_concurrency: int = 2
+    proxy: str | None = None
+    connect_timeout: float = 15.0
+    read_timeout: float = 300.0
+    mint_timeout: float = 30.0
+    log_level: str = "INFO"
+
+    def resolved_cdp_ws(self) -> str:
+        if self.cdp_ws:
+            return self.cdp_ws
+        return discover_cdp_ws(self.chrome_profile)
+
+    def resolved_harness_socket(self) -> str:
+        if self.harness_socket:
+            return str(Path(self.harness_socket).expanduser())
+        return discover_harness_socket(self.harness_name)
+
+    def resolved_nim_api_key(self) -> str | None:
+        return self.nim_api_key or os.environ.get("NVIDIA_API_KEY")
+
+
+def discover_harness_socket(name: str = "default") -> str:
+    """Path to the browser-harness daemon socket for this BU_NAME."""
+    base = os.environ.get("BH_RUNTIME_DIR")
+    root = (
+        Path(base).expanduser()
+        if base
+        else Path.home() / ".config" / "browser-harness" / "runtime"
+    )
+    candidates = [root / f"bu-{name}.sock", root / "bu.sock"]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return str(candidates[0])
+
+
+def discover_cdp_ws(profile: str | None = None) -> str:
+    """Read Chrome's DevToolsActivePort and build the browser WebSocket URL.
+
+    Chrome 147+ serves 404 on /json/version for the default profile, so the
+    WebSocket path from DevToolsActivePort is used directly.
+    """
+    candidates: list[Path] = []
+    if profile:
+        candidates.append(Path(profile).expanduser())
+    candidates.extend(
+        [
+            Path.home() / ".config" / "google-chrome",
+            Path.home() / ".config" / "chromium",
+            Path.home() / ".browser-harness" / "chrome-profile",
+        ]
+    )
+
+    for base in candidates:
+        marker = base / "DevToolsActivePort"
+        if not marker.exists():
+            continue
+        lines = marker.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) < 2:
+            continue
+        port = lines[0].strip()
+        path = lines[1].strip()
+        if port and path:
+            return f"ws://127.0.0.1:{port}{path}"
+
+    raise RuntimeError(
+        "Chrome DevToolsActivePort not found. Start Chrome with remote "
+        "debugging, or pass --cdp-ws ws://127.0.0.1:<port>/devtools/browser/<id>."
+    )

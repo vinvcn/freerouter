@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import argparse
+import logging
+
+import uvicorn
+
+from .config import (
+    BUILDAPI_URL,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_REASONING_EFFORT,
+    DEFAULT_SEED,
+    FUNCTION_ID,
+    PAGE_URL,
+    PAGE_URL_SUBSTR,
+    UPSTREAM_MODEL,
+    Config,
+)
+from .server import create_app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nim-openai",
+        description="OpenAI-compatible wrapper for the NVIDIA Playground.",
+    )
+    parser.add_argument("--backend", choices=["playground", "nim"], default="playground")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+
+    g = parser.add_argument_group("playground backend")
+    g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
+    g.add_argument("--cdp-ws", help="Chrome browser WebSocket URL")
+    g.add_argument("--harness-socket", help="browser-harness daemon Unix socket")
+    g.add_argument("--chrome-profile", help="Chrome profile directory with DevToolsActivePort")
+    g.add_argument("--page-url", default=PAGE_URL)
+    g.add_argument("--page-url-substr", default=PAGE_URL_SUBSTR)
+    g.add_argument("--buildapi-url", default=BUILDAPI_URL)
+    g.add_argument("--function-id", default=FUNCTION_ID)
+    g.add_argument("--model", default=UPSTREAM_MODEL)
+    g.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    g.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
+    g.add_argument("--seed", type=int, default=DEFAULT_SEED)
+
+    n = parser.add_argument_group("nim backend")
+    n.add_argument("--nim-api-key", default=None)
+    n.add_argument(
+        "--nim-base-url",
+        default="https://integrate.api.nvidia.com/v1/chat/completions",
+    )
+    n.add_argument("--nim-model", default="moonshotai/kimi-k2.6")
+
+    s = parser.add_argument_group("server")
+    s.add_argument("--no-reasoning", action="store_true")
+    s.add_argument("--local-api-key", default=None)
+    s.add_argument("--max-concurrency", type=int, default=2)
+    s.add_argument(
+        "--proxy",
+        default=None,
+        help=(
+            "HTTP proxy for upstream NVIDIA requests only, e.g. "
+            "http://127.0.0.1:17897"
+        ),
+    )
+    s.add_argument("--connect-timeout", type=float, default=15.0)
+    s.add_argument("--read-timeout", type=float, default=300.0)
+    s.add_argument("--mint-timeout", type=float, default=30.0)
+    s.add_argument("--log-level", default="INFO")
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    cfg = Config(
+        backend=args.backend,
+        host=args.host,
+        port=args.port,
+        cdp_ws=args.cdp_ws,
+        cdp_transport=args.cdp_transport,
+        harness_socket=args.harness_socket,
+        chrome_profile=args.chrome_profile,
+        page_url=args.page_url,
+        page_url_substr=args.page_url_substr,
+        buildapi_url=args.buildapi_url,
+        function_id=args.function_id,
+        model=args.model,
+        default_max_tokens=args.max_tokens,
+        default_reasoning_effort=args.reasoning_effort,
+        default_seed=args.seed,
+        nim_api_key=args.nim_api_key,
+        nim_base_url=args.nim_base_url,
+        nim_model=args.nim_model,
+        expose_reasoning=not args.no_reasoning,
+        local_api_key=args.local_api_key,
+        max_concurrency=args.max_concurrency,
+        proxy=args.proxy,
+        connect_timeout=args.connect_timeout,
+        read_timeout=args.read_timeout,
+        mint_timeout=args.mint_timeout,
+        log_level=args.log_level,
+    )
+
+    app = create_app(cfg)
+    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())
+
+
+if __name__ == "__main__":
+    main()

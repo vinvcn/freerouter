@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from contextlib import asynccontextmanager
+
+from pydantic import ValidationError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+from .adapter import ChatRequest, sse_event, validate_request
+from .backend import Backend, build_backend
+from .config import Config
+from .errors import InvalidRequest, OpenAIError
+from .openapi import build_openapi
+
+
+log = logging.getLogger(__name__)
+
+
+def _status(exc: OpenAIError) -> int:
+    return int(getattr(exc, "status_code_for_response", exc.status_code))
+
+
+def _error_response(exc: OpenAIError, request_id: str) -> JSONResponse:
+    headers = {"x-request-id": request_id}
+    headers.update(exc.headers)
+    return JSONResponse(
+        exc.to_dict(),
+        status_code=_status(exc),
+        headers=headers,
+    )
+
+
+def _check_auth(request: Request) -> None:
+    cfg: Config = request.app.state.cfg
+    if not cfg.local_api_key:
+        return
+    header = request.headers.get("authorization", "")
+    prefix = "Bearer "
+    token = header[len(prefix) :] if header.startswith(prefix) else ""
+    if token != cfg.local_api_key:
+        raise OpenAIError(
+            "invalid local API key",
+            status_code=401,
+            error_type="invalid_request_error",
+            code="invalid_api_key",
+        )
+
+
+async def models_endpoint(request: Request) -> JSONResponse:
+    request_id = f"req-{uuid.uuid4().hex[:12]}"
+    try:
+        _check_auth(request)
+        backend: Backend = request.app.state.backend
+        return JSONResponse(
+            {"object": "list", "data": await backend.models()},
+            headers={"x-request-id": request_id},
+        )
+    except OpenAIError as exc:
+        return _error_response(exc, request_id)
+    except Exception:
+        log.exception("models endpoint failed")
+        exc = OpenAIError("internal server error")
+        return _error_response(exc, request_id)
+
+
+async def health_endpoint(request: Request) -> JSONResponse:
+    backend: Backend = request.app.state.backend
+    cfg: Config = request.app.state.cfg
+    try:
+        health = dict(await backend.health())
+    except Exception as exc:  # noqa: BLE001 - health reports failures
+        health = {"ok": False, "error": str(exc)}
+    health["proxy"] = cfg.proxy or "env"
+    status = 200 if health.get("ok") else 503
+    return JSONResponse(health, status_code=status)
+
+
+async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
+    request_id = f"req-{uuid.uuid4().hex[:12]}"
+    try:
+        _check_auth(request)
+        try:
+            body = await request.json()
+        except json.JSONDecodeError as exc:
+            raise InvalidRequest(f"invalid JSON body: {exc}") from exc
+        if not isinstance(body, dict):
+            raise InvalidRequest("request body must be a JSON object")
+
+        try:
+            req = ChatRequest.model_validate(body)
+        except ValidationError as exc:
+            raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
+        validate_request(req)
+
+        backend: Backend = request.app.state.backend
+        log.info(
+            "chat request %s model=%s stream=%s messages=%d tools=%d",
+            request_id,
+            req.model,
+            req.stream,
+            len(req.messages),
+            len(req.tools or []),
+        )
+
+        if not req.stream:
+            result = await backend.complete(req)
+            return JSONResponse(result, headers={"x-request-id": request_id})
+
+        handle = await backend.open_stream(req)
+
+        async def event_stream():
+            try:
+                async for chunk in handle.chunks():
+                    yield sse_event(chunk)
+                yield "data: [DONE]\n\n"
+            except Exception:
+                # Headers are already sent; close the stream and log.
+                log.exception("stream failed for %s", request_id)
+            finally:
+                await handle.close()
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "x-request-id": request_id,
+                "cache-control": "no-cache",
+                "x-accel-buffering": "no",
+                "connection": "keep-alive",
+            },
+        )
+    except OpenAIError as exc:
+        return _error_response(exc, request_id)
+    except Exception:
+        log.exception("chat endpoint failed for %s", request_id)
+        exc = OpenAIError("internal server error")
+        return _error_response(exc, request_id)
+
+
+async def index_endpoint(request: Request) -> JSONResponse:
+    cfg: Config = request.app.state.cfg
+    return JSONResponse(
+        {
+            "name": "nim-openai",
+            "backend": cfg.backend,
+            "model": cfg.model if cfg.backend == "playground" else cfg.nim_model,
+            "endpoints": [
+                "/v1/models",
+                "/v1/chat/completions",
+                "/healthz",
+                "/health",
+                "/openapi.json",
+                "/docs",
+                "/redoc",
+            ],
+        }
+    )
+
+
+async def openapi_endpoint(request: Request) -> JSONResponse:
+    return JSONResponse(
+        request.app.state.openapi,
+        headers={"cache-control": "no-cache"},
+    )
+
+
+SWAGGER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nim-openai — API docs</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
+  <style>
+    html { box-sizing: border-box; overflow-y: scroll; }
+    *, *::before, *::after { box-sizing: inherit; }
+    body { margin: 0; background: #fafafa; }
+    .topbar { display: none; }
+  </style>
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.ui = SwaggerUIBundle({
+      url: "/openapi.json",
+      dom_id: "#swagger-ui",
+      deepLinking: true,
+      persistAuthorization: true,
+      displayRequestDuration: true,
+      tryItOutEnabled: true,
+      filter: true,
+      presets: [SwaggerUIBundle.presets.apis],
+      layout: "BaseLayout"
+    });
+  </script>
+</body>
+</html>
+"""
+
+REDOC_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nim-openai — API reference</title>
+  <style>body { margin: 0; padding: 0; }</style>
+</head>
+<body>
+  <redoc spec-url="/openapi.json"></redoc>
+  <script src="https://cdn.redoc.ly/redoc/latest/breadcrumb/redoc.standalone.js"></script>
+</body>
+</html>
+"""
+
+
+async def docs_endpoint(request: Request) -> HTMLResponse:
+    return HTMLResponse(SWAGGER_HTML)
+
+
+async def redoc_endpoint(request: Request) -> HTMLResponse:
+    return HTMLResponse(REDOC_HTML)
+
+
+def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
+    if backend is None:
+        backend = build_backend(cfg)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        log.info("backend=%s model=%s", cfg.backend, cfg.model)
+        yield
+        await backend.close()
+
+    app = Starlette(
+        routes=[
+            Route("/", index_endpoint, methods=["GET"]),
+            Route("/v1/models", models_endpoint, methods=["GET"]),
+            Route("/v1/chat/completions", chat_endpoint, methods=["POST"]),
+            Route("/healthz", health_endpoint, methods=["GET"]),
+            Route("/health", health_endpoint, methods=["GET"]),
+            Route("/openapi.json", openapi_endpoint, methods=["GET"]),
+            Route("/docs", docs_endpoint, methods=["GET"]),
+            Route("/redoc", redoc_endpoint, methods=["GET"]),
+        ],
+        lifespan=lifespan,
+    )
+    app.state.cfg = cfg
+    app.state.backend = backend
+    app.state.openapi = build_openapi(cfg)
+    return app

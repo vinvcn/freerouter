@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from nim_openai.config import Config
+from nim_openai.server import create_app
+
+
+class FakeHandle:
+    def __init__(self) -> None:
+        self.closed = False
+        self.usage = {
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5,
+        }
+
+    async def chunks(self):
+        yield {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "kimi-k3.1-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "Hel"},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "kimi-k3.1-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "lo"},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeBackend:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.handle: FakeHandle | None = None
+
+    async def models(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "kimi-k3.1-pro",
+                "object": "model",
+                "created": 0,
+                "owned_by": "moonshotai",
+            }
+        ]
+
+    async def health(self) -> dict[str, Any]:
+        return {"ok": True, "backend": "fake"}
+
+    async def open_stream(self, req):
+        if self.error:
+            raise self.error
+        self.handle = FakeHandle()
+        return self.handle
+
+    async def complete(self, req):
+        return {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1,
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello"},
+                    "finish_reason": "stop",
+                    "logprobs": None,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+            },
+        }
+
+    async def close(self) -> None:
+        pass
+
+
+def make_client(cfg: Config | None = None, backend: FakeBackend | None = None):
+    cfg = cfg or Config()
+    backend = backend or FakeBackend()
+    app = create_app(cfg, backend=backend)
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ), backend
+
+
+@pytest.mark.asyncio
+async def test_models() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.get("/v1/models")
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "kimi-k3.1-pro"
+
+
+@pytest.mark.asyncio
+async def test_non_stream_completion() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "chat.completion"
+    assert body["choices"][0]["message"]["content"] == "Hello"
+    assert response.headers["x-request-id"].startswith("req-")
+
+
+@pytest.mark.asyncio
+async def test_stream_completion() -> None:
+    client, backend = make_client()
+    async with client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        ) as response:
+            text = (await response.aread()).decode()
+    assert response.status_code == 200
+    assert "data: " in text
+    assert text.endswith("data: [DONE]\n\n")
+    assert backend.handle is not None and backend.handle.closed
+
+
+@pytest.mark.asyncio
+async def test_local_api_key() -> None:
+    client, _ = make_client(Config(local_api_key="secret"))
+    async with client:
+        missing = await client.get("/v1/models")
+        ok = await client.get(
+            "/v1/models", headers={"Authorization": "Bearer secret"}
+        )
+    assert missing.status_code == 401
+    assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_invalid_request() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "kimi-k3.1-pro", "messages": []},
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_feature() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"},
+            },
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unsupported_feature"
+
+
+@pytest.mark.asyncio
+async def test_health() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["proxy"] == "env"
+
+
+@pytest.mark.asyncio
+async def test_health_reports_explicit_proxy() -> None:
+    client, _ = make_client(
+        Config(proxy="http://127.0.0.1:17897")
+    )
+    async with client:
+        response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json()["proxy"] == "http://127.0.0.1:17897"

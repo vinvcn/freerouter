@@ -1,0 +1,7 @@
+{
+  "accept": "text/event-stream",
+  "content-type": "application/json",
+  "host": "api.ngc.nvidia.com",
+  "nv-captcha-token": "<redacted>",
+  "nv-function-id": "b79234a1-64e1-479e-87e7-1c8e3af74262"
+}

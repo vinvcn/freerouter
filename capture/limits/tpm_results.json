@@ -1,0 +1,42 @@
+[
+  {
+    "label": "A",
+    "chars": 122124,
+    "status": 200,
+    "first": 2.079,
+    "end": 2.488,
+    "chunks": 9,
+    "usage": {
+      "prompt_tokens": 19911,
+      "completion_tokens": 8,
+      "total_tokens": 19919,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      }
+    },
+    "errtext": ""
+  },
+  {
+    "label": "B",
+    "chars": 122124,
+    "status": 200,
+    "first": 2.203,
+    "end": 2.364,
+    "chunks": 9,
+    "usage": {
+      "prompt_tokens": 19910,
+      "completion_tokens": 8,
+      "total_tokens": 19918,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      }
+    },
+    "errtext": ""
+  }
+]

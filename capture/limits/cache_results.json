@@ -1,0 +1,255 @@
+{
+  "nonce": "qspxsr",
+  "system_long": "Cache probe alpha qspxsr.\nMaintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. ",
+  "system_short": "Cache probe beta qspxsr.\nMaintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. Maintenance is the quiet work that keeps systems usable over time. It requires attention to small signals, respect for inherited knowledge, and responsibility toward people who inherit the consequences of present choices. ",
+  "results": [
+    {
+      "user": "Reply with A.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017279.54,
+      "status": 200,
+      "first": 1.014,
+      "end": 1.149,
+      "chunks": 8,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T1 long/A"
+    },
+    {
+      "user": "Reply with B.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017282.19,
+      "status": 200,
+      "first": 0.908,
+      "end": 1.045,
+      "chunks": 8,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 768
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T2 long/B"
+    },
+    {
+      "user": "Reply with C.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017284.73,
+      "status": 200,
+      "first": 0.836,
+      "end": 0.973,
+      "chunks": 9,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 768
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T3 long/C"
+    },
+    {
+      "user": "Reply with A.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017287.2,
+      "status": 200,
+      "first": 0.914,
+      "end": 1.053,
+      "chunks": 8,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 768
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T4 long/A repeat"
+    },
+    {
+      "user": "Reply with D.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017289.76,
+      "status": 200,
+      "first": 1.723,
+      "end": 1.858,
+      "chunks": 8,
+      "usage": {
+        "prompt_tokens": 398,
+        "completion_tokens": 8,
+        "total_tokens": 406,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T5 short/D"
+    },
+    {
+      "user": "Reply with E.",
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017293.12,
+      "status": 200,
+      "first": 0.912,
+      "end": 1.049,
+      "chunks": 9,
+      "usage": {
+        "prompt_tokens": 398,
+        "completion_tokens": 8,
+        "total_tokens": 406,
+        "prompt_tokens_details": {
+          "cached_tokens": 384
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T6 short/E"
+    },
+    {
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017396.6,
+      "status": 400,
+      "first": 0.676,
+      "end": 0.676,
+      "chunks": 1,
+      "usage": null,
+      "label": "T7 long/A after 60s"
+    },
+    {
+      "max_tokens": 64,
+      "seed": 42,
+      "start": 1794017397.27,
+      "status": 400,
+      "first": 0.58,
+      "end": 0.58,
+      "chunks": 1,
+      "usage": null,
+      "label": "T8 long/A seed42 max64"
+    },
+    {
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017512.45,
+      "status": 200,
+      "first": 1.571,
+      "end": 1.681,
+      "chunks": 8,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "T7 long/A after ~5min"
+    },
+    {
+      "max_tokens": 64,
+      "seed": 42,
+      "start": 1794017514.13,
+      "status": 200,
+      "first": 0.99,
+      "end": 1.291,
+      "chunks": 9,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 20,
+        "total_tokens": 850,
+        "prompt_tokens_details": {
+          "cached_tokens": 768
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 12
+        }
+      },
+      "errtext": "",
+      "label": "T8 long/A seed42 max64"
+    },
+    {
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017515.42,
+      "status": 200,
+      "first": 1.002,
+      "end": 1.506,
+      "chunks": 9,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "W1 new prefix cold"
+    },
+    {
+      "max_tokens": 8,
+      "seed": 0,
+      "start": 1794017576.92,
+      "status": 200,
+      "first": 0.921,
+      "end": 1.032,
+      "chunks": 9,
+      "usage": {
+        "prompt_tokens": 830,
+        "completion_tokens": 8,
+        "total_tokens": 838,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        }
+      },
+      "errtext": "",
+      "label": "W2 new prefix after 60s"
+    }
+  ]
+}

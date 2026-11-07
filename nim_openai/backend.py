@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import random
+from collections.abc import AsyncIterator, Callable
+from typing import Any, Protocol
+
+from .adapter import (
+    ChatRequest,
+    aggregate_chunks,
+    build_upstream_payload,
+    make_usage_chunk,
+    normalize_chunk,
+    wants_usage,
+)
+from .cdp import CDPClient, CDPTransport
+from .config import Config
+from .errors import UpstreamHTTPError
+from .harness_cdp import HarnessCDPClient
+from .sse import iter_sse_json
+from .tokens import TokenBroker
+from .upstream import UpstreamClient
+
+
+log = logging.getLogger(__name__)
+
+
+class StreamHandle:
+    """One open upstream SSE stream plus the resource it holds."""
+
+    def __init__(
+        self,
+        context_manager: Any,
+        response: Any,
+        *,
+        include_usage: bool,
+        expose_reasoning: bool,
+        model: str,
+        release: Callable[[], None] | None = None,
+    ) -> None:
+        self._cm = context_manager
+        self._response = response
+        self._include_usage = include_usage
+        self._expose_reasoning = expose_reasoning
+        self._model = model
+        self._release = release
+        self._closed = False
+        self.usage: dict[str, Any] | None = None
+        self.meta: dict[str, Any] = {}
+
+    async def chunks(self) -> AsyncIterator[dict[str, Any]]:
+        try:
+            async for chunk in iter_sse_json(self._response):
+                for key in ("id", "created", "model"):
+                    if chunk.get(key) is not None:
+                        self.meta[key] = chunk[key]
+                if chunk.get("usage"):
+                    self.usage = chunk["usage"]
+
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+
+                yield normalize_chunk(
+                    chunk,
+                    expose_reasoning=self._expose_reasoning,
+                )
+
+            if self._include_usage and self.usage:
+                meta = dict(self.meta)
+                meta.setdefault("model", self._model)
+                yield make_usage_chunk(meta, self.usage)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._cm.__aexit__(None, None, None)
+        finally:
+            if self._release is not None:
+                self._release()
+                self._release = None
+
+
+class Backend(Protocol):
+    async def models(self) -> list[dict[str, Any]]: ...
+    async def health(self) -> dict[str, Any]: ...
+    async def open_stream(self, req: ChatRequest) -> StreamHandle: ...
+    async def complete(self, req: ChatRequest) -> dict[str, Any]: ...
+    async def close(self) -> None: ...
+
+
+class PlaygroundBackend:
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        broker: TokenBroker,
+        upstream: UpstreamClient,
+    ) -> None:
+        self.cfg = cfg
+        self.broker = broker
+        self.upstream = upstream
+        self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
+
+    async def models(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": alias,
+                "object": "model",
+                "created": 0,
+                "owned_by": "moonshotai",
+            }
+            for alias in self.cfg.model_aliases
+        ]
+
+    async def health(self) -> dict[str, Any]:
+        result = await self.broker.health()
+        result.update(
+            {
+                "backend": "playground",
+                "model": self.cfg.model,
+                "aliases": list(self.cfg.model_aliases),
+            }
+        )
+        return result
+
+    async def open_stream(self, req: ChatRequest) -> StreamHandle:
+        payload = build_upstream_payload(req, self.cfg)
+        include_usage = wants_usage(req)
+
+        await self._semaphore.acquire()
+        try:
+            last_error: Exception | None = None
+            for attempt in range(4):
+                lease = await self.broker.acquire()
+                try:
+                    cm = self.upstream.open_stream(payload, token=lease.value)
+                    response = await cm.__aenter__()
+                except UpstreamHTTPError as exc:
+                    last_error = exc
+                    if exc.is_token_error() and attempt == 0:
+                        log.warning("captcha token rejected; minting another")
+                        continue
+                    if not exc.is_capacity_error() or attempt == 2:
+                        raise
+                    delay = random.uniform(0, (2.0, 6.0, 15.0)[attempt])
+                    log.warning(
+                        "upstream capacity error (HTTP %d); retry %d in %.1fs",
+                        exc.upstream_status,
+                        attempt + 1,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                else:
+                    return StreamHandle(
+                        cm,
+                        response,
+                        include_usage=include_usage,
+                        expose_reasoning=self.cfg.expose_reasoning,
+                        model=req.model,
+                        release=self._semaphore.release,
+                    )
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("unreachable")
+        except BaseException:
+            self._semaphore.release()
+            raise
+
+    async def complete(self, req: ChatRequest) -> dict[str, Any]:
+        handle = await self.open_stream(req)
+        chunks: list[dict[str, Any]] = []
+        async for chunk in handle.chunks():
+            chunks.append(chunk)
+        return aggregate_chunks(
+            chunks,
+            usage=handle.usage,
+            req=req,
+            expose_reasoning=self.cfg.expose_reasoning,
+        )
+
+    async def close(self) -> None:
+        await self.broker.close()
+        await self.upstream.close()
+
+
+class NimBackend:
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        upstream: UpstreamClient,
+        api_key: str,
+    ) -> None:
+        self.cfg = cfg
+        self.upstream = upstream
+        self.api_key = api_key
+
+    async def models(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": self.cfg.nim_model,
+                "object": "model",
+                "created": 0,
+                "owned_by": "moonshotai",
+            }
+        ]
+
+    async def health(self) -> dict[str, Any]:
+        return {
+            "ok": bool(self.api_key),
+            "backend": "nim",
+            "model": self.cfg.nim_model,
+        }
+
+    async def open_stream(self, req: ChatRequest) -> StreamHandle:
+        payload = build_upstream_payload(
+            req,
+            self.cfg,
+            model_override=self.cfg.nim_model,
+        )
+        cm = self.upstream.open_stream(
+            payload,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+        )
+        response = await cm.__aenter__()
+        return StreamHandle(
+            cm,
+            response,
+            include_usage=wants_usage(req),
+            expose_reasoning=self.cfg.expose_reasoning,
+            model=req.model,
+        )
+
+    async def complete(self, req: ChatRequest) -> dict[str, Any]:
+        handle = await self.open_stream(req)
+        chunks: list[dict[str, Any]] = []
+        async for chunk in handle.chunks():
+            chunks.append(chunk)
+        return aggregate_chunks(
+            chunks,
+            usage=handle.usage,
+            req=req,
+            expose_reasoning=self.cfg.expose_reasoning,
+        )
+
+    async def close(self) -> None:
+        await self.upstream.close()
+
+
+def build_cdp_transport(cfg: Config) -> CDPTransport:
+    if cfg.cdp_transport == "harness":
+        return HarnessCDPClient(
+            cfg.resolved_harness_socket(),
+            timeout=cfg.connect_timeout,
+        )
+    if cfg.cdp_transport == "ws":
+        return CDPClient(cfg.resolved_cdp_ws(), timeout=cfg.connect_timeout)
+    if cfg.cdp_ws:
+        return CDPClient(cfg.cdp_ws, timeout=cfg.connect_timeout)
+
+    harness_socket = cfg.resolved_harness_socket()
+    if os.path.exists(harness_socket):
+        log.info("using browser-harness CDP at %s", harness_socket)
+        return HarnessCDPClient(harness_socket, timeout=cfg.connect_timeout)
+    return CDPClient(cfg.resolved_cdp_ws(), timeout=cfg.connect_timeout)
+
+
+def build_backend(cfg: Config) -> Backend:
+    if cfg.backend == "playground":
+        cdp = build_cdp_transport(cfg)
+        broker = TokenBroker(
+            cdp,
+            page_url_substr=cfg.page_url_substr,
+            page_url=cfg.page_url,
+            mint_timeout=cfg.mint_timeout,
+        )
+        upstream = UpstreamClient(
+            cfg.buildapi_url,
+            function_id=cfg.function_id,
+            connect_timeout=cfg.connect_timeout,
+            read_timeout=cfg.read_timeout,
+            proxy=cfg.proxy,
+        )
+        return PlaygroundBackend(cfg, broker=broker, upstream=upstream)
+
+    if cfg.backend == "nim":
+        api_key = cfg.resolved_nim_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "NIM backend requires --nim-api-key or NVIDIA_API_KEY"
+            )
+        upstream = UpstreamClient(
+            cfg.nim_base_url,
+            function_id=None,
+            connect_timeout=cfg.connect_timeout,
+            read_timeout=cfg.read_timeout,
+            proxy=cfg.proxy,
+        )
+        return NimBackend(cfg, upstream=upstream, api_key=api_key)
+
+    raise RuntimeError(f"unknown backend: {cfg.backend!r}")

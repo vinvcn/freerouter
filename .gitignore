@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.venv-check/
+.venv*
+venv/
+
+# Runtime state
+*.log
+*.pid
+*.ws
+*.sock
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
