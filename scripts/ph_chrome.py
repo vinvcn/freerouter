@@ -59,6 +59,7 @@ NODE_LABEL = "🇵🇭 Philippines丨01"
 TAB_LABEL = "PH-TOKEN · kimi-k3.1-pro Playground · egress 🇵🇭 PH01"
 WS_FILE = DATA_DIR / "ph-chrome.ws"
 STATE_FILE = DATA_DIR / "ph-chrome.json"
+PID_FILE = DATA_DIR / "ph-chrome.pid"
 LOG_FILE = DATA_DIR / "chrome-ph.log"
 
 
@@ -141,6 +142,7 @@ def launch_chrome() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     marker = PROFILE_DIR / "DevToolsActivePort"
     marker.unlink(missing_ok=True)
+    PID_FILE.unlink(missing_ok=True)
 
     env = os.environ.copy()
     env.setdefault("DISPLAY", ":0")
@@ -157,7 +159,7 @@ def launch_chrome() -> None:
         "about:blank",
     ]
     with LOG_FILE.open("ab") as log:
-        subprocess.Popen(
+        process = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=log,
@@ -165,6 +167,9 @@ def launch_chrome() -> None:
             start_new_session=True,
             env=env,
         )
+    # The launcher may be a short-lived systemd service; the main Chrome
+    # process is the child to keep in the cgroup and later signal on stop.
+    PID_FILE.write_text(f"{process.pid}\n", encoding="utf-8")
 
 
 async def ensure_tabs(ws_url: str) -> dict[str, object]:
@@ -291,7 +296,14 @@ def cmd_start() -> None:
     if not pids:
         print(f"launching Chrome with proxy {PROXY_URL} ...")
         launch_chrome()
-    ws_url = wait_for_ws()
+    else:
+        # Adopt an already-running Chrome when migrating to systemd.
+        PID_FILE.write_text(f"{pids[0]}\n", encoding="utf-8")
+    try:
+        ws_url = wait_for_ws()
+    except Exception:
+        PID_FILE.unlink(missing_ok=True)
+        raise
     print(f"DevTools: {ws_url}")
     try:
         info = asyncio.run(ensure_tabs(ws_url))
@@ -359,6 +371,7 @@ def cmd_stop() -> None:
         print(f"stopped: {pids}")
     WS_FILE.unlink(missing_ok=True)
     STATE_FILE.unlink(missing_ok=True)
+    PID_FILE.unlink(missing_ok=True)
 
 
 def main() -> None:

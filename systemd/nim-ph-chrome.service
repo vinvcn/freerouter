@@ -1,0 +1,25 @@
+[Unit]
+Description=NVIDIA Playground token factory Chrome (PH proxy)
+After=graphical-session.target network-online.target
+Before=nim-openai.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+Environment=NIM_PH_PROXY=http://127.0.0.1:17897
+Environment=NIM_PH_CHROME_PORT=9333
+ExecStart=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py start
+ExecStop=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py stop
+TimeoutStartSec=120
+TimeoutStopSec=20
+# Chrome lives outside this one-shot's lifecycle; nim-stack.sh handles
+# manual recovery. Restart=on-failure still retries a failed login-time
+# start (e.g. Clash listener not ready yet).
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
