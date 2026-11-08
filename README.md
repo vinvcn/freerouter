@@ -229,40 +229,69 @@ python3 -m nim_openai --backend playground --port 8000 \
 `/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
 the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
-### systemd user units (autostart on graphical login)
+### systemd user units (multi-instance, autostart on graphical login)
 
-Two units live in `systemd/` (source of truth) and are installed to
-`~/.config/systemd/user/` by `scripts/nim-systemd.sh`:
+Each instance = one model + one proxy node, with its own headed Chrome
+(profile, CDP port, tab label), wrapper port, Clash listener, and runtime
+directory `~/.local/share/nim-openai/instances/<name>/`.
+
+Template units live in `systemd/` (source of truth) and are installed to
+`~/.config/systemd/user/` by `scripts/nim-systemd.sh`. Per-instance config
+lives in `~/.local/share/nim-openai/instances/<name>/env`:
+
+| Var | Meaning |
+|---|---|
+| `NIM_INSTANCE` | instance name, `<model>-<proxy-node>` |
+| `NIM_PORT` | wrapper listen port (`8000`, `8001`, …) |
+| `NIM_PH_CHROME_PORT` | Chrome CDP port (`9333`, `9334`, …) |
+| `NIM_PH_PROXY` | proxy URL for this instance's Chrome and wrapper |
+| `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
+| `NIM_TAB_LABEL` | Playground tab title |
+| `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
+
+Current instances:
+
+| Instance | Wrapper | Chrome CDP | Proxy listener |
+|---|---:|---:|---|
+| `kimi-k3.1-pro-ph01` | `8000` | `9333` | `17897` → 🇵🇭 Philippines丨01 |
+| `kimi-k3.1-pro-vietnam01` | `8001` | `9334` | `17898` → 🇻🇳 Vietnam丨01 |
 
 | Unit | Type | Role |
 |---|---|---|
-| `nim-ph-chrome.service` | `oneshot` + `RemainAfterExit=yes` | Launches Chrome (PH proxy) and validates hCaptcha readiness; `ExecStop` runs `ph_chrome.py stop`. Failed start retried after 10s. |
-| `nim-openai.service` | `simple` | Starts the wrapper once Chrome's WS file exists. `Restart=on-failure`. |
+| `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
+| `nim-openai@<name>.service` | `simple` | Starts the wrapper once this instance's WS file exists. `Restart=on-failure`. |
 
 Both are enabled under `graphical-session.target.wants`, so the stack starts
-after **graphical login** (Chrome needs an X11 session; this is not headless
-boot autostart). Account has `Linger=yes`.
+after **graphical login** (Chrome is headed; this is not headless boot
+autostart). Account has `Linger=yes`.
 
 ```bash
-scripts/nim-systemd.sh           # idempotent: install/enable units + restart
-systemctl --user status nim-openai.service nim-ph-chrome.service
+scripts/nim-systemd.sh                          # idempotent: install/enable + restart all instances
+scripts/nim-systemd.sh                          # safe to re-run after editing units or envs
+systemctl --user status 'nim-openai@*' 'nim-ph-chrome@*'
 ```
 
-`nim-stack.sh` detects the installed units and delegates to `systemctl`
-instead of its legacy pgrep/nohup flow, so manual stops no longer fight
-auto-restart. `restart` restarts only the wrapper by default; set
-`NIM_RESTART_CHROME=1` to restart Chrome too. Use
-`journalctl --user -u nim-ph-chrome.service` for the Chrome launcher logs;
-the wrapper's own log is `~/.local/share/nim-openai/wrapper.log` (its
-`StandardOutput/Error=append:` target).
+`nim-stack.sh` takes `--instance NAME` (default `kimi-k3.1-pro-ph01`) and
+delegates to `systemctl` instead of its legacy pgrep/nohup flow:
 
-Verified 2026-11-08: units enabled, both `active`, wrapper served
-`systemd-ok` via `buildapi.ngc.nvidia.com` with HTTP 200, single Chrome
-instance, single PH-TOKEN tab.
+```bash
+scripts/nim-stack.sh status
+scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 status
+scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 restart
+```
 
-`check.sh` also runs `systemd-analyze --user verify` on both units (this
-catches ordering cycles and bad `Type=` values) and fails if the installed
-unit files drift from the repo copies.
+`restart` restarts only the wrapper by default; set `NIM_RESTART_CHROME=1`
+to restart Chrome too. Chrome launcher logs: `journalctl --user -u
+'nim-ph-chrome@*'`; wrapper logs:
+`~/.local/share/nim-openai/instances/<name>/wrapper.log`.
+
+Verified 2026-11-08: both instances active; per-instance hCaptcha chains
+split across PH/VN nodes in Clash connections; chat smoke passed on both
+ports (`ph01-ok`, `vietnam01-ok`); stopping `vietnam01` left `ph01`
+healthy.
+
+`check.sh` also runs `systemd-analyze --user verify` on the templates and
+fails if the installed unit files drift from the repo copies.
 
 Verified live on 2026-11-07:
 
@@ -432,9 +461,10 @@ hits are best-effort across backend replicas.
 kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
 scripts/live_smoke.py            OpenAI SDK smoke test
-scripts/nim-stack.sh             one-command Chrome + wrapper management
-scripts/nim-systemd.sh           install/enable the two systemd user units
-scripts/ph_chrome.py             dedicated PH-proxy Chrome / token factory
+scripts/nim-stack.sh             per-instance Chrome + wrapper management
+scripts/nim-systemd.sh           install/enable systemd template units
+scripts/ph_chrome.py             per-instance Chrome launcher / token factory
+systemd/                         systemd template units (source of truth)
 systemd/                         systemd user units (source of truth)
 tests/                           unit tests
 DESIGN.md                        UML/Mermaid design
