@@ -229,6 +229,41 @@ python3 -m nim_openai --backend playground --port 8000 \
 `/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
 the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
+### systemd user units (autostart on graphical login)
+
+Two units live in `systemd/` (source of truth) and are installed to
+`~/.config/systemd/user/` by `scripts/nim-systemd.sh`:
+
+| Unit | Type | Role |
+|---|---|---|
+| `nim-ph-chrome.service` | `oneshot` + `RemainAfterExit=yes` | Launches Chrome (PH proxy) and validates hCaptcha readiness; `ExecStop` runs `ph_chrome.py stop`. Failed start retried after 10s. |
+| `nim-openai.service` | `simple` | Starts the wrapper once Chrome's WS file exists. `Restart=on-failure`. |
+
+Both are enabled under `graphical-session.target.wants`, so the stack starts
+after **graphical login** (Chrome needs an X11 session; this is not headless
+boot autostart). Account has `Linger=yes`.
+
+```bash
+scripts/nim-systemd.sh           # idempotent: install/enable units + restart
+systemctl --user status nim-openai.service nim-ph-chrome.service
+```
+
+`nim-stack.sh` detects the installed units and delegates to `systemctl`
+instead of its legacy pgrep/nohup flow, so manual stops no longer fight
+auto-restart. `restart` restarts only the wrapper by default; set
+`NIM_RESTART_CHROME=1` to restart Chrome too. Use
+`journalctl --user -u nim-ph-chrome.service` for the Chrome launcher logs;
+the wrapper's own log is `~/.local/share/nim-openai/wrapper.log` (its
+`StandardOutput/Error=append:` target).
+
+Verified 2026-11-08: units enabled, both `active`, wrapper served
+`systemd-ok` via `buildapi.ngc.nvidia.com` with HTTP 200, single Chrome
+instance, single PH-TOKEN tab.
+
+`check.sh` also runs `systemd-analyze --user verify` on both units (this
+catches ordering cycles and bad `Type=` values) and fails if the installed
+unit files drift from the repo copies.
+
 Verified live on 2026-11-07:
 
 ```
@@ -398,7 +433,9 @@ kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             one-command Chrome + wrapper management
+scripts/nim-systemd.sh           install/enable the two systemd user units
 scripts/ph_chrome.py             dedicated PH-proxy Chrome / token factory
+systemd/                         systemd user units (source of truth)
 tests/                           unit tests
 DESIGN.md                        UML/Mermaid design
 ANALYSIS.md                      full interaction write-up
