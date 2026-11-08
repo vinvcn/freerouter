@@ -278,6 +278,7 @@ delegates to `systemctl` instead of its legacy pgrep/nohup flow:
 scripts/nim-stack.sh status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 restart
+scripts/nim-stack.sh list   # one line per instance: port, proxy, unit states, health
 ```
 
 `restart` restarts only the wrapper by default; set `NIM_RESTART_CHROME=1`

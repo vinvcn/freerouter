@@ -154,13 +154,35 @@ status() {
   fi
 }
 
+list_instances() {
+  printf "%-26s %-6s %-26s %-9s %-9s %s\n" \
+    "INSTANCE" "PORT" "PROXY" "CHROME" "WRAPPER" "HEALTH"
+  local env_file name port proxy chrome_st wrapper_st health
+  for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+    [ -f "$env_file" ] || continue
+    name=$(basename "$(dirname "$env_file")")
+    port=$(grep -E '^NIM_PORT=' "$env_file" | tail -1 | cut -d= -f2-)
+    proxy=$(grep -E '^NIM_PH_PROXY=' "$env_file" | tail -1 | cut -d= -f2-)
+    chrome_st=$(systemctl --user is-active "nim-ph-chrome@${name}.service" 2>/dev/null || echo "-")
+    wrapper_st=$(systemctl --user is-active "nim-openai@${name}.service" 2>/dev/null || echo "-")
+    if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:${port}/health" 2>/dev/null; then
+      health="ok"
+    else
+      health="unreachable"
+    fi
+    printf "%-26s %-6s %-26s %-9s %-9s %s\n" \
+      "$name" "${port:-?}" "${proxy:-?}" "$chrome_st" "$wrapper_st" "$health"
+  done
+}
+
 if systemd_units_installed; then
   case "$CMD" in
     start) start_systemd ;;
     stop) stop_all_systemd; echo "stopped (chrome left unless NIM_STOP_CHROME=1)" ;;
     restart) restart_systemd ;;
     status) status ;;
-    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status}" >&2; exit 2 ;;
+    list) list_instances ;;
+    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status|list}" >&2; exit 2 ;;
   esac
 else
   case "$CMD" in
@@ -168,6 +190,7 @@ else
     stop) stop_wrapper_legacy; echo "wrapper: stopped"; if [ "${NIM_STOP_CHROME:-0}" = "1" ]; then python3 scripts/ph_chrome.py stop; else echo "chrome: left running"; fi ;;
     restart) stop_wrapper_legacy; start_legacy ;;
     status) status ;;
-    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status}" >&2; exit 2 ;;
+    list) list_instances ;;
+    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status|list}" >&2; exit 2 ;;
   esac
 fi
