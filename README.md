@@ -191,10 +191,9 @@ It launches a separate Chrome with:
 - `--remote-debugging-port=9333`
 - `--proxy-server=http://127.0.0.1:17897`
 
-Tabs are labeled:
-
-- `PH-CHROME · NVIDIA token factory · proxy 17897 · 🇵🇭 Philippines丨01`
-- `PH-TOKEN · kimi-k3.1-pro Playground · egress 🇵🇭 PH01`
+The one tab is labeled `PH-TOKEN · kimi-k3.1-pro Playground · egress
+🇵🇭 PH01`. `start` also closes leftover blank tabs and an older
+"PH-CHROME" landing tab created by earlier layouts.
 
 The browser WebSocket URL is saved to
 `~/.local/share/nim-openai/ph-chrome.ws`. Run `start` before starting the
@@ -202,6 +201,21 @@ wrapper. While the wrapper is attached it owns the browser-level CDP
 connection, so use `status` rather than `start` until the wrapper is stopped.
 
 ### Start the wrapper
+
+One script manages both processes. It stops the wrapper first (only the
+wrapper must not hold the CDP connection), starts Chrome, then starts the
+wrapper and waits for `/health`:
+
+```bash
+scripts/nim-stack.sh start      # idempotent: no-op when already running
+scripts/nim-stack.sh status
+scripts/nim-stack.sh stop       # Chrome stays; set NIM_STOP_CHROME=1 to stop it too
+scripts/nim-stack.sh restart
+```
+
+Wrapper log: `~/.local/share/nim-openai/wrapper.log`.
+
+Manual equivalent:
 
 ```bash
 cd /home/pc/projects/intercept_nvidia_nim_web
@@ -232,8 +246,8 @@ the wrapper with that URL.
 Tests:
 
 ```bash
-python -m pytest -q
-python scripts/live_smoke.py   # wrapper must be running
+./scripts/check.sh              # ruff + pytest
+python scripts/live_smoke.py    # wrapper must be running
 ```
 
 The live smoke test was verified with non-stream, stream, a custom tool call,
@@ -383,6 +397,7 @@ hits are best-effort across backend replicas.
 kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
 scripts/live_smoke.py            OpenAI SDK smoke test
+scripts/nim-stack.sh             one-command Chrome + wrapper management
 scripts/ph_chrome.py             dedicated PH-proxy Chrome / token factory
 tests/                           unit tests
 DESIGN.md                        UML/Mermaid design

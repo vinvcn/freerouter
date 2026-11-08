@@ -60,37 +60,6 @@ TAB_LABEL = "PH-TOKEN · kimi-k3.1-pro Playground · egress 🇵🇭 PH01"
 WS_FILE = DATA_DIR / "ph-chrome.ws"
 STATE_FILE = DATA_DIR / "ph-chrome.json"
 LOG_FILE = DATA_DIR / "chrome-ph.log"
-LANDING_FILE = DATA_DIR / "ph-chrome-landing.html"
-
-
-def landing_html() -> str:
-    return f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>PH-CHROME · NVIDIA token factory · proxy 17897 · {NODE_LABEL}</title>
-<style>
-  body {{ font: 16px/1.6 system-ui, sans-serif; margin: 48px; color: #17202a; }}
-  code {{ background: #f2f3f4; padding: 2px 6px; border-radius: 4px; }}
-  .box {{ max-width: 860px; border: 1px solid #d5d8dc; border-radius: 10px; padding: 28px; }}
-  .warn {{ color: #b03a2e; font-weight: 600; }}
-</style>
-</head>
-<body>
-<div class="box">
-  <h1>PH-CHROME — NVIDIA token factory</h1>
-  <p><b>用途：</b>只为本机的 <code>nim_openai</code> wrapper 生成 NVIDIA Playground 的 hCaptcha token，不用于日常浏览。</p>
-  <p><b>固定代理：</b><code>{PROXY_URL}</code>（Clash Verge 专用 listener，强制分流）</p>
-  <p><b>出口节点：</b>{NODE_LABEL}</p>
-  <p><b>Playground：</b><code>{PLAYGROUND_URL}</code></p>
-  <p><b>Wrapper：</b><code>http://127.0.0.1:8000/v1</code></p>
-  <p class="warn">不要关闭这个 Chrome，也不要关闭标记为 PH-TOKEN 的 Playground 标签；wrapper 依赖它。</p>
-  <p>本标签页只做说明。实际 token 工厂是另一个标签页：<br>
-     <code>{TAB_LABEL}</code></p>
-</div>
-</body>
-</html>
-"""
 
 
 def run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
@@ -170,7 +139,6 @@ def check_proxy_listener() -> None:
 
 def launch_chrome() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    LANDING_FILE.write_text(landing_html(), encoding="utf-8")
     marker = PROFILE_DIR / "DevToolsActivePort"
     marker.unlink(missing_ok=True)
 
@@ -203,22 +171,6 @@ async def ensure_tabs(ws_url: str) -> dict[str, object]:
     cdp = CDPClient(ws_url, timeout=20)
     await cdp.connect()
     try:
-        targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
-        landing = next(
-            (
-                t
-                for t in targets
-                if t.get("type") == "page"
-                and "ph-chrome-landing.html" in (t.get("url") or "")
-            ),
-            None,
-        )
-        if landing is None:
-            await cdp.send(
-                "Target.createTarget",
-                {"url": LANDING_FILE.as_uri(), "background": False},
-            )
-
         targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
         page = next(
             (
@@ -297,12 +249,16 @@ async def ensure_tabs(ws_url: str) -> dict[str, object]:
             timeout=10,
         )
 
-        # Keep the window unambiguous: close leftover blank tabs.
+        # Keep the window unambiguous: close blank tabs and the old landing tab.
         targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
         for target in targets:
+            url = target.get("url") or ""
             if (
                 target.get("type") == "page"
-                and target.get("url") == "about:blank"
+                and (
+                    url == "about:blank"
+                    or "ph-chrome-landing.html" in url
+                )
                 and target.get("targetId") != page["targetId"]
             ):
                 try:
