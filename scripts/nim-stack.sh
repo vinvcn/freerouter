@@ -1,30 +1,55 @@
 #!/usr/bin/env bash
-# Manage the PH Chrome + nim_openai wrapper stack as one unit.
+# Manage one instance (own Chrome + wrapper + proxy) of the nim_openai stack.
 #
-# Delegates to systemd user units when they are installed/enabled
+# Delegates to systemd user template units when installed
 # (scripts/nim-systemd.sh), so manual stops do not fight auto-restart.
 # Falls back to the legacy pgrep/nohup flow otherwise.
 #
 # Usage:
-#   scripts/nim-stack.sh start     # Chrome (if needed) + wrapper, waits for /health
-#   scripts/nim-stack.sh status
-#   scripts/nim-stack.sh stop      # stops the wrapper; Chrome stays unless NIM_STOP_CHROME=1
-#   scripts/nim-stack.sh restart
+#   scripts/nim-stack.sh [--instance NAME] start    # Chrome + wrapper, waits for /health
+#   scripts/nim-stack.sh [--instance NAME] status
+#   scripts/nim-stack.sh [--instance NAME] stop     # wrapper only unless NIM_STOP_CHROME=1
+#   scripts/nim-stack.sh [--instance NAME] restart  # wrapper only unless NIM_RESTART_CHROME=1
 #
-# Wrapper log: ~/.local/share/nim-openai/wrapper.log (systemd appends via journal)
+# Default instance: kimi-k3.1-pro-ph01 (port 8000).
+# Wrapper log: ~/.local/share/nim-openai/instances/<name>/wrapper.log
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA_DIR="$HOME/.local/share/nim-openai"
-LOG_FILE="$DATA_DIR/wrapper.log"
-WS_FILE="$DATA_DIR/ph-chrome.ws"
-CHROME_UNIT="nim-ph-chrome.service"
-WRAPPER_UNIT="nim-openai.service"
-PORT="${NIM_PORT:-8000}"
-PROXY="${NIM_PROXY:-http://127.0.0.1:17897}"
+# Parse --instance before everything else.
+INSTANCE="${NIM_INSTANCE:-kimi-k3.1-pro-ph01}"
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --instance)
+      INSTANCE="$2"
+      shift 2
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+CMD="${ARGS[0]:-}"
 # Bracket trick: the pattern text never matches itself (plain "python3" absent).
 WRAPPER_PAT='[p]ython3 -m nim_openai --backend playground'
+INSTANCE_DIR="$HOME/.local/share/nim-openai/instances/${INSTANCE}"
+LOG_FILE="$INSTANCE_DIR/wrapper.log"
+WS_FILE="$INSTANCE_DIR/ph-chrome.ws"
+# Port/proxy come from the instance env file; fall back to main defaults.
+INSTANCE_ENV="$INSTANCE_DIR/env"
+PORT=""
+PROXY=""
+if [ -f "$INSTANCE_ENV" ]; then
+  PORT=$(grep -E '^NIM_PORT=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
+  PROXY=$(grep -E '^NIM_PH_PROXY=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
+fi
+PORT="${PORT:-8000}"
+PROXY="${PROXY:-http://127.0.0.1:17897}"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
+CHROME_UNIT="nim-ph-chrome@${INSTANCE}.service"
+WRAPPER_UNIT="nim-openai@${INSTANCE}.service"
 
 systemd_units_installed() {
   systemctl --user cat "$WRAPPER_UNIT" >/dev/null 2>&1
@@ -112,40 +137,37 @@ restart_systemd() {
 }
 
 status() {
-  echo "systemd units:"
-  systemctl --user is-enabled "$CHROME_UNIT" 2>/dev/null && echo "  $CHROME_UNIT"
-  systemctl --user is-active "$WRAPPER_UNIT" 2>/dev/null || true
-  local pids
+  echo "instance: $INSTANCE"
   if systemd_units_installed; then
-    echo "  wrapper: $(systemctl --user is-active "$WRAPPER_UNIT" 2>/dev/null || echo unknown)"
     echo "  chrome:  $(systemctl --user is-active "$CHROME_UNIT" 2>/dev/null || echo unknown)"
+    echo "  wrapper: $(systemctl --user is-active "$WRAPPER_UNIT" 2>/dev/null || echo unknown)"
   else
+    local pids
     pids=$(wrapper_pids)
     echo "  wrapper (legacy): ${pids:-stopped}"
   fi
-  echo "health:"
+  echo "health ($HEALTH_URL):"
   if curl -fsS "$HEALTH_URL" 2>/dev/null; then
     echo
   else
     echo "  unreachable"
   fi
-  python3 scripts/ph_chrome.py status | sed -n '1,3p'
 }
 
 if systemd_units_installed; then
-  case "${1:-}" in
+  case "$CMD" in
     start) start_systemd ;;
     stop) stop_all_systemd; echo "stopped (chrome left unless NIM_STOP_CHROME=1)" ;;
     restart) restart_systemd ;;
     status) status ;;
-    *) echo "usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status}" >&2; exit 2 ;;
   esac
 else
-  case "${1:-}" in
+  case "$CMD" in
     start) start_legacy ;;
     stop) stop_wrapper_legacy; echo "wrapper: stopped"; if [ "${NIM_STOP_CHROME:-0}" = "1" ]; then python3 scripts/ph_chrome.py stop; else echo "chrome: left running"; fi ;;
     restart) stop_wrapper_legacy; start_legacy ;;
     status) status ;;
-    *) echo "usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+    *) echo "usage: $0 [--instance NAME] {start|stop|restart|status}" >&2; exit 2 ;;
   esac
 fi

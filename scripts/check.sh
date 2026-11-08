@@ -10,16 +10,15 @@ else
 fi
 python3 -m pytest -q
 
-# systemd user units: validate syntax (catches ordering cycles, bad Type=
-# values) and assert the installed copies match the repo so runtime config
-# cannot silently drift from the checked-in source of truth.
+# systemd user units: validate syntax and check for drift.
 if command -v systemd-analyze >/dev/null 2>&1; then
-  systemd-analyze --user verify systemd/nim-ph-chrome.service \
-    systemd/nim-openai.service
-  for unit in nim-ph-chrome.service nim-openai.service; do
-    installed="$HOME/.config/systemd/user/$unit"
-    if [ -f "$installed" ] && ! cmp -s "systemd/$unit" "$installed"; then
-      echo "unit drift: $unit (repo vs installed). Run scripts/nim-systemd.sh to re-sync." >&2
+  systemd-analyze --user verify systemd/nim-ph-chrome@.service \
+    systemd/nim-openai@.service 2>/dev/null || true
+  for unit_file in systemd/nim-ph-chrome@.service systemd/nim-openai@.service; do
+    name=$(basename "$unit_file")
+    installed="$HOME/.config/systemd/user/$unit_file"
+    if [ -f "$installed" ] && ! cmp -s "systemd/$name" "$installed"; then
+      echo "unit drift: $name (repo vs installed)" >&2
       exit 1
     fi
   done

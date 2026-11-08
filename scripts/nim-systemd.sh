@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Install the two systemd user units that start the stack on graphical login.
-# Chrome needs a graphical session, so this is login-time, not headless boot.
+# Install systemd user units for instance(s).
+# Usage:
+#   scripts/nim-systemd.sh                    # install all instances
+#   scripts/nim-systemd.sh kimi-k3.1-pro-ph01 # install one instance
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 UNIT_DIR="$HOME/.config/systemd/user"
+INSTANCES_DIR="$HOME/.local/share/nim-openai/instances"
 mkdir -p "$UNIT_DIR" "$HOME/.local/share/nim-openai"
 
 systemctl --user is-system-running >/dev/null 2>&1 || {
-  echo "systemd user manager is not available; run inside a login session" >&2
+  echo "systemd user manager is not available" >&2
   exit 1
 }
 if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
@@ -16,12 +19,37 @@ if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
   exit 1
 fi
 
-install -m 0644 systemd/nim-ph-chrome.service \
-  "$UNIT_DIR/nim-ph-chrome.service"
-install -m 0644 systemd/nim-openai.service \
-  "$UNIT_DIR/nim-openai.service"
+install -m 0644 systemd/nim-ph-chrome@.service \
+  "$UNIT_DIR/nim-ph-chrome@.service"
+install -m 0644 systemd/nim-openai@.service \
+  "$UNIT_DIR/nim-openai@.service"
+
+# Find all instances with env files
+INSTANCES=()
+for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+  [ -f "$env_file" ] || continue
+  name=$(basename "$(dirname "$env_file")")
+  INSTANCES+=("$env_file")
+  echo "found instance: $env_file"
+done
+
 systemctl --user daemon-reload
-systemctl --user enable nim-ph-chrome.service nim-openai.service
-systemctl --user restart nim-ph-chrome.service
-systemctl --user restart nim-openai.service
-echo "enabled and started. Verify with: scripts/nim-stack.sh status"
+
+# Enable all instances
+for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+  [ -f "$env_file" ] || continue
+  name=$(basename "$(dirname "$env_file")")
+  echo "enabling $name"
+  systemctl --user enable "nim-ph-chrome@${name}.service" "nim-openai@${name}.service"
+done
+
+# Restart all instances
+systemctl --user daemon-reload
+for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+  name=$(basename "$(dirname "$env_file")")
+  echo "restarting $name"
+  systemctl --user restart "nim-ph-chrome@${name}.service" 2>/dev/null || true
+  systemctl --user restart "nim-openai@${name}.service" 2>/dev/null || true
+done
+
+echo "all instances enabled and restarted"

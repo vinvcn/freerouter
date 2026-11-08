@@ -1,0 +1,22 @@
+[Unit]
+Description=NVIDIA Playground Chrome for instance %i
+After=graphical-session.target network-online.target
+Before=nim-openai@%i.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+EnvironmentFile=/home/pc/.local/share/nim-openai/instances/%i/env
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+ExecStartPre=/bin/sh -c 'test -s %h/.local/share/nim-openai/instances/%i/env'
+ExecStart=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py serve
+ExecStop=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py stop
+TimeoutStartSec=120
+TimeoutStopSec=20
+KillMode=control-group
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

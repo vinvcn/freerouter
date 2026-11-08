@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -33,15 +34,35 @@ sys.path.insert(0, str(ROOT))
 from nim_openai.cdp import CDPClient  # noqa: E402
 from nim_openai.tokens import STATE_JS  # noqa: E402
 
+from pathlib import Path
+
 CHROME_BIN = (
     shutil.which("google-chrome")
     or shutil.which("chromium")
     or "/opt/google/chrome/chrome"
 )
+
+
+def _env_str(key: str, default: str) -> str:
+    return os.environ.get(key, default)
+
+
+# Instance-aware paths: when NIM_INSTANCE is set, all state lives under
+# instances/<name>/ so multiple instances never share runtime files.
+INSTANCE = os.environ.get("NIM_INSTANCE", "default")
+INSTANCE_DIR = Path(
+    os.environ.get(
+        "NIM_INSTANCE_DIR",
+        os.path.expanduser(f"~/.local/share/nim-openai/instances/{INSTANCE}"),
+    )
+).expanduser()
 PROFILE_DIR = Path(
     os.environ.get(
         "NIM_PH_CHROME_PROFILE",
-        "~/.local/share/nim-openai/chrome-ph-profile",
+        os.path.join(
+            os.environ.get("NIM_INSTANCE_DIR", "~/.local/share/nim-openai/instances/default"),
+            "chrome-profile",
+        ),
     )
 ).expanduser()
 DATA_DIR = PROFILE_DIR.parent
@@ -55,8 +76,13 @@ PLAYGROUND_URL = (
     "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground"
 )
 PAGE_SUBSTR = "build.nvidia.com/moonshotai/kimi-k3_1-pro"
-NODE_LABEL = "🇵🇭 Philippines丨01"
-TAB_LABEL = "PH-TOKEN · kimi-k3.1-pro Playground · egress 🇵🇭 PH01"
+INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")
+NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
+HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
+TAB_LABEL = os.environ.get(
+    "NIM_TAB_LABEL",
+    f"{INSTANCE_LABEL} · {NODE_LABEL} · port {os.environ.get('NIM_PORT', '8000')}",
+)
 WS_FILE = DATA_DIR / "ph-chrome.ws"
 STATE_FILE = DATA_DIR / "ph-chrome.json"
 PID_FILE = DATA_DIR / "ph-chrome.pid"
@@ -156,8 +182,14 @@ def launch_chrome() -> None:
         "--disable-sync",
         "--password-store=basic",
         "--window-size=1440,900",
-        "about:blank",
+        "--disable-background-networking",
+        "--disable-renderer-backgrounding",
     ]
+    if HEADLESS:
+        cmd += ["--headless=new", "--disable-gpu"]
+    else:
+        cmd += ["--disable-background-networking"]
+    cmd.append("about:blank")
     with LOG_FILE.open("ab") as log:
         process = subprocess.Popen(
             cmd,
@@ -374,12 +406,41 @@ def cmd_stop() -> None:
     PID_FILE.unlink(missing_ok=True)
 
 
+def cmd_serve() -> None:
+    """Start Chrome, then stay in the foreground monitoring it.
+
+    Designed for a systemd Type=simple unit: when the monitored Chrome
+    dies, this exits non-zero so `Restart=on-failure` relaunches it.
+    SIGTERM/SIGINT triggers a full `stop` (kill Chrome, clean state) and
+    exits 0 so systemd treats a manual stop as clean.
+    """
+    stop_requested = threading.Event()
+
+    def _handle_signal(signum: int, frame: object) -> None:
+        stop_requested.set()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    cmd_start()
+    print("monitoring Chrome; SIGTERM to stop", flush=True)
+    while not stop_requested.is_set():
+        if not port_open(DEBUG_PORT):
+            print("Chrome debug port closed; exiting for restart", flush=True)
+            raise SystemExit(1)
+        time.sleep(2)
+    print("stop requested; cleaning up", flush=True)
+    cmd_stop()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["start", "status", "stop"])
+    parser.add_argument("command", choices=["start", "serve", "status", "stop"])
     args = parser.parse_args()
     if args.command == "start":
         cmd_start()
+    elif args.command == "serve":
+        cmd_serve()
     elif args.command == "status":
         cmd_status()
     else:
