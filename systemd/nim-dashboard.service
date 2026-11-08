@@ -1,0 +1,13 @@
+[Unit]
+Description=NIM instances dashboard (aggregated live TPS panel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 /home/pc/projects/intercept_nvidia_nim_web/scripts/nim_dashboard.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

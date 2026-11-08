@@ -331,6 +331,35 @@ two concurrent       -> both 200 in ~3.0s
 
 Latency varies with backend scheduling; one non-stream run took 15.8s.
 
+### Live TPS dashboard (all instances)
+
+Each wrapper exposes `GET /metrics` — sliding-window token/throughput
+stats recorded in-process: token deltas are counted as stream chunks
+arrive, so TPS is live during generation, not only after a request
+finishes. One aggregator serves a realtime panel for every instance:
+
+```bash
+systemctl --user status nim-dashboard.service   # installed by nim-systemd.sh
+firefox http://127.0.0.1:8010/                  # realtime panel
+curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
+```
+
+- `scripts/nim_dashboard.py` (stdlib-only) scans
+  `~/.local/share/nim-openai/instances/*/env`, polls each wrapper's
+  `/metrics` + `/health` once per second (one thread per instance;
+  re-scans every 15s for new instances), and serves `/` (dark HTML
+  table with per-instance sparklines) and `/api/stats` on port 8010
+  (`NIM_DASHBOARD_PORT` to change).
+- Per-instance columns: health, TPS over 1s/10s/60s, active streams,
+  requests/errors in 60s, prompt/completion token totals, last error.
+- The `nim-dashboard.service` unit has no display dependency and is
+  enabled under `default.target` (starts at boot, not at login).
+
+Verified live on 2026-11-08: during a streamed generation the panel's
+TPS climbed in real time (ctok 122 → 128 → 134 → … with
+`active_streams=1`), and PH instance traffic from a real client showed
+`tps_10s ≈ 9.4` without any synthetic load.
+
 ## What the page does
 
 1. Mints a single-use invisible-hCaptcha token (`P1_…`) and puts it in
@@ -464,6 +493,7 @@ nim_openai/                      OpenAI-compatible wrapper (Starlette)
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             per-instance Chrome + wrapper management
 scripts/nim-systemd.sh           install/enable systemd template units
+scripts/nim_dashboard.py         aggregated live TPS panel (port 8010)
 scripts/ph_chrome.py             per-instance Chrome launcher / token factory
 systemd/                         systemd template units (source of truth)
 systemd/                         systemd user units (source of truth)

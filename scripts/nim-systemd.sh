@@ -23,6 +23,8 @@ install -m 0644 systemd/nim-ph-chrome@.service \
   "$UNIT_DIR/nim-ph-chrome@.service"
 install -m 0644 systemd/nim-openai@.service \
   "$UNIT_DIR/nim-openai@.service"
+install -m 0644 systemd/nim-dashboard.service \
+  "$UNIT_DIR/nim-dashboard.service"
 
 # Find all instances with env files
 INSTANCES=()
@@ -51,5 +53,9 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   systemctl --user restart "nim-ph-chrome@${name}.service" 2>/dev/null || true
   systemctl --user restart "nim-openai@${name}.service" 2>/dev/null || true
 done
+
+# Dashboard: enabled at boot (no display needed), only start if not running.
+systemctl --user enable nim-dashboard.service >/dev/null 2>&1 || true
+systemctl --user start nim-dashboard.service 2>/dev/null || true
 
 echo "all instances enabled and restarted"

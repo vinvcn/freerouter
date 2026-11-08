@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
+from typing import Any
 
 from pydantic import ValidationError
 from starlette.applications import Starlette
@@ -15,6 +17,7 @@ from .adapter import ChatRequest, sse_event, validate_request
 from .backend import Backend, build_backend
 from .config import Config
 from .errors import InvalidRequest, OpenAIError
+from .metrics import Metrics
 from .openapi import build_openapi
 
 
@@ -82,6 +85,33 @@ async def health_endpoint(request: Request) -> JSONResponse:
 
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = f"req-{uuid.uuid4().hex[:12]}"
+    metrics: Metrics = request.app.state.metrics
+    started = time.perf_counter()
+    is_stream = False
+
+    def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
+        usage = usage or {}
+        details = usage.get("completion_tokens_details") or {}
+        return (
+            int(usage.get("prompt_tokens") or 0),
+            int(usage.get("completion_tokens") or 0),
+            int(details.get("reasoning_tokens") or 0),
+        )
+
+    def _finish(status: str, usage: dict[str, Any] | None = None, error: str | None = None) -> None:
+        # Streamed requests report tokens incrementally via record_tokens,
+        # so only non-stream (or untracked remainder) tokens go here.
+        ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
+        metrics.record_end(
+            stream=is_stream,
+            status=status,
+            duration_s=time.perf_counter() - started,
+            prompt_tokens=ptok,
+            completion_tokens=ctok,
+            reasoning_tokens=rtok,
+            error=error,
+        )
+
     try:
         _check_auth(request)
         try:
@@ -109,20 +139,41 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if not req.stream:
             result = await backend.complete(req)
+            _finish("ok", usage=result.get("usage"))
             return JSONResponse(result, headers={"x-request-id": request_id})
 
+        is_stream = True
         handle = await backend.open_stream(req)
+        metrics.record_start(stream=True)
 
         async def event_stream():
+            error_text: str | None = None
+            seen_ptok = seen_ctok = seen_rtok = 0
+
+            def _track_usage() -> None:
+                nonlocal seen_ptok, seen_ctok, seen_rtok
+                ptok, ctok, rtok = _usage_tokens(handle.usage)
+                if (ptok, ctok, rtok) != (seen_ptok, seen_ctok, seen_rtok):
+                    metrics.record_tokens(
+                        prompt_delta=max(0, ptok - seen_ptok),
+                        completion_delta=max(0, ctok - seen_ctok),
+                        reasoning_delta=max(0, rtok - seen_rtok),
+                    )
+                    seen_ptok, seen_ctok, seen_rtok = ptok, ctok, rtok
+
             try:
                 async for chunk in handle.chunks():
+                    _track_usage()
                     yield sse_event(chunk)
                 yield "data: [DONE]\n\n"
-            except Exception:
+            except Exception as exc:
                 # Headers are already sent; close the stream and log.
+                error_text = f"{type(exc).__name__}: {exc}"
                 log.exception("stream failed for %s", request_id)
             finally:
+                _track_usage()
                 await handle.close()
+                _finish("error" if error_text else "ok", error=error_text)
 
         return StreamingResponse(
             event_stream(),
@@ -135,9 +186,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             },
         )
     except OpenAIError as exc:
+        _finish("error", error=str(exc))
         return _error_response(exc, request_id)
     except Exception:
         log.exception("chat endpoint failed for %s", request_id)
+        _finish("error", error="internal server error")
         exc = OpenAIError("internal server error")
         return _error_response(exc, request_id)
 
@@ -227,6 +280,11 @@ async def redoc_endpoint(request: Request) -> HTMLResponse:
     return HTMLResponse(REDOC_HTML)
 
 
+async def metrics_endpoint(request: Request) -> JSONResponse:
+    metrics: Metrics = request.app.state.metrics
+    return JSONResponse(metrics.snapshot())
+
+
 def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     if backend is None:
         backend = build_backend(cfg)
@@ -244,6 +302,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/v1/chat/completions", chat_endpoint, methods=["POST"]),
             Route("/healthz", health_endpoint, methods=["GET"]),
             Route("/health", health_endpoint, methods=["GET"]),
+            Route("/metrics", metrics_endpoint, methods=["GET"]),
             Route("/openapi.json", openapi_endpoint, methods=["GET"]),
             Route("/docs", docs_endpoint, methods=["GET"]),
             Route("/redoc", redoc_endpoint, methods=["GET"]),
@@ -252,5 +311,6 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     )
     app.state.cfg = cfg
     app.state.backend = backend
+    app.state.metrics = Metrics()
     app.state.openapi = build_openapi(cfg)
     return app

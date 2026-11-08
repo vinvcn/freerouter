@@ -1,0 +1,184 @@
+"""In-process request metrics for one wrapper instance.
+
+Tracks a bounded event history so the dashboard can compute live
+tokens-per-second over sliding windows. Streams record token deltas as
+they arrive (``record_tokens``), so TPS is live during generation, not
+only after a request finishes. Request-level events (``record_end``)
+carry status/duration/error and drive the request counters. All methods
+are thread-safe and cheap; no external state is involved.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from typing import Any
+
+WINDOWS_S = (1.0, 10.0, 60.0)
+
+
+class Metrics:
+    def __init__(
+        self,
+        *,
+        window_seconds: float = 3600.0,
+        max_events: int = 20000,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._window = float(window_seconds)
+        self._max_events = int(max_events)
+        # kind "tok": incremental token deltas; kind "req": request end.
+        self._events: deque[dict[str, Any]] = deque()
+        self._started = time.time()
+        self._requests_total = 0
+        self._errors_total = 0
+        self._prompt_tokens_total = 0
+        self._completion_tokens_total = 0
+        self._active_streams = 0
+        self._last_error: str | None = None
+        self._last_error_ts: float | None = None
+
+    # -- recording ------------------------------------------------------
+
+    def record_start(self, *, stream: bool) -> None:
+        if not stream:
+            return
+        with self._lock:
+            self._active_streams += 1
+
+    def record_tokens(
+        self,
+        *,
+        prompt_delta: int = 0,
+        completion_delta: int = 0,
+        reasoning_delta: int = 0,
+    ) -> None:
+        """Count tokens as they arrive (streaming)."""
+        ptok = max(0, int(prompt_delta))
+        ctok = max(0, int(completion_delta))
+        rtok = max(0, int(reasoning_delta))
+        if not (ptok or ctok or rtok):
+            return
+        now = time.time()
+        with self._lock:
+            self._prompt_tokens_total += ptok
+            self._completion_tokens_total += ctok
+            self._events.append(
+                {
+                    "kind": "tok",
+                    "ts": now,
+                    "ok": True,
+                    "dur": 0.0,
+                    "ptok": ptok,
+                    "ctok": ctok,
+                    "rtok": rtok,
+                    "error": None,
+                }
+            )
+            self._prune(now)
+
+    def record_end(
+        self,
+        *,
+        stream: bool,
+        status: str,
+        duration_s: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        error: str | None = None,
+    ) -> None:
+        """Record one finished request.
+
+        For streamed requests pass zero token counts here when the
+        tokens were already counted incrementally via ``record_tokens``.
+        """
+        now = time.time()
+        ok = status == "ok"
+        with self._lock:
+            if stream:
+                self._active_streams = max(0, self._active_streams - 1)
+            self._requests_total += 1
+            if not ok:
+                self._errors_total += 1
+                self._last_error = error or status
+                self._last_error_ts = now
+            self._prompt_tokens_total += max(0, int(prompt_tokens))
+            self._completion_tokens_total += max(0, int(completion_tokens))
+            self._events.append(
+                {
+                    "kind": "req",
+                    "ts": now,
+                    "ok": ok,
+                    "dur": max(0.0, float(duration_s)),
+                    "ptok": max(0, int(prompt_tokens)),
+                    "ctok": max(0, int(completion_tokens)),
+                    "rtok": max(0, int(reasoning_tokens)),
+                    "error": error,
+                }
+            )
+            self._prune(now)
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._window
+        while self._events and self._events[0]["ts"] < cutoff:
+            self._events.popleft()
+        while len(self._events) > self._max_events:
+            self._events.popleft()
+
+    # -- reporting ------------------------------------------------------
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._prune(now)
+            stats: dict[str, Any] = {}
+            for w in WINDOWS_S:
+                cutoff = now - w
+                ctok = 0
+                ptok = 0
+                reqs = 0
+                errs = 0
+                durs: list[float] = []
+                for ev in self._events:
+                    if ev["ts"] < cutoff:
+                        continue
+                    ctok += ev["ctok"]
+                    ptok += ev["ptok"]
+                    if ev["kind"] == "req":
+                        reqs += 1
+                        if not ev["ok"]:
+                            errs += 1
+                        durs.append(ev["dur"])
+                stats[f"tps_{int(w)}s"] = round(ctok / w, 3)
+                stats[f"req_{int(w)}s"] = reqs
+                stats[f"err_{int(w)}s"] = errs
+                stats[f"ptok_{int(w)}s"] = ptok
+                if durs:
+                    stats[f"dur_avg_{int(w)}s"] = round(sum(durs) / len(durs), 3)
+                else:
+                    stats[f"dur_avg_{int(w)}s"] = None
+            # reasoning tokens over 60s (streams deliver them incrementally)
+            rtok60 = sum(
+                ev["rtok"]
+                for ev in self._events
+                if ev["ts"] >= now - 60.0
+            )
+            stats["tps_60s_rtok"] = round(rtok60 / 60.0, 3)
+            return {
+                "ok": True,
+                "uptime_s": round(now - self._started, 1),
+                "active_streams": self._active_streams,
+                "requests_total": self._requests_total,
+                "errors_total": self._errors_total,
+                "prompt_tokens_total": self._prompt_tokens_total,
+                "completion_tokens_total": self._completion_tokens_total,
+                "last_error": self._last_error,
+                "last_error_age_s": (
+                    round(now - self._last_error_ts, 1)
+                    if self._last_error_ts is not None
+                    else None
+                ),
+                "windows": stats,
+            }
