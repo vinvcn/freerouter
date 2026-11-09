@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -260,6 +261,8 @@ PAGE = """<!DOCTYPE html>
   canvas { background: #0d1117; }
   .stale { opacity: .55; }
   footer { color: #484f58; font-size: 12px; padding: 8px 20px; }
+  a.name { color: #e6edf3; text-decoration: none; }
+  a.name:hover { color: #58a6ff; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -317,7 +320,7 @@ async function tick() {
     const age = inst.age_s == null ? "" :
       ` <span class="sub">(${fmt(inst.age_s, 0)}s ago)</span>`;
     tr.innerHTML = `
-      <td><span class="name">${inst.name}</span><br>
+      <td><a class="name" href="/instance/${encodeURIComponent(inst.name)}">${inst.name}</a><br>
           <span class="sub">port ${inst.config.port} · ${inst.config.proxy} · ${inst.config.node}</span></td>
       <td><span class="dot ${inst.up ? "ok" : "down"}"></span>${inst.up ? "ok" : "down"}${age}</td>
       <td class="num">${fmt(wins.tps_1s, 2)}</td>
@@ -345,13 +348,225 @@ setInterval(tick, 1000);
 """
 
 
+DETAIL_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>instance — NIM detail</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d1117; color: #c9d1d9;
+         font: 14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: #58a6ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { padding: 14px 20px 10px; border-bottom: 1px solid #21262d;
+           display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; color: #e6edf3; }
+  header .back { color: #8b949e; font-size: 13px; }
+  .status { font-size: 13px; color: #8b949e; }
+  nav.links { margin-left: auto; font-size: 12px; display: flex; gap: 14px; }
+  main { padding: 16px 20px 30px; max-width: 1100px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+           gap: 12px; margin-bottom: 16px; }
+  .card { background: #10161f; border: 1px solid #21262d; border-radius: 8px;
+          padding: 12px 14px; }
+  .card .k { color: #8b949e; font-size: 11px; text-transform: uppercase;
+             letter-spacing: .05em; margin-bottom: 6px; }
+  .card .v { color: #e6edf3; font-size: 22px; font-weight: 700;
+             font-variant-numeric: tabular-nums; }
+  .card.blue .v { color: #58a6ff; }
+  .card.amber .v { color: #d29922; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         margin-right: 7px; background: #484f58; }
+  .dot.ok { background: #3fb950; box-shadow: 0 0 6px #3fb95088; }
+  .dot.down { background: #f85149; box-shadow: 0 0 6px #f8514988; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  h2 { font-size: 13px; color: #8b949e; text-transform: uppercase;
+       letter-spacing: .05em; margin: 0 0 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: 6px 8px; border-bottom: 1px solid #161b22;
+           text-align: left; vertical-align: top; }
+  th { color: #8b949e; font-weight: 600; font-size: 12px; white-space: nowrap; }
+  td { font-variant-numeric: tabular-nums; }
+  .sub { color: #8b949e; font-size: 12px; word-break: break-all; }
+  .errbox { border: 1px solid #f8514955; background: #f8514911; color: #f85149;
+            border-radius: 8px; padding: 10px 14px; margin-top: 16px;
+            font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  .hidden { display: none; }
+  canvas { width: 100%; height: 64px; background: #0d1117; display: block; }
+  .chart { margin-bottom: 12px; }
+  .chart .k { color: #8b949e; font-size: 11px; text-transform: uppercase;
+              letter-spacing: .05em; margin-bottom: 4px; }
+  footer { color: #484f58; font-size: 12px; padding: 8px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="/">&larr; all instances</a>
+  <h1 id="title">…</h1>
+  <span class="status" id="status"><span class="dot"></span>loading…</span>
+  <nav class="links" id="links"></nav>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <div class="grid2">
+    <div class="card"><h2>Instance</h2><table id="info"></table></div>
+    <div class="card"><h2>Windows</h2><table id="wins"></table></div>
+    <div class="card"><h2>Cumulative</h2><table id="totals"></table></div>
+    <div class="card"><h2>Playground health</h2><table id="health"></table></div>
+  </div>
+  <div class="card" style="margin-top:16px">
+    <h2>Trends · last 3 min (1s samples)</h2>
+    <div class="grid2">
+      <div class="chart"><div class="k">TPS 1s</div><canvas id="c1"></canvas></div>
+      <div class="chart"><div class="k">TPS 10s</div><canvas id="c10"></canvas></div>
+      <div class="chart"><div class="k">TPS 60s</div><canvas id="c60"></canvas></div>
+      <div class="chart"><div class="k">Active streams</div><canvas id="ca"></canvas></div>
+    </div>
+  </div>
+  <div id="lasterr" class="errbox hidden"></div>
+</main>
+<footer>auto-refreshes every 1s · data from the dashboard poller (no extra wrapper traffic)</footer>
+<script>
+const NAME = decodeURIComponent(location.pathname.split("/").pop() || "");
+const fmt = (v, d=1) => (v==null ? "–" : Number(v).toFixed(d));
+function row(k, v) { return "<tr><th>" + k + "</th><td>" + v + "</td></tr>"; }
+function cardHTML(cls, k, v) {
+  return "<div class='card " + cls + "'><div class='k'>" + k +
+         "</div><div class='v'>" + v + "</div></div>";
+}
+function drawSeries(canvas, values, color) {
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width = canvas.clientWidth || 500;
+  const h = canvas.height = 64;
+  ctx.clearRect(0, 0, w, h);
+  if (!values || values.length < 2) return;
+  const max = Math.max(1, ...values);
+  ctx.beginPath();
+  values.forEach((v, i) => {
+    const x = (i / (values.length - 1)) * (w - 2) + 1;
+    const y = h - 4 - (v / max) * (h - 10);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.lineTo(w - 1, h); ctx.lineTo(1, h); ctx.closePath();
+  ctx.fillStyle = color + "22"; ctx.fill();
+}
+async function tick() {
+  let data;
+  try {
+    data = await (await fetch("/api/instance/" + encodeURIComponent(NAME))).json();
+  } catch { return; }
+  if (!data.ok) {
+    document.title = NAME + " · NIM instance detail";
+    document.getElementById("title").textContent = NAME;
+    document.getElementById("status").innerHTML =
+      "<span class='dot down'></span>unknown instance";
+    return;
+  }
+  const inst = data.instance;
+  const cfg = inst.config || {};
+  const m = inst.metrics || {};
+  const w = m.windows || {};
+  const h = inst.health || {};
+  const pg = h.page || {};
+  document.title = NAME + " · NIM instance detail";
+  document.getElementById("title").textContent = NAME;
+  const age = inst.age_s == null ? "" : " · polled " + fmt(inst.age_s, 0) + "s ago";
+  document.getElementById("status").innerHTML =
+    "<span class='dot " + (inst.up ? "ok" : "down") + "'></span>" +
+    (inst.up ? "up" : "down") + age;
+
+  const base = "http://127.0.0.1:" + cfg.port;
+  const links = document.getElementById("links");
+  links.innerHTML = "";
+  [["/health", "wrapper health"], ["/metrics", "raw metrics"], ["/docs", "api docs"]]
+    .forEach(([p, label]) => {
+      const a = document.createElement("a");
+      a.href = base + p; a.textContent = label; a.target = "_blank";
+      links.appendChild(a);
+    });
+
+  document.getElementById("cards").innerHTML =
+    cardHTML(inst.up ? "blue" : "", "Status", inst.up ? "up" : "down") +
+    cardHTML("amber", "Active streams", fmt(m.active_streams, 0)) +
+    cardHTML("blue", "TPS 1s", fmt(w.tps_1s, 2)) +
+    cardHTML("blue", "TPS 10s", fmt(w.tps_10s, 2)) +
+    cardHTML("blue", "TPS 60s", fmt(w.tps_60s, 2));
+
+  document.getElementById("info").innerHTML =
+    row("Port", cfg.port ?? "–") +
+    row("Proxy", cfg.proxy ?? "–") +
+    row("Node", cfg.node ?? "–") +
+    row("Tab label", cfg.label ?? "–") +
+    row("Wrapper uptime",
+        m.uptime_s == null ? "–" : fmt(m.uptime_s, 0) + "s") +
+    row("Last poll",
+        inst.age_s == null ? "–" : fmt(inst.age_s, 0) + "s ago") +
+    row("Last success",
+        inst.last_success_age_s == null ? "never" : fmt(inst.last_success_age_s, 0) + "s ago");
+
+  const winRow = (label, s) =>
+    "<tr><th>" + label + "</th>" +
+    "<td class='num'>" + fmt(w["tps_" + s], 2) + "</td>" +
+    "<td class='num'>" + fmt(w["req_" + s], 0) + "</td>" +
+    "<td class='num'>" + fmt(w["err_" + s], 0) + "</td>" +
+    "<td class='num'>" + fmt(w["ptok_" + s], 0) + "</td>" +
+    "<td class='num'>" + fmt(w["dur_avg_" + s], 2) + "</td></tr>";
+  document.getElementById("wins").innerHTML =
+    "<tr><th></th><th>TPS</th><th>reqs</th><th>errs</th><th>ptok</th><th>avg dur (s)</th></tr>" +
+    winRow("1s", "1s") + winRow("10s", "10s") + winRow("60s", "60s") +
+    "<tr><th>reasoning</th><td class='num' colspan='5'>" +
+    fmt(w.tps_60s_rtok, 2) + " tok/s (60s)</td></tr>";
+
+  document.getElementById("totals").innerHTML =
+    row("Requests", fmt(m.requests_total, 0)) +
+    row("Errors", fmt(m.errors_total, 0)) +
+    row("Prompt tokens", fmt(m.prompt_tokens_total, 0)) +
+    row("Completion tokens", fmt(m.completion_tokens_total, 0));
+
+  document.getElementById("health").innerHTML =
+    row("ok", String(h.ok ?? "–")) +
+    row("Backend", h.backend ?? "–") +
+    row("Model", h.model ?? "–") +
+    row("Page URL", "<span class='sub'>" + (pg.url ?? "–") + "</span>") +
+    row("hCaptcha", pg.hcaptcha ?? "–") +
+    row("Widget", String(pg.widget ?? "–") + (h.widget_id ? " · " + h.widget_id : "")) +
+    row("CDP target", h.target_id ?? "–") +
+    row("Proxy", h.proxy ?? "–");
+
+  const hist = inst.history || [];
+  drawSeries(document.getElementById("c1"), hist.map(r => r[1]), "#58a6ff");
+  drawSeries(document.getElementById("c10"), hist.map(r => r[2]), "#58a6ff");
+  drawSeries(document.getElementById("c60"), hist.map(r => r[3]), "#58a6ff");
+  drawSeries(document.getElementById("ca"), hist.map(r => r[4]), "#d29922");
+
+  const box = document.getElementById("lasterr");
+  const errText = m.last_error
+    ? "last request error (" + fmt(m.last_error_age_s, 0) + "s ago): " + m.last_error
+    : (inst.error ? "poll error: " + inst.error : "");
+  if (errText) { box.textContent = errText; box.classList.remove("hidden"); }
+  else { box.classList.add("hidden"); }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
-        if self.path == "/api/stats":
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/stats":
             body = json.dumps(api_stats()).encode("utf-8")
             ctype = "application/json"
-        elif self.path.startswith("/api/instance/"):
-            name = self.path[len("/api/instance/"):]
+        elif path.startswith("/api/instance/"):
+            name = urllib.parse.unquote(path[len("/api/instance/"):])
             result = api_instance(name)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
@@ -362,8 +577,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-        elif self.path in ("/", "/index.html"):
+        elif path in ("/", "/index.html"):
             body = PAGE.encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path.startswith("/instance/"):
+            body = DETAIL_PAGE.encode("utf-8")
             ctype = "text/html; charset=utf-8"
         else:
             self.send_error(404)

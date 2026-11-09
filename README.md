@@ -359,6 +359,14 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   TPS trend, and last error.
 - `/api/instance/<name>` returns one instance's complete cached health
   + metrics + history (no extra wrapper traffic). Unknown names → 404.
+- **Web detail page**: clicking an instance name on the overview (or
+  opening `/instance/<name>`) shows a per-instance page: status/TPS
+  cards, full 1s/10s/60s window stats, cumulative counters, playground
+  health (page URL, hCaptcha, widget, CDP target), 3-minute trend
+  charts for TPS and active streams, and links to that wrapper's
+  `/health`, `/metrics` and `/docs`. Served from the same cached data
+  (no extra wrapper traffic); the HTML shell loads for any name and
+  shows "unknown instance" client-side when the API 404s.
 - The `nim-dashboard.service` unit has no display dependency and is
   enabled under `default.target` (starts at boot, not at login).
 
