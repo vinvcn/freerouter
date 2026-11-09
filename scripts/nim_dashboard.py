@@ -5,6 +5,10 @@ Scans ~/.local/share/nim-openai/instances/*/env, polls each wrapper's
 /health and /metrics endpoints once per second (one thread per
 instance), and serves a realtime HTML panel plus /api/stats JSON on
 NIM_DASHBOARD_PORT (default 8010). Stdlib only.
+
+Run ``scripts/nim_dashboard.py terminal`` for a terminal client of the
+same data, including selectable instance detail views. It adds no
+wrapper traffic and can run while the web dashboard remains in systemd.
 """
 
 from __future__ import annotations
@@ -25,8 +29,9 @@ RESCAN_INTERVAL_S = 15.0
 HISTORY_LEN = 180  # ~3 minutes of per-second samples
 
 _lock = threading.Lock()
-# name -> {"config": {...}, "metrics": dict|None, "history": deque,
-#          "up": bool, "error": str|None, "updated": float}
+# name -> {"config": {...}, "metrics": dict|None, "health": dict|None,
+#          "history": deque, "up": bool, "error": str|None,
+#          "updated": float, "last_success": float}
 state: dict[str, dict] = {}
 _pollers: dict[str, threading.Thread] = {}
 
@@ -86,10 +91,11 @@ def poll_loop(cfg: dict[str, str]) -> None:
     base = f"http://127.0.0.1:{cfg['port']}"
     while name in state:
         metrics = None
+        health = None
         error = None
         try:
             metrics = _fetch_json(f"{base}/metrics")
-            _fetch_json(f"{base}/health")
+            health = _fetch_json(f"{base}/health")
         except (urllib.error.URLError, OSError, ValueError) as exc:
             error = f"{type(exc).__name__}: {exc}"
         now = time.time()
@@ -97,11 +103,18 @@ def poll_loop(cfg: dict[str, str]) -> None:
             entry = state.get(name)
             if entry is None:
                 return
-            entry["up"] = error is None and bool(metrics and metrics.get("ok"))
+            entry["up"] = (
+                error is None
+                and bool(metrics and metrics.get("ok"))
+                and bool(health and health.get("ok"))
+            )
             entry["error"] = error
             entry["updated"] = now
+            if health:
+                entry["health"] = health
             if metrics and metrics.get("ok"):
                 entry["metrics"] = metrics
+                entry["last_success"] = now
                 wins = metrics.get("windows") or {}
                 entry["history"].append(
                     [
@@ -117,17 +130,24 @@ def poll_loop(cfg: dict[str, str]) -> None:
 
 def ensure_poller(cfg: dict[str, str]) -> None:
     name = cfg["name"]
-    if name in _pollers and _pollers[name].is_alive():
-        return
     with _lock:
-        state[name] = {
-            "config": cfg,
-            "metrics": None,
-            "history": deque(maxlen=HISTORY_LEN),
-            "up": False,
-            "error": "waiting for first poll",
-            "updated": 0.0,
-        }
+        entry = state.get(name)
+        if entry is not None:
+            entry["config"] = cfg
+        if name in _pollers and _pollers[name].is_alive():
+            return
+        if entry is None:
+            entry = {
+                "config": cfg,
+                "metrics": None,
+                "health": None,
+                "history": deque(maxlen=HISTORY_LEN),
+                "up": False,
+                "error": "waiting for first poll",
+                "updated": 0.0,
+                "last_success": 0.0,
+            }
+            state[name] = entry
     thread = threading.Thread(target=poll_loop, args=(cfg,), daemon=True)
     _pollers[name] = thread
     thread.start()
@@ -142,23 +162,45 @@ def rescan_loop() -> None:
 
 # -- reporting ----------------------------------------------------------
 
+def _instance_snapshot(name: str, entry: dict, now: float) -> dict:
+    """Copy one instance's state while the collection lock is held."""
+    return {
+        "name": name,
+        "config": dict(entry["config"]),
+        "up": entry["up"],
+        "error": entry["error"],
+        "age_s": round(now - entry["updated"], 1) if entry["updated"] else None,
+        "last_success_age_s": (
+            round(now - entry["last_success"], 1)
+            if entry["last_success"]
+            else None
+        ),
+        "metrics": entry["metrics"],
+        "health": entry["health"],
+        "history": list(entry["history"]),
+    }
+
+
+def api_instance(name: str) -> dict:
+    """Detailed snapshot of one instance (no extra wrapper traffic)."""
+    with _lock:
+        entry = state.get(name)
+        if entry is None:
+            return {"ok": False, "error": "unknown instance"}
+        return {
+            "ok": True,
+            "now": time.time(),
+            "instance": _instance_snapshot(name, entry, time.time()),
+        }
+
+
 def api_stats() -> dict:
     now = time.time()
     with _lock:
-        instances = []
-        for name, entry in sorted(state.items()):
-            metrics = entry["metrics"]
-            instances.append(
-                {
-                    "name": name,
-                    "config": entry["config"],
-                    "up": entry["up"],
-                    "error": entry["error"],
-                    "age_s": round(now - entry["updated"], 1) if entry["updated"] else None,
-                    "metrics": metrics,
-                    "history": list(entry["history"]),
-                }
-            )
+        instances = [
+            _instance_snapshot(name, entry, now)
+            for name, entry in sorted(state.items())
+        ]
     total_tps_10s = 0.0
     total_tps_60s = 0.0
     total_active = 0
@@ -308,6 +350,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/stats":
             body = json.dumps(api_stats()).encode("utf-8")
             ctype = "application/json"
+        elif self.path.startswith("/api/instance/"):
+            name = self.path[len("/api/instance/"):]
+            result = api_instance(name)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
+            if not result["ok"]:
+                self.send_response(404)
+                self.send_header("content-type", ctype)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         elif self.path in ("/", "/index.html"):
             body = PAGE.encode("utf-8")
             ctype = "text/html; charset=utf-8"
@@ -326,6 +380,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "terminal":
+        from nim_terminal import run_terminal
+        run_terminal()
+        return
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=rescan_loop, daemon=True).start()
     print(

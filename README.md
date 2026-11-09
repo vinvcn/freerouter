@@ -352,6 +352,13 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   (`NIM_DASHBOARD_PORT` to change).
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
+- **Terminal panel**: `scripts/nim_dashboard.py terminal` — curses UI
+  reading the same aggregator data (no extra wrapper traffic). Keys:
+  `↑/↓` or `j/k` select instance, `Enter/d` open details, `b/Esc` back,
+  `q` quit. Detail view shows full connection info, health, throughput,
+  TPS trend, and last error.
+- `/api/instance/<name>` returns one instance's complete cached health
+  + metrics + history (no extra wrapper traffic). Unknown names → 404.
 - The `nim-dashboard.service` unit has no display dependency and is
   enabled under `default.target` (starts at boot, not at login).
 
