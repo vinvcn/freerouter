@@ -255,6 +255,8 @@ Current instances:
 |---|---:|---:|---|
 | `kimi-k3.1-pro-ph01` | `8000` | `9333` | `17897` → 🇵🇭 Philippines丨01 |
 | `kimi-k3.1-pro-vietnam01` | `8001` | `9334` | `17898` → 🇻🇳 Vietnam丨01 |
+| `kimi-k3.1-pro-malaysia01` | `8002` | `9335` | `17899` → 🇲🇾 Malaysia丨01 |
+| `kimi-k3.1-pro-thailand01` | `8003` | `9336` | `17900` → 🇹🇭 Thailand丨01 |
 
 | Unit | Type | Role |
 |---|---|---|
@@ -290,6 +292,13 @@ Verified 2026-11-08: both instances active; per-instance hCaptcha chains
 split across PH/VN nodes in Clash connections; chat smoke passed on both
 ports (`ph01-ok`, `vietnam01-ok`); stopping `vietnam01` left `ph01`
 healthy.
+
+Verified 2026-11-09: Malaysia and Thailand listeners on `17899`/`17900`
+exit MY `163.61.102.163` and TH `103.40.119.250`; both new instances
+passed non-stream and stream chat smoke. Clash connections showed
+hCaptcha and NVIDIA API traffic split across MY/TH nodes. Dashboard
+auto-discovered all four instances without a restart; PH/VN wrappers
+were not restarted during the addition.
 
 `check.sh` also runs `systemd-analyze --user verify` on the templates and
 fails if the installed unit files drift from the repo copies.
