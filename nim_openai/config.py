@@ -58,6 +58,10 @@ class Config:
     mint_timeout: float = 30.0
     log_level: str = "INFO"
 
+    # unified local router backend
+    router_instances_dir: str = "~/.local/share/nim-openai/instances"
+    router_default: str = "kimi-k3.1-pro-ph01"
+
     def resolved_cdp_ws(self) -> str:
         if self.cdp_ws:
             return self.cdp_ws

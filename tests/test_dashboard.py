@@ -168,6 +168,19 @@ def test_http_routes(dash) -> None:
         with urllib.request.urlopen(base + "/", timeout=5) as resp:
             html = resp.read().decode("utf-8")
             assert resp.status == 200 and "live TPS" in html
+            # unified-entry connection info is rendered, no raw placeholders
+            assert "http://127.0.0.1:8011/v1" in html
+            assert "__ROUTER_V1__" not in html
+            assert "model_not_found" in html
+            assert "kimi-k3.1-pro-ph01" in html
+
+        # detail page carries the same connection info
+        with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "http://127.0.0.1:8011/v1" in html
+            assert "curlFor" in html and "copybtn" in html
+            assert "__ROUTER_V1__" not in html
 
         # stats API
         with urllib.request.urlopen(base + "/api/stats", timeout=5) as resp:

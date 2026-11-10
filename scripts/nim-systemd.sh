@@ -25,6 +25,8 @@ install -m 0644 systemd/nim-openai@.service \
   "$UNIT_DIR/nim-openai@.service"
 install -m 0644 systemd/nim-dashboard.service \
   "$UNIT_DIR/nim-dashboard.service"
+install -m 0644 systemd/nim-router.service \
+  "$UNIT_DIR/nim-router.service"
 
 # Find all instances with env files
 INSTANCES=()
@@ -57,5 +59,7 @@ done
 # Dashboard: enabled at boot (no display needed), only start if not running.
 systemctl --user enable nim-dashboard.service >/dev/null 2>&1 || true
 systemctl --user start nim-dashboard.service 2>/dev/null || true
+systemctl --user enable nim-router.service >/dev/null 2>&1 || true
+systemctl --user start nim-router.service 2>/dev/null || true
 
 echo "all instances enabled and restarted"

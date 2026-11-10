@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 
 import uvicorn
 
@@ -24,9 +25,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="nim-openai",
         description="OpenAI-compatible wrapper for the NVIDIA Playground.",
     )
-    parser.add_argument("--backend", choices=["playground", "nim"], default="playground")
+    parser.add_argument("--backend", choices=["playground", "nim", "router"], default="playground")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    r = parser.add_argument_group("router backend")
+    r.add_argument("--router-instances-dir", default=os.environ.get("NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"))
+    r.add_argument("--router-default", default="kimi-k3.1-pro-ph01")
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -103,6 +107,8 @@ def main() -> None:
         read_timeout=args.read_timeout,
         mint_timeout=args.mint_timeout,
         log_level=args.log_level,
+        router_instances_dir=args.router_instances_dir,
+        router_default=args.router_default,
     )
 
     app = create_app(cfg)

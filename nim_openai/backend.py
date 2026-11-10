@@ -290,6 +290,10 @@ def build_backend(cfg: Config) -> Backend:
         )
         return PlaygroundBackend(cfg, broker=broker, upstream=upstream)
 
+    if cfg.backend == "router":
+        from .router import RouterBackend
+        return RouterBackend(cfg)
+
     if cfg.backend == "nim":
         api_key = cfg.resolved_nim_api_key()
         if not api_key:

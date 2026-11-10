@@ -137,6 +137,24 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             len(req.tools or []),
         )
 
+        if getattr(backend, "is_router", False):
+            is_stream = bool(req.stream)
+            if is_stream:
+                metrics.record_start(stream=True)
+            response = await backend.proxy_chat(body)
+            if is_stream:
+                _finish("ok")
+            else:
+                usage = None
+                raw = getattr(response, "body", None)
+                if isinstance(raw, (bytes, bytearray)):
+                    try:
+                        usage = (json.loads(raw) or {}).get("usage")
+                    except ValueError:
+                        usage = None
+                _finish("ok", usage=usage)
+            return response
+
         if not req.stream:
             result = await backend.complete(req)
             _finish("ok", usage=result.get("usage"))

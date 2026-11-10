@@ -1,0 +1,172 @@
+"""Route public model names to existing local wrappers.
+
+Each wrapper keeps its own browser, hCaptcha broker, proxy and metrics.
+The router forwards requests and never fails over to another country.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+from starlette.responses import JSONResponse, StreamingResponse
+
+from .errors import OpenAIError
+
+
+def discover_instances(directory: str) -> dict[str, dict[str, str]]:
+    """Map each instance's public model name to its loopback wrapper URL."""
+    root = Path(directory).expanduser()
+    result: dict[str, dict[str, str]] = {}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return result
+    for name in names:
+        env_path = root / name / "env"
+        if not env_path.is_file():
+            continue
+        env: dict[str, str] = {}
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            env[key.strip()] = value
+        if "NIM_PORT" not in env:
+            continue
+        result[env.get("NIM_INSTANCE", name)] = {
+            "port": env.get("NIM_PORT", ""),
+            "proxy": env.get("NIM_PH_PROXY", ""),
+            "node": env.get("NIM_NODE_LABEL", "?"),
+            "url": f"http://127.0.0.1:{env.get('NIM_PORT', '')}",
+        }
+    return result
+
+
+class RouterBackend:
+    """Forward each request to the wrapper named by the model string.
+
+    Routing is explicit: an unknown name raises the OpenAI-style
+    ``model_not_found`` error and a failing wrapper never fails over to
+    another country.
+    """
+
+    def __init__(self, cfg: Any) -> None:
+        self.cfg = cfg
+        self.is_router = True
+        self.instances = discover_instances(cfg.router_instances_dir)
+        self._client: httpx.AsyncClient | None = None
+        self._refresh_lock = asyncio.Lock()
+        self._last_scan = 0.0
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(trust_env=False)
+        return self._client
+
+    def _route(self, model: str) -> tuple[str, dict[str, str]]:
+        name = self.cfg.router_default if model == "kimi-k3.1-pro" else model
+        entry = self.instances.get(name)
+        if entry is None:
+            raise OpenAIError(
+                f"The model `{model}` does not exist.",
+                status_code=404,
+                error_type="invalid_request_error",
+                code="model_not_found",
+            )
+        return name, entry
+
+    async def models(self) -> list[dict[str, Any]]:
+        await self.refresh()
+        return [
+            {
+                "id": name,
+                "object": "model",
+                "created": 0,
+                "owned_by": inst.get("node", "local"),
+            }
+            for name, inst in sorted(self.instances.items())
+        ]
+
+    async def health(self) -> dict[str, Any]:
+        await self.refresh()
+        statuses: list[dict[str, Any]] = []
+        for name, inst in self.instances.items():
+            try:
+                r = await self._get_client().get(inst["url"] + "/health", timeout=5.0)
+                ok = r.status_code == 200 and r.json().get("ok") is True
+                statuses.append({"name": name, "ok": ok})
+            except Exception as exc:  # noqa: BLE001 - health reports failures
+                statuses.append({"name": name, "ok": False, "error": str(exc)})
+        return {
+            "ok": bool(statuses) and all(s["ok"] for s in statuses),
+            "router": self.cfg.router_default,
+            "instances": statuses,
+            "instance_count": len(statuses),
+        }
+
+    async def refresh(self) -> None:
+        now = time.time()
+        if now - self._last_scan < 15:
+            return
+        async with self._refresh_lock:
+            if time.time() - self._last_scan < 15:
+                return
+            self.instances = discover_instances(self.cfg.router_instances_dir)
+            self._last_scan = time.time()
+
+    async def proxy_chat(
+        self, body: dict[str, Any]
+    ) -> JSONResponse | StreamingResponse:
+        """Forward one validated chat-completions body to its wrapper."""
+        await self.refresh()
+        model = str(body.get("model") or "")
+        _, inst = self._route(model)
+        url = inst["url"] + "/v1/chat/completions"
+        client = self._get_client()
+        if body.get("stream"):
+            cm = client.stream("POST", url, json=body)
+            upstream = await cm.__aenter__()
+            if upstream.status_code >= 400:
+                return await self._forward_error(cm, upstream)
+
+            async def stream():
+                try:
+                    async for chunk in upstream.aiter_bytes():
+                        yield chunk
+                finally:
+                    await cm.__aexit__(None, None, None)
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+        response = await client.post(url, json=body)
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = {"error": {"message": response.text[:400]}}
+        return JSONResponse(payload, status_code=response.status_code)
+
+    async def _forward_error(self, cm: Any, upstream: Any) -> JSONResponse:
+        try:
+            data = await upstream.aread()
+            status = upstream.status_code
+            try:
+                payload: Any = json.loads(data)
+            except ValueError:
+                payload = {"error": {"message": data.decode(errors="replace")[:400]}}
+        finally:
+            await cm.__aexit__(None, None, None)
+        return JSONResponse(payload, status_code=status)
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None

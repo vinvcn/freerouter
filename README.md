@@ -340,7 +340,49 @@ two concurrent       -> both 200 in ~3.0s
 
 Latency varies with backend scheduling; one non-stream run took 15.8s.
 
-### Live TPS dashboard (all instances)
+### Unified gateway — one endpoint, model picks the node
+
+`nim-router.service` runs a thin OpenAI-compatible gateway on
+`127.0.0.1:8011` (`nim_openai --backend router`). It is a **pure
+proxy**: it selects a wrapper by the request's `model` string, forwards
+the body unchanged (including base64 image data URLs and tools), and
+streams SSE back verbatim. Metrics stay per-wrapper — the dashboard
+still polls the wrappers directly, nothing is counted twice.
+
+```bash
+curl http://127.0.0.1:8011/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"kimi-k3.1-pro-ph01","messages":[{"role":"user","content":"你好"}]}'
+```
+
+- **Model = instance name.** `kimi-k3.1-pro-ph01` → wrapper on port
+  8000, `…-vietnam01` → 8001, `…-malaysia01` → 8002,
+  `…-thailand01` → 8003. Model names are **not rewritten** in the
+  forwarded request.
+- **Default model** `kimi-k3.1-pro` (no suffix) routes to ph01
+  (`--router-default` to change, `NIM_ROUTER_DEFAULT` env).
+- **Unknown model** → OpenAI-style 404
+  `{"error":{"code":"model_not_found", …}}`. No implicit failover to
+  another country.
+- `GET /v1/models` lists every discovered instance (owned_by = node
+  label); `GET /health` returns each wrapper's health.
+- Discovery: scans `~/.local/share/nim-openai/instances/*/env` at start
+  and every 15 s (lazy, on request), so adding an instance needs no
+  router restart. Instance directory: `NIM_ROUTER_INSTANCES_DIR` /
+  `--router-instances-dir`.
+- `nim-router.service` (installed + enabled by `nim-systemd.sh`) runs
+  on `127.0.0.1:8011` under `default.target`, `Restart=on-failure`.
+  It needs no browser, no proxy and no NVIDIA key; `trust_env=False`,
+  wrappers keep their own Clash listener.
+
+Verified live on 2026-11-10: `/v1/models` lists all four instances;
+non-stream default model → PH01 (`好的`, 114 tokens); stream via
+`…-thailand01` returns full SSE ending `[DONE]`; explicit
+`…-vietnam01` returns `vn-ok` from that node only; router-side
+`active_streams` stays 0 while wrappers report traffic (no
+double-counting).
+
+
 
 Each wrapper exposes `GET /metrics` — sliding-window token/throughput
 stats recorded in-process: token deltas are counted as stream chunks
@@ -376,6 +418,19 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   `/health`, `/metrics` and `/docs`. Served from the same cached data
   (no extra wrapper traffic); the HTML shell loads for any name and
   shows "unknown instance" client-side when the API 404s.
+  charts for TPS and active streams, and links to that wrapper's
+  `/health`, `/metrics` and `/docs`. Served from the same cached data
+  (no extra wrapper traffic); the HTML shell loads for any name and
+  shows "unknown instance" client-side when the API 404s.
+- **Connection info**: the overview has a unified-entry block
+  (Base URL `http://127.0.0.1:8011/v1/chat/completions`, a
+  `/v1/models` link, the default model → instance mapping, unknown →
+  `model_not_found`, and a live `x/y routes ready` counter). A new
+  Model column shows each instance's public model name, and each
+  detail page has a **Call this node** card: Base URL, Model, direct
+  wrapper URL, default-routing note, and a copyable curl example.
+  (`NIM_ROUTER_PORT`, `NIM_ROUTER_DEFAULT`, `NIM_ROUTER_DEFAULT_INSTANCE`
+  env vars mirror the router config.)
 - The `nim-dashboard.service` unit has no display dependency and is
   enabled under `default.target` (starts at boot, not at login).
 
@@ -514,13 +569,15 @@ hits are best-effort across backend replicas.
 ```
 kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
+nim_openai/router.py             unified gateway backend (model → wrapper)
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             per-instance Chrome + wrapper management
-scripts/nim-systemd.sh           install/enable systemd template units
+scripts/nim-systemd.sh           install/enable systemd units (restarts ALL wrappers)
 scripts/nim_dashboard.py         aggregated live TPS panel (port 8010)
 scripts/ph_chrome.py             per-instance Chrome launcher / token factory
-systemd/                         systemd template units (source of truth)
 systemd/                         systemd user units (source of truth)
+systemd/nim-router.service       unified gateway (port 8011)
+tests/                           unit tests
 tests/                           unit tests
 DESIGN.md                        UML/Mermaid design
 ANALYSIS.md                      full interaction write-up

@@ -29,6 +29,14 @@ POLL_INTERVAL_S = 1.0
 RESCAN_INTERVAL_S = 15.0
 HISTORY_LEN = 180  # ~3 minutes of per-second samples
 
+# Unified router (nim-router.service): what clients get told to call.
+ROUTER_PORT = int(os.environ.get("NIM_ROUTER_PORT", "8011"))
+ROUTER_V1 = f"http://127.0.0.1:{ROUTER_PORT}/v1"
+DEFAULT_MODEL = os.environ.get("NIM_ROUTER_DEFAULT", "kimi-k3.1-pro")
+DEFAULT_INSTANCE = os.environ.get(
+    "NIM_ROUTER_DEFAULT_INSTANCE", "kimi-k3.1-pro-ph01"
+)
+
 _lock = threading.Lock()
 # name -> {"config": {...}, "metrics": dict|None, "health": dict|None,
 #          "history": deque, "up": bool, "error": str|None,
@@ -263,6 +271,15 @@ PAGE = """<!DOCTYPE html>
   footer { color: #484f58; font-size: 12px; padding: 8px 20px; }
   a.name { color: #e6edf3; text-decoration: none; }
   a.name:hover { color: #58a6ff; text-decoration: underline; }
+  .entry { background: #10161f; border: 1px solid #21262d; border-radius: 8px;
+           padding: 10px 14px; margin: 12px 0 2px; display: flex; flex-wrap: wrap;
+           gap: 8px 40px; align-items: baseline; font-size: 13px; }
+  .entry .k { color: #8b949e; font-size: 11px; text-transform: uppercase;
+              letter-spacing: .05em; margin-bottom: 3px; }
+  .entry b { color: #58a6ff; }
+  .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          background: #161b22; border-radius: 4px; padding: 1px 6px;
+          color: #79c0ff; font-size: 12.5px; }
 </style>
 </head>
 <body>
@@ -271,9 +288,20 @@ PAGE = """<!DOCTYPE html>
   <span class="totals" id="totals">loading…</span>
 </header>
 <main>
+<div class="entry">
+  <div><div class="k">Unified API · OpenAI-compatible</div>
+       <span class="code">__ROUTER_V1__/chat/completions</span>
+       <span class="sub">·</span> <a class="sub" href="__ROUTER_V1__/models">/v1/models</a></div>
+  <div><div class="k">Model = instance name</div>
+       <span class="sub">model name in the request body selects the node ·
+       default <span class="code">__DEFAULT_MODEL__</span> → <span class="code">__DEFAULT_INSTANCE__</span> ·
+       unknown → <span class="code">model_not_found</span></span></div>
+  <div><div class="k">Routes</div>
+       <span class="sub" id="routestate">…</span></div>
+</div>
 <table>
   <thead><tr>
-    <th>Instance</th><th>Health</th><th>TPS 1s</th><th>TPS 10s</th>
+    <th>Instance</th><th>Model</th><th>Health</th><th>TPS 1s</th><th>TPS 10s</th>
     <th>TPS 60s</th><th>Active</th><th>req 60s</th><th>err 60s</th>
     <th>Tokens (in/out)</th><th>TPS 10s · last 3 min</th><th>Last error</th>
   </tr></thead>
@@ -309,6 +337,8 @@ async function tick() {
     `total TPS <b>${fmt(t.tps_10s)}</b> (10s) · ` +
     `<b>${fmt(t.tps_60s)}</b> (60s) · ` +
     `active streams <b>${t.active_streams}</b>`;
+  document.getElementById("routestate").textContent =
+    t.instances_up + "/" + t.instances + " ready via the unified API";
   const rows = document.getElementById("rows");
   rows.innerHTML = "";
   for (const inst of data.instances) {
@@ -322,6 +352,8 @@ async function tick() {
     tr.innerHTML = `
       <td><a class="name" href="/instance/${encodeURIComponent(inst.name)}">${inst.name}</a><br>
           <span class="sub">port ${inst.config.port} · ${inst.config.proxy} · ${inst.config.node}</span></td>
+      <td><span class="code">${inst.name}</span><br>
+          <span class="sub">${inst.config.node}</span></td>
       <td><span class="dot ${inst.up ? "ok" : "down"}"></span>${inst.up ? "ok" : "down"}${age}</td>
       <td class="num">${fmt(wins.tps_1s, 2)}</td>
       <td class="num tps">${fmt(wins.tps_10s, 2)}</td>
@@ -400,12 +432,17 @@ DETAIL_PAGE = """<!DOCTYPE html>
   .chart { margin-bottom: 12px; }
   .chart .k { color: #8b949e; font-size: 11px; text-transform: uppercase;
               letter-spacing: .05em; margin-bottom: 4px; }
-  footer { color: #484f58; font-size: 12px; padding: 8px 20px; }
+  .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          background: #161b22; border-radius: 4px; padding: 1px 6px;
+          color: #79c0ff; font-size: 12.5px; word-break: break-all; }
+  pre.curl { background: #161b22; border-radius: 6px; padding: 10px 12px;
+             margin: 6px 0 0; font-size: 12.5px; overflow-x: auto;
+             font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  button.copy { margin-top: 6px; background: #161b22; border: 1px solid #30363d;
+                border-radius: 5px; color: #79c0ff; font-size: 11px; padding: 3px 10px;
+                cursor: pointer; }
+  button.copy:hover { border-color: #58a6ff; color: #58a6ff; }
 </style>
-</head>
-<body>
-<header>
-  <a class="back" href="/">&larr; all instances</a>
   <h1 id="title">…</h1>
   <span class="status" id="status"><span class="dot"></span>loading…</span>
   <nav class="links" id="links"></nav>
@@ -427,12 +464,39 @@ DETAIL_PAGE = """<!DOCTYPE html>
       <div class="chart"><div class="k">Active streams</div><canvas id="ca"></canvas></div>
     </div>
   </div>
+  <div class="card" id="connect" style="margin-top:16px">
+    <h2>Call this node · via the unified API</h2>
+    <table id="conn"></table>
+    <pre class="curl" id="curlbox"></pre>
+    <button class="copy" id="copybtn" type="button">copy curl</button>
+  </div>
   <div id="lasterr" class="errbox hidden"></div>
 </main>
 <footer>auto-refreshes every 1s · data from the dashboard poller (no extra wrapper traffic)</footer>
 <script>
 const NAME = decodeURIComponent(location.pathname.split("/").pop() || "");
+const ROUTER_V1 = "__ROUTER_V1__";
+const DEFAULT_MODEL = "__DEFAULT_MODEL__";
+const DEFAULT_INSTANCE = "__DEFAULT_INSTANCE__";
 const fmt = (v, d=1) => (v==null ? "–" : Number(v).toFixed(d));
+function curlFor(model) {
+  return "curl " + ROUTER_V1 + "/chat/completions \\\n" +
+    "  -H 'content-type: application/json' \\\n" +
+    "  -d " + JSON.stringify(JSON.stringify({
+      model: model,
+      messages: [{role: "user", content: "你好"}],
+    }));
+}
+document.getElementById("copybtn").addEventListener("click", async () => {
+  const btn = document.getElementById("copybtn");
+  try {
+    await navigator.clipboard.writeText(document.getElementById("curlbox").textContent);
+    btn.textContent = "copied ✓";
+  } catch {
+    btn.textContent = "select & copy manually";
+  }
+  setTimeout(() => { btn.textContent = "copy curl"; }, 1500);
+});
 function row(k, v) { return "<tr><th>" + k + "</th><td>" + v + "</td></tr>"; }
 function cardHTML(cls, k, v) {
   return "<div class='card " + cls + "'><div class='k'>" + k +
@@ -509,6 +573,18 @@ async function tick() {
     row("Last success",
         inst.last_success_age_s == null ? "never" : fmt(inst.last_success_age_s, 0) + "s ago");
 
+  document.getElementById("conn").innerHTML =
+    row("Base URL", "<span class='code'>" + ROUTER_V1 + "</span>") +
+    row("Model", "<span class='code'>" + NAME + "</span>") +
+    row("Route", ROUTER_V1 + "/chat/completions") +
+    row("Direct wrapper", "<span class='code'>" + base + "/v1</span>") +
+    (NAME === DEFAULT_INSTANCE
+      ? row("Default", "<span class='sub'>" + DEFAULT_MODEL +
+            " (no -ph01 suffix) routes here too</span>") : "")
+    + row("Wrong model", "unknown model → <span class='code'>model_not_found</span> · no failover");
+  const curlBox = document.getElementById("curlbox");
+  curlBox.textContent = curlFor(NAME);
+
   const winRow = (label, s) =>
     "<tr><th>" + label + "</th>" +
     "<td class='num'>" + fmt(w["tps_" + s], 2) + "</td>" +
@@ -559,6 +635,22 @@ setInterval(tick, 1000);
 """
 
 
+def overview_page() -> str:
+    return (
+        PAGE.replace("__ROUTER_V1__", ROUTER_V1)
+        .replace("__DEFAULT_MODEL__", DEFAULT_MODEL)
+        .replace("__DEFAULT_INSTANCE__", DEFAULT_INSTANCE)
+    )
+
+
+def detail_page() -> str:
+    return (
+        DETAIL_PAGE.replace("__ROUTER_V1__", ROUTER_V1)
+        .replace("__DEFAULT_MODEL__", DEFAULT_MODEL)
+        .replace("__DEFAULT_INSTANCE__", DEFAULT_INSTANCE)
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
@@ -578,10 +670,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
         elif path in ("/", "/index.html"):
-            body = PAGE.encode("utf-8")
+            body = overview_page().encode("utf-8")
             ctype = "text/html; charset=utf-8"
         elif path.startswith("/instance/"):
-            body = DETAIL_PAGE.encode("utf-8")
+            body = detail_page().encode("utf-8")
             ctype = "text/html; charset=utf-8"
         else:
             self.send_error(404)
