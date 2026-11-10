@@ -45,6 +45,19 @@ def test_default_and_unknown_routing(tmp_path) -> None:
     assert "model_not_found" in exc.value.to_dict()["error"]["code"]
 
 
+def test_router_client_has_wrapper_timeouts(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    cfg = Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        connect_timeout=15.0,
+        read_timeout=300.0,
+    )
+    router = RouterBackend(cfg)
+    client = router._get_client()
+    assert client.timeout.read == 300.0
+    assert client.timeout.connect == 15.0
+
+
 class FakeHTTPResponse:
     def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
         self.status_code = status_code

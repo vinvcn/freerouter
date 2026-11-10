@@ -70,7 +70,16 @@ class RouterBackend:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(trust_env=False)
+            self._client = httpx.AsyncClient(
+                trust_env=False,
+                # A wrapper can take tens of seconds to mint a captcha and
+                # stream a long answer; never let an httpx default cut that.
+                timeout=httpx.Timeout(
+                    timeout=self.cfg.read_timeout,
+                    connect=self.cfg.connect_timeout,
+                    pool=self.cfg.connect_timeout,
+                ),
+            )
         return self._client
 
     def _route(self, model: str) -> tuple[str, dict[str, str]]:
