@@ -70,6 +70,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--read-timeout", type=float, default=300.0)
     s.add_argument("--mint-timeout", type=float, default=30.0)
     s.add_argument("--log-level", default="INFO")
+    s.add_argument(
+        "--freeze-idle",
+        action="store_true",
+        help="Freeze the Playground tab when idle (save CPU)",
+    )
+    s.add_argument(
+        "--idle-freeze-after-s",
+        type=float,
+        default=120.0,
+        help="Seconds of inactivity before freezing the page",
+    )
     return parser
 
 
@@ -107,6 +118,8 @@ def main() -> None:
         read_timeout=args.read_timeout,
         mint_timeout=args.mint_timeout,
         log_level=args.log_level,
+        freeze_idle=args.freeze_idle,
+        idle_freeze_after_s=args.idle_freeze_after_s,
         router_instances_dir=args.router_instances_dir,
         router_default=args.router_default,
     )

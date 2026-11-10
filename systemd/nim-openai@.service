@@ -10,7 +10,7 @@ WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
 EnvironmentFile=/home/pc/.local/share/nim-openai/instances/%i/env
 Environment=PYTHONUNBUFFERED=1
 ExecStartPre=/bin/sh -c 'test -s %h/.local/share/nim-openai/instances/%i/ph-chrome.ws'
-ExecStart=/bin/sh -c 'exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port "$NIM_PORT" --max-concurrency 2 --proxy "$NIM_PH_PROXY" --cdp-transport ws --cdp-ws "$(cat "$NIM_INSTANCE_DIR/ph-chrome.ws")"'
+ExecStart=/bin/sh -c 'FREEZE_ARGS=""; if [ "$NIM_FREEZE_IDLE" = "1" ]; then FREEZE_ARGS="--freeze-idle --idle-freeze-after-s $NIM_IDLE_FREEZE_AFTER_S"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port "$NIM_PORT" --max-concurrency 2 --proxy "$NIM_PH_PROXY" --cdp-transport ws --cdp-ws "$(cat "$NIM_INSTANCE_DIR/ph-chrome.ws")" $FREEZE_ARGS'
 StandardOutput=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
 StandardError=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
 Restart=on-failure

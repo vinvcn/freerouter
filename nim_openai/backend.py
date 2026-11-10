@@ -19,6 +19,7 @@ from .cdp import CDPClient, CDPTransport
 from .config import Config
 from .errors import UpstreamHTTPError
 from .harness_cdp import HarnessCDPClient
+from .idle import IdleFreezer
 from .sse import iter_sse_json
 from .tokens import TokenBroker
 from .upstream import UpstreamClient
@@ -46,9 +47,11 @@ class StreamHandle:
         self._expose_reasoning = expose_reasoning
         self._model = model
         self._release = release
+        self._release = release
         self._closed = False
         self.usage: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {}
+        self._on_close: Callable[[], Any] | None = None
 
     async def chunks(self) -> AsyncIterator[dict[str, Any]]:
         try:
@@ -74,6 +77,9 @@ class StreamHandle:
                 yield make_usage_chunk(meta, self.usage)
         finally:
             await self.close()
+            if self._on_close is not None:
+                await self._on_close()
+                self._on_close = None
 
     async def close(self) -> None:
         if self._closed:
@@ -85,6 +91,9 @@ class StreamHandle:
             if self._release is not None:
                 self._release()
                 self._release = None
+            if self._on_close is not None:
+                await self._on_close()
+                self._on_close = None
 
 
 class Backend(Protocol):
@@ -107,6 +116,14 @@ class PlaygroundBackend:
         self.broker = broker
         self.upstream = upstream
         self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        self._freezer: IdleFreezer | None = None
+        if cfg.freeze_idle:
+            self._freezer = IdleFreezer(
+                broker.cdp,
+                page_url_substr=cfg.page_url_substr,
+                idle_after_s=cfg.idle_freeze_after_s,
+            )
 
     async def models(self) -> list[dict[str, Any]]:
         return [
@@ -131,6 +148,8 @@ class PlaygroundBackend:
         return result
 
     async def open_stream(self, req: ChatRequest) -> StreamHandle:
+        if self._freezer is not None:
+            await self._freezer.wake()
         payload = build_upstream_payload(req, self.cfg)
         include_usage = wants_usage(req)
 
@@ -158,7 +177,7 @@ class PlaygroundBackend:
                     )
                     await asyncio.sleep(delay)
                 else:
-                    return StreamHandle(
+                    handle = StreamHandle(
                         cm,
                         response,
                         include_usage=include_usage,
@@ -166,6 +185,9 @@ class PlaygroundBackend:
                         model=req.model,
                         release=self._semaphore.release,
                     )
+                    if self._freezer is not None:
+                        handle._on_close = self._freezer.done
+                    return handle
             if last_error is not None:
                 raise last_error
             raise RuntimeError("unreachable")

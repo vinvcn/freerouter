@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -310,7 +311,13 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
         log.info("backend=%s model=%s", cfg.backend, cfg.model)
+        freezer = getattr(backend, "_freezer", None)
+        task: asyncio.Task[None] | None = None
+        if freezer is not None:
+            task = asyncio.create_task(freezer.watchdog())
         yield
+        if task is not None:
+            task.cancel()
         await backend.close()
 
     app = Starlette(

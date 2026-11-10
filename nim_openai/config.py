@@ -59,8 +59,14 @@ class Config:
     log_level: str = "INFO"
 
     # unified local router backend
-    router_instances_dir: str = "~/.local/share/nim-openai/instances"
+    router_instances_dir: str = os.environ.get(
+        "NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"
+    )
     router_default: str = "kimi-k3.1-pro-ph01"
+
+    # idle page freeze (save CPU when no requests are in flight)
+    freeze_idle: bool = False
+    idle_freeze_after_s: float = 120.0
 
     def resolved_cdp_ws(self) -> str:
         if self.cdp_ws:

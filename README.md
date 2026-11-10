@@ -248,6 +248,8 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
 | `NIM_TAB_LABEL` | Playground tab title |
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
+| `NIM_FREEZE_IDLE` | `1` = freeze the Playground tab when idle (default `0`) |
+| `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing (default `120`) |
 
 Current instances:
 
@@ -438,6 +440,30 @@ Verified live on 2026-11-08: during a streamed generation the panel's
 TPS climbed in real time (ctok 122 → 128 → 134 → … with
 `active_streams=1`), and PH instance traffic from a real client showed
 `tps_10s ≈ 9.4` without any synthetic load.
+
+### Idle page freeze — save ~60% CPU per idle instance
+
+Each Playground tab runs hCaptcha + React JS continuously (~45–57% CPU in
+the renderer + ~18% in the GPU process, even with no traffic). With
+`NIM_FREEZE_IDLE=1` in an instance's env, the wrapper freezes its tab via
+CDP `Page.setWebLifecycleState {frozen}` after `NIM_IDLE_FREEZE_AFTER_S`
+(default 120s) without requests, and activates it again just before
+minting the next captcha token.
+
+Measured (15s `/proc/stat` sampling): idle tab renderer drops from
+~45–57% to **~0%**; the first request after a freeze wakes the page
+(`playground page activated` in the wrapper log) and completes normally.
+Freeze is best-effort: any CDP failure is logged at debug level and never
+fails a request. Note `ps` `%CPU` shows the **process-lifetime average**,
+so a long-lived frozen renderer still displays ~50% — sample `/proc/stat`
+deltas (or check `page frozen after … idle` in the wrapper log) to see
+the real state.
+
+**Do not use headless Chrome to save CPU** (tested on this machine,
+2026-11-10): `--headless=new` forces SwiftShader software rendering, so
+the gpu-process alone burns 54–96% CPU — worse than headed. Functional
+smoke (captcha + completion) does pass in headless; it is only a CPU
+regression.
 
 ## What the page does
 
