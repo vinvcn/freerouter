@@ -21,3 +21,7 @@ venv/
 
 # macOS
 .DS_Store
+
+# Worktrees (managed by wt — see /home/pc/projects/environments/worktrees/WORKTREE.md)
+.worktree/
+.worktree_registry

@@ -63,6 +63,9 @@ class Config:
         "NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"
     )
     router_default: str = "kimi-k3.1-pro-ph01"
+    router_affinity_ttl_s: float = float(
+        os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")
+    )
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False

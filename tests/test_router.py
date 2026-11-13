@@ -137,7 +137,8 @@ async def test_models_lists_instances(tmp_path, monkeypatch) -> None:
     r = await client.get("/v1/models")
     assert r.status_code == 200
     data = r.json()["data"]
-    assert [m["id"] for m in data] == ["kimi-k3.1-pro-ph01"]
+    assert [m["id"] for m in data] == ["kimi-k3.1-pro", "kimi-k3.1-pro-ph01"]
+    assert data[0]["owned_by"] == "auto"
     await client.aclose()
     await backend.close()
 

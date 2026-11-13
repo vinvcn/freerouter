@@ -361,9 +361,16 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   8000, `…-vietnam01` → 8001, `…-malaysia01` → 8002,
   `…-thailand01` → 8003. Model names are **not rewritten** in the
   forwarded request.
-- **Default model** `kimi-k3.1-pro` (no suffix) routes to ph01
-  (`--router-default` to change, `NIM_ROUTER_DEFAULT` env).
-- **Unknown model** → OpenAI-style 404
+- **Default model** `kimi-k3.1-pro` uses short-lived sticky routing across
+  all healthy configured wrappers. The initial system/user context and tools
+  form a SHA-256 session key; the router stores only that hash and a node name.
+  Repeated turns prefer the same node for prefix-cache locality, while a full
+  node (2 local in-flight requests) spills to the least-loaded free node.
+  Affinity expires after 5 minutes, so frozen/idle nodes lose old stickiness
+  naturally; no keepalive or special frozen health check is needed.
+  `--router-default` / `NIM_ROUTER_DEFAULT` remains the fallback when the
+  generic route cannot be resolved. `NIM_ROUTER_AFFINITY_TTL_S` changes the
+  affinity expiry (default 300 s, aligned with idle page freezing).
   `{"error":{"code":"model_not_found", …}}`. No implicit failover to
   another country.
 - `GET /v1/models` lists every discovered instance (owned_by = node

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>如何连接和使用 · NIM 自动路由</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d1117;color:#c9d1d9;font:16px/1.7 -apple-system,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif}main{max-width:980px;margin:auto;padding:32px 24px 48px}h1{color:#e6edf3;font-size:30px;margin:0 0 10px}h2{color:#e6edf3;font-size:21px;margin:34px 0 12px}p{margin:10px 0}.muted,.small{color:#8b949e;font-size:14px}.note{background:#10161f;border:1px solid #30363d;border-radius:8px;padding:16px 20px;margin:20px 0}.big{font-size:18px;color:#e6edf3}code{background:#161b22;color:#79c0ff;padding:2px 6px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}pre{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:16px;overflow:auto;color:#c9d1d9;font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}pre code{background:none;padding:0;color:inherit}table{width:100%;border-collapse:collapse;background:#10161f}td,th{padding:12px;border-bottom:1px solid #21262d;text-align:left;vertical-align:top}th{color:#8b949e}a{color:#79c0ff}ol{padding-left:24px}.check{color:#3fb950;font-weight:bold}footer{color:#8b949e;font-size:13px;margin-top:30px;border-top:1px solid #21262d;padding-top:16px}@media(max-width:650px){body{font-size:14px}main{padding:20px 14px}pre{font-size:12px}td,th{padding:8px}}
+</style>
+</head>
+<body><main>
+<h1>如何连接和使用？</h1>
+<p class="muted">NIM 自动路由 · OpenAI 兼容接口 · 连接方式与调用示例</p>
+<div class="note"><span class="big">所有请求都发送到同一个地址：</span><br>
+<code>http://127.0.0.1:8011/v1/chat/completions</code><br>
+<span class="small">Base URL：<code>http://127.0.0.1:8011/v1</code> · API Key 填 <code>dummy</code>（当前本地服务不校验）</span></div>
+<h2>1. 选择连接方式</h2>
+<table>
+<tr><th>你想怎么做</th><th>Model 填什么</th><th>会发生什么</th></tr>
+<tr><td>自动选择空闲节点（推荐）</td><td><code>kimi-k3.1-pro</code></td><td>自动分配；同一会话优先复用节点。</td></tr>
+<tr><td>固定使用某个节点</td><td><code>kimi-k3.1-pro-ph01</code></td><td>只走 PH01，不自动转移。</td></tr>
+<tr><td>固定其他节点</td><td><code>kimi-k3.1-pro-vietnam01</code><br><code>kimi-k3.1-pro-malaysia01</code><br><code>kimi-k3.1-pro-thailand01</code></td><td>分别固定到 Vietnam、Malaysia、Thailand。</td></tr>
+</table>
+<h2>2. 最简单：用 curl 发一句话</h2>
+<p>把下面整段复制到终端运行：</p>
+<pre><code>curl http://127.0.0.1:8011/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "kimi-k3.1-pro",
+    "messages": [
+      {"role": "user", "content": "你好，请回复：连接成功"}
+    ]
+  }'</code></pre>
+<p>返回 JSON 中的 <code>choices[0].message.content</code> 就是模型回答。</p>
+<h2>3. 用 Python / OpenAI SDK</h2>
+<p>先安装 SDK：<code>pip install openai</code></p>
+<pre><code>from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8011/v1",
+    api_key="dummy",
+)
+
+response = client.chat.completions.create(
+    model="kimi-k3.1-pro",
+    messages=[
+        {"role": "user", "content": "你好，请回复：连接成功"}
+    ],
+)
+
+print(response.choices[0].message.content)</code></pre>
+<p>固定节点时，只需把 <code>model</code> 改为 <code>kimi-k3.1-pro-ph01</code>。</p>
+<h2>4. 使用流式输出</h2>
+<p>请求中加入 <code>"stream": true</code>，接口会返回 SSE 流，直到 <code>[DONE]</code>。</p>
+<pre><code>curl http://127.0.0.1:8011/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "kimi-k3.1-pro",
+    "stream": true,
+    "messages": [{"role": "user", "content": "写一句短诗"}]
+  }'</code></pre>
+<h2>5. 接入 OpenCode</h2>
+<p>在 <code>~/.config/opencode/opencode.json</code> 中添加 OpenAI-compatible provider：</p>
+<pre><code>{
+  "providers": {
+    "nimlocal": {
+      "name": "NVIDIA Playground (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8011/v1",
+        "apiKey": "dummy",
+        "headerTimeout": 600000
+      },
+      "models": {
+        "kimi-k3.1-pro": {
+          "name": "Kimi K3.1 Pro (Auto Router)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": {"supported": true}
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens",
+            "streamUsage": true
+          }
+        }
+      }
+    }
+  }
+}</code></pre>
+<p>然后选择 <code>nimlocal/kimi-k3.1-pro</code>，或运行：</p>
+<pre><code>opencode run --model nimlocal/kimi-k3.1-pro "解释这个项目"</code></pre>
+<h2>6. 检查是否正常</h2>
+<p><span class="check">看板：</span><a href="http://127.0.0.1:8010/">http://127.0.0.1:8010/</a></p>
+<p><span class="check">模型列表：</span><a href="http://127.0.0.1:8011/v1/models">http://127.0.0.1:8011/v1/models</a></p>
+<p><span class="check">健康状态：</span><a href="http://127.0.0.1:8011/health">http://127.0.0.1:8011/health</a></p>
+<p class="small">注意：这些地址是本机回环地址（127.0.0.1），应在运行该服务的机器上访问；如果服务停止，连接会失败。</p>
+<footer>提示：默认模型自动路由；完整节点名固定路由。每节点最多 2 个并发请求，满载时自动转移。</footer>
+</main></body></html>

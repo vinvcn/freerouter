@@ -153,8 +153,68 @@ def test_api_stats_aggregates(dash) -> None:
     assert stats["ok"] is True
     assert stats["totals"]["instances"] == 2
     assert stats["totals"]["instances_up"] == 1
+    assert stats["totals"]["tps_10s"] == 5.0
+    assert len(stats["global_tps_history"]) == 4
+    assert stats["global_tps_history"][-1][1] == 5.2
     names = [i["name"] for i in stats["instances"]]
     assert names == ["alpha", "beta"]
+
+
+def test_global_tps_history_aligns_samples_and_omits_stale_nodes(dash) -> None:
+    alpha = fake_entry("alpha")
+    beta = fake_entry("beta")
+    now = time.time()
+    alpha["history"] = [[now - 10, 1.0, 2.0, 0.0, 0],
+                        [now - 1, 3.0, 4.0, 0.0, 0]]
+    beta["history"] = [[now - 9.5, 2.0, 5.0, 0.0, 0]]
+    alpha = dash._instance_snapshot("alpha", alpha, now)
+    beta = dash._instance_snapshot("beta", beta, now)
+    history = dash.global_tps_history([alpha, beta], now)
+    assert [row[1] for row in history] == [2.0, 7.0, 4.0]
+
+
+def test_router_history_tracks_rates_and_deltas(dash) -> None:
+    dash.router_history.clear()
+    dash.router_state["routing"] = None
+    dash.record_router_sample({
+        "inflight": {"alpha": 1, "beta": 1},
+        "prompt_tokens_total": 100,
+        "cached_tokens_total": 0,
+        "overflow_routes": 1,
+    }, 10.0)
+    dash.record_router_sample({
+        "inflight": {"alpha": 2, "beta": 0},
+        "prompt_tokens_total": 300,
+        "cached_tokens_total": 150,
+        "overflow_routes": 3,
+    }, 11.0)
+    dash.record_router_sample({
+        "inflight": {},
+        "prompt_tokens_total": 300,
+        "cached_tokens_total": 150,
+        "overflow_routes": 3,
+    }, 12.0)
+    dash.router_state["routing"] = {"overflow_routes": 3}
+    stats = dash.api_stats()
+    assert stats["router_history"] == [
+        [10.0, 2, None, 1],
+        [11.0, 2, 75.0, 2],
+        [12.0, 0, None, 0],
+    ]
+
+
+def test_router_history_ignores_missing_data_and_counter_reset(dash) -> None:
+    dash.router_history.clear()
+    dash.router_state["routing"] = None
+    dash.record_router_sample(None, 1.0)
+    dash.record_router_sample({
+        "inflight": {"alpha": 1},
+        "prompt_tokens_total": 100,
+        "cached_tokens_total": 50,
+        "overflow_routes": 0,
+    }, 2.0)
+    assert dash.router_history[0][1:] == [None, None, None]
+    assert dash.router_history[1][1:] == [1, None, 0]
 
 
 def test_http_routes(dash) -> None:

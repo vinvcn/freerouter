@@ -31,6 +31,11 @@ def build_parser() -> argparse.ArgumentParser:
     r = parser.add_argument_group("router backend")
     r.add_argument("--router-instances-dir", default=os.environ.get("NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"))
     r.add_argument("--router-default", default="kimi-k3.1-pro-ph01")
+    r.add_argument(
+        "--router-affinity-ttl-s",
+        type=float,
+        default=float(os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")),
+    )
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -122,6 +127,7 @@ def main() -> None:
         idle_freeze_after_s=args.idle_freeze_after_s,
         router_instances_dir=args.router_instances_dir,
         router_default=args.router_default,
+        router_affinity_ttl_s=args.router_affinity_ttl_s,
     )
 
     app = create_app(cfg)

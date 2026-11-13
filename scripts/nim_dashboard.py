@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 INSTANCES_DIR = os.path.expanduser("~/.local/share/nim-openai/instances")
 PORT = int(os.environ.get("NIM_DASHBOARD_PORT", "8010"))
@@ -43,6 +44,57 @@ _lock = threading.Lock()
 #          "updated": float, "last_success": float}
 state: dict[str, dict] = {}
 _pollers: dict[str, threading.Thread] = {}
+# Router metrics are stored separately from instance state to avoid
+# api_stats treating the router entry as a wrapper instance.
+router_state: dict = {"routing": None, "updated": 0.0}
+router_history: deque = deque(maxlen=HISTORY_LEN)
+
+
+def record_router_sample(routing: dict | None, now: float) -> None:
+    """Record current values and counter deltas for the overview charts."""
+    if routing is None:
+        router_history.append([now, None, None, None])
+        return
+    previous = router_state.get("routing") or {}
+    inflight = routing.get("inflight") or {}
+    active = sum(int(value or 0) for value in inflight.values())
+    prompt = int(routing.get("prompt_tokens_total") or 0)
+    cached = int(routing.get("cached_tokens_total") or 0)
+    old_prompt = int(previous.get("prompt_tokens_total") or 0)
+    old_cached = int(previous.get("cached_tokens_total") or 0)
+    prompt_delta = prompt - old_prompt
+    cached_delta = cached - old_cached
+    cache_rate = (
+        cached_delta / prompt_delta * 100
+        if previous and prompt_delta > 0 and cached_delta >= 0
+        else None
+    )
+    old_overflow = int(previous.get("overflow_routes") or 0)
+    current_overflow = int(routing.get("overflow_routes") or 0)
+    overflow = (
+        max(0, current_overflow - old_overflow)
+        if current_overflow >= old_overflow else 0
+    )
+    router_history.append([now, active, cache_rate, overflow])
+    router_state["routing"] = routing
+
+
+def router_poll_loop() -> None:
+    """Poll only /metrics: never wake a Playground tab for the dashboard."""
+    url = f"http://127.0.0.1:{ROUTER_PORT}/metrics"
+    while True:
+        routing = None
+        try:
+            metrics = _fetch_json(url)
+            routing = metrics.get("routing")
+        except (urllib.error.URLError, OSError, ValueError):
+            routing = None
+        with _lock:
+            now = time.time()
+            record_router_sample(routing, now)
+            router_state["routing"] = routing
+            router_state["updated"] = now
+        time.sleep(POLL_INTERVAL_S)
 
 
 # -- discovery ----------------------------------------------------------
@@ -203,6 +255,39 @@ def api_instance(name: str) -> dict:
         }
 
 
+def global_tps_history(instances: list[dict], now: float) -> list[list[float]]:
+    """Sum TPS 10s across nodes, aligning their independently polled clocks.
+
+    A missing node sample means no data at that instant, not zero throughput.
+    Only sum nodes with a sample at most two seconds older than the newest one.
+    """
+    points = sorted(
+        (float(row[0]), float(row[2]))
+        for inst in instances
+        for row in inst["history"]
+        if now - float(row[0]) <= HISTORY_LEN
+    )
+    timeline: list[list[float]] = []
+    latest_by_node: dict[str, tuple[float, float]] = {}
+    positions = {inst["config"]["name"]: 0 for inst in instances}
+    for ts in sorted({ts for ts, _ in points}):
+        for inst in instances:
+            history = inst["history"]
+            index = positions[inst["name"]]
+            while index < len(history) and float(history[index][0]) <= ts:
+                latest_by_node[inst["name"]] = (
+                    float(history[index][0]), float(history[index][2])
+                )
+                index += 1
+            positions[inst["name"]] = index
+        total = sum(
+            value for sample_ts, value in latest_by_node.values()
+            if ts - sample_ts <= POLL_INTERVAL_S * 2
+        )
+        timeline.append([ts, round(total, 3)])
+    return timeline
+
+
 def api_stats() -> dict:
     now = time.time()
     with _lock:
@@ -229,6 +314,9 @@ def api_stats() -> dict:
             "instances_up": sum(1 for i in instances if i["up"]),
         },
         "instances": instances,
+        "global_tps_history": global_tps_history(instances, now),
+        "router": router_state.get("routing"),
+        "router_history": list(router_history),
     }
 
 
@@ -242,81 +330,188 @@ PAGE = """<!DOCTYPE html>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #0d1117; color: #c9d1d9;
-         font: 14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { padding: 14px 20px 10px; border-bottom: 1px solid #21262d;
-           display: flex; gap: 24px; align-items: baseline; flex-wrap: wrap; }
-  header h1 { font-size: 17px; margin: 0; color: #e6edf3; }
-  .totals { color: #8b949e; font-size: 13px; }
-  .totals b { color: #58a6ff; font-size: 15px; }
-  main { padding: 14px 20px 30px; }
-  table { border-collapse: collapse; width: 100%; }
-  th { text-align: left; color: #8b949e; font-weight: 600; font-size: 12px;
-       text-transform: uppercase; letter-spacing: .04em;
-       padding: 6px 10px; border-bottom: 1px solid #21262d; }
-  td { padding: 9px 10px; border-bottom: 1px solid #161b22; vertical-align: middle; }
-  tr:hover td { background: #10161f; }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
-         margin-right: 7px; background: #484f58; }
-  .dot.ok { background: #3fb950; box-shadow: 0 0 6px #3fb95088; }
-  .dot.down { background: #f85149; box-shadow: 0 0 6px #f8514988; }
-  .name { color: #e6edf3; font-weight: 600; }
-  .sub { color: #8b949e; font-size: 12px; }
-  .num { font-variant-numeric: tabular-nums; }
-  .tps { color: #58a6ff; font-weight: 700; font-size: 15px; }
-  .active { color: #d29922; font-weight: 600; }
-  .err { color: #f85149; font-size: 12px; max-width: 260px;
+         font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  header { max-width: 1400px; margin: auto; padding: 24px 20px 14px;
+           display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 24px; margin: 0; color: #e6edf3; }
+  h2 { font-size: 19px; margin: 28px 0 10px; color: #e6edf3; }
+  .totals { color: #8b949e; align-self: center; }
+  main { max-width: 1400px; margin: auto; padding: 0 20px 30px; }
+  .summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .summary > div { background: #10161f; border: 1px solid #30363d;
+                   border-radius: 8px; padding: 18px; }
+  .summary .label { display: block; color: #8b949e; }
+  .summary strong { display: block; color: #58a6ff; font-size: 38px; line-height: 1.3; }
+  .summary span:last-child { color: #8b949e; font-size: 13px; }
+  .hint { color: #8b949e; font-size: 14px; }
+  .trend { display: block; width: 100%; height: 70px; margin-top: 14px; }
+  .summary .chart-label { display: block; color: #8b949e; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; background: #10161f; font-size: 14px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #21262d; text-align: left;
+           vertical-align: middle; }
+  th { color: #8b949e; font-size: 12px; white-space: nowrap; }
+  .tps { color: #58a6ff; font-weight: 700; }
+  .err { color: #f85149; font-size: 12px; max-width: 200px;
          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  canvas { background: #0d1117; }
-  .stale { opacity: .55; }
-  footer { color: #484f58; font-size: 12px; padding: 8px 20px; }
-  a.name { color: #e6edf3; text-decoration: none; }
-  a.name:hover { color: #58a6ff; text-decoration: underline; }
-  .entry { background: #10161f; border: 1px solid #21262d; border-radius: 8px;
-           padding: 10px 14px; margin: 12px 0 2px; display: flex; flex-wrap: wrap;
-           gap: 8px 40px; align-items: baseline; font-size: 13px; }
-  .entry .k { color: #8b949e; font-size: 11px; text-transform: uppercase;
-              letter-spacing: .05em; margin-bottom: 3px; }
-  .entry b { color: #58a6ff; }
-  .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          background: #161b22; border-radius: 4px; padding: 1px 6px;
-          color: #79c0ff; font-size: 12.5px; }
+  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px; padding: 0 20px 20px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+         margin-right: 8px; background: #484f58; }
+  .dot.ok { background: #3fb950; }
+  .dot.down { background: #f85149; }
+  .name { color: #e6edf3; text-decoration: none; }
+  .name:hover { color: #58a6ff; text-decoration: underline; }
+  .sub { color: #8b949e; font-size: 13px; }
+  .active { font-size: 20px; font-weight: 600; }
+  .api { margin-top: 22px; color: #8b949e; font-size: 14px; line-height: 2; }
+  code { background: #161b22; color: #79c0ff; padding: 2px 6px; border-radius: 4px; }
+  @media (max-width: 1000px) { .summary { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 650px) {
+    th, td { padding: 8px 6px; font-size: 12px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>NIM instances — live TPS</h1>
-  <span class="totals" id="totals">loading…</span>
-</header>
+<header><h1>NIM 自动路由</h1><span class="totals" id="totals">读取中…</span></header>
 <main>
-<div class="entry">
-  <div><div class="k">Unified API · OpenAI-compatible</div>
-       <span class="code">__ROUTER_V1__/chat/completions</span>
-       <span class="sub">·</span> <a class="sub" href="__ROUTER_V1__/models">/v1/models</a></div>
-  <div><div class="k">Model = instance name</div>
-       <span class="sub">model name in the request body selects the node ·
-       default <span class="code">__DEFAULT_MODEL__</span> → <span class="code">__DEFAULT_INSTANCE__</span> ·
-       unknown → <span class="code">model_not_found</span></span></div>
-  <div><div class="k">Routes</div>
-       <span class="sub" id="routestate">…</span></div>
-</div>
-<table>
-  <thead><tr>
-    <th>Instance</th><th>Model</th><th>Health</th><th>TPS 1s</th><th>TPS 10s</th>
-    <th>TPS 60s</th><th>Active</th><th>req 60s</th><th>err 60s</th>
-    <th>Tokens (in/out)</th><th>TPS 10s · last 3 min</th><th>Last error</th>
-  </tr></thead>
-  <tbody id="rows"></tbody>
-</table>
+  <div class="summary">
+    <div><span class="label">全局 TPS</span><strong id="global-tps">–</strong><span>tokens / 秒（10 秒平均）</span>
+      <canvas id="global-tps-trend" class="trend" tabindex="0"
+              title="最近 3 分钟所有节点的 TPS 10s 之和"></canvas>
+      <span class="chart-label">最近 3 分钟 · 所有节点输出速度之和</span></div>
+    <div><span class="label">正在处理</span><strong id="active">–</strong><span>条请求</span>
+      <canvas id="active-trend" class="trend" title="最近 3 分钟并发请求数"></canvas>
+      <span class="chart-label">最近 3 分钟 · 并发请求数</span></div>
+    <div><span class="label">缓存命中率</span><strong id="cache">–</strong><span>越高越好</span>
+      <canvas id="cache-trend" class="trend" title="最近 3 分钟每批请求的缓存命中率"></canvas>
+      <span class="chart-label">最近 3 分钟 · 0–100%</span></div>
+    <div><span class="label">满载转移</span><strong id="overflow">–</strong><span>次（累计）</span>
+      <canvas id="overflow-trend" class="trend" title="最近 3 分钟每秒新增转移次数"></canvas>
+      <span class="chart-label">最近 3 分钟 · 每秒新增次数</span></div>
+  </div>
+  <p class="hint">同一会话尽量走同一节点；节点满 2 条就转去空闲节点；空闲 5 分钟后忘掉粘连。</p>
+  <h2>节点详情</h2>
+  <table>
+    <thead><tr>
+      <th>节点</th><th>状态</th><th>正在处理</th><th>TPS 1s</th><th>TPS 10s</th>
+      <th>TPS 60s</th><th>请求 60s</th><th>错误 60s</th>
+      <th>Tokens（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="api">
+    <h2>如何连接和使用？</h2>
+    <p>所有请求都发送到同一个地址：<code>__ROUTER_V1__/chat/completions</code></p>
+    <p>
+      <a href="__ROUTER_V1__/models" target="_blank">查看模型列表</a> ·
+      <a href="__ROUTER_BASE__/health" target="_blank">健康检查</a> ·
+      <a href="/how-to-connect.html" target="_blank">连接与使用说明（curl / Python / OpenCode）</a>
+    </p>
+    <p class="sub">Base URL：<code>__ROUTER_V1__</code> · API Key 填 <code>dummy</code> ·
+      默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；完整节点名（如
+      <code>__DEFAULT_INSTANCE__</code>）固定节点；未知名称返回 <code>model_not_found</code>。</p>
+  </div>
 </main>
-<footer>dashboard polls each wrapper's /metrics every 1s · panel refreshes every 1s</footer>
+<footer>每秒自动刷新 · 点击节点名称可查看技术详情</footer>
 <script>
-const fmt = (v, d=1) => (v==null ? "–" : Number(v).toFixed(d));
-function sparkline(canvas, history) {
+async function tick() {
+  let data;
+  try { data = await (await fetch("/api/stats")).json(); }
+  catch {
+    document.getElementById("totals").textContent = "读取失败，请检查看板服务";
+    return;
+  }
+  const t = data.totals;
+  document.getElementById("global-tps").textContent = fmt(t.tps_10s);
+  const routing = data.router || {};
+  const inflight = routing.inflight || {};
+  document.getElementById("totals").textContent =
+    `${t.instances_up} / ${t.instances} 个节点正常`;
+  document.getElementById("active").textContent =
+    data.router ? Object.values(inflight).reduce((a, b) => a + Number(b || 0), 0) : "–";
+  document.getElementById("cache").textContent = data.router
+    ? `${(100 * (routing.cache_hit_rate || 0)).toFixed(1)}%` : "–";
+  document.getElementById("overflow").textContent = data.router
+    ? routing.overflow_routes || 0 : "–";
+  drawTrend("global-tps-trend", data.global_tps_history || [], 1, "#58a6ff",
+    v => `${v.toFixed(2)} tokens/s`);
+  const history = data.router_history || [];
+  drawTrend("active-trend", history, 1, "#58a6ff", v => `${v} 条`);
+  drawTrend("cache-trend", history, 2, "#3fb950", v => `${v.toFixed(1)}%`, 100);
+  drawTrend("overflow-trend", history, 3, "#d29922", v => `${v} 次`);
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  for (const inst of data.instances || []) {
+    const m = inst.metrics || {};
+    const w = m.windows || {};
+    const active = Number(m.active_streams || 0);
+    const tr = document.createElement("tr");
+    if (!inst.up) tr.style.opacity = ".55";
+    tr.innerHTML = `
+      <td><a class="name" href="/instance/${encodeURIComponent(inst.name)}">${inst.name}</a><br>
+          <span class="sub">${inst.config.node} · 端口 ${inst.config.port} · ${inst.config.proxy}</span></td>
+      <td><span class="dot ${inst.up ? "ok" : "down"}"></span>${inst.up ? "正常" : "异常"}<br>
+          <span class="sub">${active >= 2 ? "已满" : "可接收"}</span></td>
+      <td class="active">${active} / 2 条</td>
+      <td>${fmt(w.tps_1s)}</td>
+      <td class="tps">${fmt(w.tps_10s)}</td>
+      <td>${fmt(w.tps_60s)}</td>
+      <td>${w.req_60s ?? "–"}</td>
+      <td class="${w.err_60s ? "err" : ""}">${w.err_60s ?? "–"}</td>
+      <td class="sub">${m.prompt_tokens_total ?? "–"} / ${m.completion_tokens_total ?? "–"}</td>
+      <td><canvas width="140" height="34"></canvas></td>
+      <td class="err errcell">–</td>`;
+    const errText = String(m.last_error || inst.error || "–");
+    const errCell = tr.querySelector(".errcell");
+    errCell.textContent = errText;
+    if (errText !== "–") errCell.title = errText;
+    rows.appendChild(tr);
+    sparkline(tr.querySelector("canvas"), inst.history || []);
+  }
+}
+function fmt(v) { return v == null ? "–" : Number(v).toFixed(2); }
+function drawTrend(id, history, column, color, formatValue, fixedMax) {
+  const canvas = document.getElementById(id);
   const ctx = canvas.getContext("2d");
-  const w = canvas.width = 180, h = canvas.height = 34;
+  const w = canvas.width = canvas.clientWidth || 300;
+  const h = canvas.height = 70;
   ctx.clearRect(0, 0, w, h);
+  const samples = history.map(r => ({ts: r[0], value: r[column]}))
+    .filter(r => r.value != null);
+  if (!samples.length) {
+    ctx.fillStyle = "#8b949e"; ctx.font = "12px sans-serif";
+    ctx.fillText("暂无趋势数据", 4, 18);
+    return;
+  }
+  const max = fixedMax || Math.max(1, ...samples.map(r => r.value));
+  const latest = samples[samples.length - 1].value;
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
+  ctx.fillText(formatValue(max), 3, 11);
+  ctx.textAlign = "right";
+  ctx.fillText("当前 " + formatValue(latest), w - 3, 11);
+  ctx.textAlign = "left";
+  if (samples.length > 1) {
+    ctx.beginPath();
+    samples.forEach((r, i) => {
+      const x = (i / (samples.length - 1)) * (w - 4) + 2;
+      const y = h - 5 - (r.value / max) * (h - 25);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke();
+  }
+  canvas.onmousemove = event => {
+    const rect = canvas.getBoundingClientRect();
+    const index = Math.min(samples.length - 1, Math.max(0,
+      Math.round((event.clientX - rect.left) / rect.width * (samples.length - 1))));
+    const sample = samples[index];
+    const age = Math.max(0, Math.round(history[history.length - 1][0] - sample.ts));
+    canvas.title = `${formatValue(sample.value)} · ${age} 秒前`;
+  };
+}
+function sparkline(canvas, history) {
   if (!history || history.length < 2) return;
-  const vals = history.map(r => r[2]);  // tps_10s
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const vals = history.map(r => r[2]);
   const max = Math.max(1, ...vals);
   ctx.beginPath();
   history.forEach((r, i) => {
@@ -325,52 +520,6 @@ function sparkline(canvas, history) {
     i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
   });
   ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.5; ctx.stroke();
-  ctx.lineTo(w - 1, h); ctx.lineTo(1, h); ctx.closePath();
-  ctx.fillStyle = "#58a6ff22"; ctx.fill();
-}
-async function tick() {
-  let data;
-  try { data = await (await fetch("/api/stats")).json(); } catch { return; }
-  const t = data.totals;
-  document.getElementById("totals").innerHTML =
-    `instances <b>${t.instances_up}/${t.instances}</b> up · ` +
-    `total TPS <b>${fmt(t.tps_10s)}</b> (10s) · ` +
-    `<b>${fmt(t.tps_60s)}</b> (60s) · ` +
-    `active streams <b>${t.active_streams}</b>`;
-  document.getElementById("routestate").textContent =
-    t.instances_up + "/" + t.instances + " ready via the unified API";
-  const rows = document.getElementById("rows");
-  rows.innerHTML = "";
-  for (const inst of data.instances) {
-    const m = inst.metrics || {};
-    const wins = m.windows || {};
-    const tr = document.createElement("tr");
-    if (!inst.up) tr.className = "stale";
-    const hist = inst.history || [];
-    const age = inst.age_s == null ? "" :
-      ` <span class="sub">(${fmt(inst.age_s, 0)}s ago)</span>`;
-    tr.innerHTML = `
-      <td><a class="name" href="/instance/${encodeURIComponent(inst.name)}">${inst.name}</a><br>
-          <span class="sub">port ${inst.config.port} · ${inst.config.proxy} · ${inst.config.node}</span></td>
-      <td><span class="code">${inst.name}</span><br>
-          <span class="sub">${inst.config.node}</span></td>
-      <td><span class="dot ${inst.up ? "ok" : "down"}"></span>${inst.up ? "ok" : "down"}${age}</td>
-      <td class="num">${fmt(wins.tps_1s, 2)}</td>
-      <td class="num tps">${fmt(wins.tps_10s, 2)}</td>
-      <td class="num">${fmt(wins.tps_60s, 2)}</td>
-      <td class="num active">${m.active_streams ?? "–"}</td>
-      <td class="num">${wins.req_60s ?? "–"}</td>
-      <td class="num ${wins.err_60s ? "err" : ""}">${wins.err_60s ?? "–"}</td>
-      <td class="num sub">${m.prompt_tokens_total ?? "–"} / ${m.completion_tokens_total ?? "–"}</td>
-      <td><canvas></canvas></td>
-      <td class="err errcell">–</td>`;
-    const errText = String(m.last_error || inst.error || "–");
-    const errCell = tr.querySelector(".errcell");
-    errCell.textContent = errText;
-    if (m.last_error || inst.error) errCell.title = errText;
-    rows.appendChild(tr);
-    sparkline(tr.querySelector("canvas"), hist);
-  }
 }
 tick();
 setInterval(tick, 1000);
@@ -638,6 +787,7 @@ setInterval(tick, 1000);
 def overview_page() -> str:
     return (
         PAGE.replace("__ROUTER_V1__", ROUTER_V1)
+        .replace("__ROUTER_BASE__", f"http://127.0.0.1:{ROUTER_PORT}")
         .replace("__DEFAULT_MODEL__", DEFAULT_MODEL)
         .replace("__DEFAULT_INSTANCE__", DEFAULT_INSTANCE)
     )
@@ -675,6 +825,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/instance/"):
             body = detail_page().encode("utf-8")
             ctype = "text/html; charset=utf-8"
+        elif path == "/how-to-connect.html":
+            doc = Path(__file__).resolve().parents[1] / "reports" / "router" / "how-to-connect.html"
+            if doc.is_file():
+                body = doc.read_bytes()
+            else:
+                body = b"<h1>how-to-connect.html not found</h1>"
+            ctype = "text/html; charset=utf-8"
         else:
             self.send_error(404)
             return
@@ -698,6 +855,7 @@ def main() -> None:
         return
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=rescan_loop, daemon=True).start()
+    threading.Thread(target=router_poll_loop, daemon=True).start()
     print(
         f"nim dashboard: http://127.0.0.1:{PORT} "
         f"(scanning {INSTANCES_DIR})",

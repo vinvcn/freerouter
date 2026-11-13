@@ -301,7 +301,11 @@ async def redoc_endpoint(request: Request) -> HTMLResponse:
 
 async def metrics_endpoint(request: Request) -> JSONResponse:
     metrics: Metrics = request.app.state.metrics
-    return JSONResponse(metrics.snapshot())
+    payload = metrics.snapshot()
+    backend = request.app.state.backend
+    if getattr(backend, "is_router", False):
+        payload["routing"] = backend.routing_metrics()
+    return JSONResponse(payload)
 
 
 def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
