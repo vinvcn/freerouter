@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Playground 自动路由 · HTML 报告</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d1117;color:#c9d1d9;font:15px/1.6 -apple-system,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif}main{max-width:1100px;margin:32px auto;padding:0 20px}h1{color:#e6edf3;font-size:28px}h2{font-size:20px;color:#e6edf3;margin-top:28px}.muted{color:#8b949e;line-height:1.7}a{color:#79c0ff}.note{background:#10161f;border:1px solid #30363d;border-radius:8px;padding:14px 18px;margin:16px 0}.steps{display:grid;grid-template-columns:1fr auto 1fr 1fr 1fr;gap:10px;align-items:center;margin:20px 0}.step{background:#10161f;border:1px solid #30363d;border-radius:8px;padding:14px}.arrow{color:#58a6ff;font-size:22px;padding:0 8px}code{background:#161b22;color:#79c0ff;padding:2px 5px;border-radius:4px}table{width:100%;border-collapse:collapse;background:#10161f}td,th{padding:10px 12px;border-bottom:1px solid #21262d;text-align:left}th{color:#8b949e}img{width:100%;border:1px solid #30363d;border-radius:8px;margin:14px 0}footer{color:#8b949e;font-size:13px;padding:20px 0}.pill{color:#58a6ff;font-weight:600}.small{font-size:13px;color:#8b949e}ul{line-height:1.8}code{background:#161b22;padding:2px 5px;border-radius:4px;color:#79c0ff}
+</style>
+</head>
+<body><main>
+<h1>自动路由 · HTML 报告</h1>
+<p class="small">项目：intercept_nvidia_nim_web · 报告类型：代码实现 + 看板效果演示 · 2026-11-12</p>
+<div class="note"><strong>一句话：默认模型会自动选节点；同会话优先复用原节点，节点满 2 条就转移；5 分钟后忘掉粘连。</strong></div>
+<p><a href="how-to-connect.html"><strong>如何连接和使用？点击查看 curl、Python 和 OpenCode 的连接方式 →</strong></a></p>
+<h2>看板效果（演示数据）</h2>
+<p>以下截图使用演示数据展示新版顶部路由区域，不代表线上真实请求统计。</p>
+<img src="dashboard.png" alt="自动路由看板演示截图" style="width:100%;border:1px solid #30363d;border-radius:8px">
+<p><a href="dashboard.png">打开原尺寸截图</a></p>
+<h2>你现在能看懂什么？</h2>
+<table>
+<tr><th>看板文字</th><th>含义</th></tr>
+<tr><td><b>正在处理 4 条</b></td><td>自动路由当前有 4 条请求正在处理。</td></tr>
+<tr><td><b>缓存命中率 92.0%</b></td><td>输入内容大部分复用了缓存，不需要重复计算。</td></tr>
+<tr><td><b>满载转移 2 次</b></td><td>原节点满 2 条后，有 2 次请求转到了空闲节点。</td></tr>
+<tr><td><b>正常 / 异常</b></td><td>节点当前是否可用。</td></tr>
+<tr><td><b>2 / 2 条</b></td><td>节点正在处理 2 条，已经满了。</td></tr>
+<tr><td><b>可以接收</b></td><td>节点当前还有空位。</td></tr>
+</table>
+<h2>请求是怎么被分配的？</h2>
+<ol>
+<li>默认模型 <code>kimi-k3.1-pro</code> 进入自动路由。</li>
+<li>同一初始上下文生成会话指纹，优先回到上次节点。</li>
+<li>原节点未满 2 条时继续走原节点；满了就转去空闲节点。</li>
+<li>粘连记录 5 分钟过期，之后重新分配，不保留冻结节点的旧粘连。</li>
+</ol>
+<p>显式模型（如 <code>kimi-k3.1-pro-ph01</code>）仍然固定到指定节点，不参与自动转移。</p>
+<h2>接口与看板</h2>
+<ul><li>统一入口：<code>http://127.0.0.1:8011/v1/chat/completions</code></li><li>看板：<code>http://127.0.0.1:8010/</code></li><li>路由统计：<code>http://127.0.0.1:8011/metrics</code> 中的 <code>routing</code> 字段。</li></ul>
+<h2>验证</h2><p><code>./scripts/check.sh</code>：71 个测试通过。</p><p>本报告截图为<strong>演示数据效果预览</strong>，不是线上实时流量；部署后的实际数字以运行中看板为准。</p>
+</main>
+<footer>仅用于本地 Playground wrapper；frozen 节点的粘连通过 TTL 自然过期，无需额外唤醒。</footer>
+</body>
+</html>

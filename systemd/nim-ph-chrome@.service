@@ -1,6 +1,12 @@
 [Unit]
 Description=NVIDIA Playground Chrome for instance %i
-After=graphical-session.target network-online.target
+# Do NOT add After=graphical-session.target here: this unit is WantedBy=
+# that target, and targets implicitly order themselves After= everything
+# they want — that combination is an ordering cycle, and systemd resolves
+# it by deleting the nim-openai@%i start jobs at every login (wrappers
+# silently never autostart). Display readiness is handled by
+# Restart=on-failure below.
+After=network-online.target
 Before=nim-openai@%i.service
 
 [Service]
