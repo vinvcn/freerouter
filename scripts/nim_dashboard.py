@@ -91,7 +91,6 @@ def record_router_sample(routing: dict | None, now: float) -> None:
 
 NIM_MODEL_LABELS = {
     "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
-    "deepseek-ai/deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
 }
 PLAYGROUND_MODEL_LABEL = "Kimi K3.1 Pro"
 DAY_S = 86400
@@ -865,7 +864,7 @@ PAGE = """
     </p>
     <p class="sub">Base URL：<code>__ROUTER_V1__</code> · API Key 填 <code>dummy</code> ·
       默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；NIM API 模型
-      <code>z-ai/glm-5.3-flash</code>、<code>deepseek-ai/deepseek-v4.1-flash</code>
+      <code>z-ai/glm-5.3-flash</code>
       自动选 API 账号（最少占用 + 会话粘连）；模型名加 <code>@account-N</code>（如
       <code>z-ai/glm-5.3-flash@account-2</code>）固定账号；完整节点名（如
       <code>__DEFAULT_INSTANCE__</code>）固定节点；未知名称返回 <code>model_not_found</code>。</p>

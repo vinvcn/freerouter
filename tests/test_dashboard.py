@@ -290,7 +290,7 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
         "routes_total": 5,
         "nim": {
             "configured": True, "accounts": 2,
-            "models": ["z-ai/glm-5.3-flash", "deepseek-ai/deepseek-v4.1-flash"],
+            "models": ["z-ai/glm-5.3-flash"],
             "routes_total": 3, "sticky_routes": 1,
             "models_state": models_state,
         },

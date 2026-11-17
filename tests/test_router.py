@@ -8,6 +8,7 @@ import pytest
 
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
+from nim_openai import nim_pool
 from nim_openai.nim_pool import NimKeyPool, load_api_keys, parse_api_keys
 from nim_openai.router import RouterBackend, discover_instances
 from nim_openai.server import create_app
@@ -238,10 +239,9 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
     pool = NimKeyPool(cfg, ["k1", "k2", "k3"])
     assert pool.resolve("z-ai/glm-5.3-flash") == ("z-ai/glm-5.3-flash", None)
     assert pool.resolve("z-ai/glm-5.3-flash@account-2") == ("z-ai/glm-5.3-flash", 1)
-    assert pool.resolve("deepseek-ai/deepseek-v4.1-flash@account-3") == (
-        "deepseek-ai/deepseek-v4.1-flash", 2
-    )
     assert pool.resolve("kimi-k3.1-pro") is None
+    # removed upstream models belong to no pool and fall through
+    assert pool.resolve("deepseek-ai/deepseek-v4.1-flash") is None
     with pytest.raises(OpenAIError):
         pool.resolve("z-ai/glm-5.3-flash@account-9")
     with pytest.raises(OpenAIError):
@@ -254,7 +254,10 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pool_auto_select_least_loaded_then_sticky(tmp_path) -> None:
+async def test_pool_auto_select_least_loaded_then_sticky(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(nim_pool, "NIM_MODELS", (
+        "z-ai/glm-5.3-flash", "deepseek-ai/deepseek-v4.1-flash",
+    ))
     pool = NimKeyPool(Config(router_affinity_ttl_s=300), ["k1", "k2"])
     assert await pool._auto_select("z-ai/glm-5.3-flash", "sess-1") == 0
     # the same session sticks even when its account is busy
@@ -305,7 +308,7 @@ async def test_router_streams_nim_api_and_counts_usage(tmp_path, monkeypatch) ->
         tmp_path, monkeypatch, {NIM_URL: sse}, api_keys="k1"
     )
     body = {
-        "model": "deepseek-ai/deepseek-v4.1-flash",
+        "model": "z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
         "stream": True,
     }
@@ -314,9 +317,9 @@ async def test_router_streams_nim_api_and_counts_usage(tmp_path, monkeypatch) ->
     assert r.headers["content-type"].startswith("text/event-stream")
     assert b"data: [DONE]\n\n" in r.content
     _, payload, headers = fake.stream_calls[0]
-    assert payload["model"] == "deepseek-ai/deepseek-v4.1-flash"
+    assert payload["model"] == "z-ai/glm-5.3-flash"
     assert headers["authorization"] == "Bearer k1"
-    leaf = backend.nim_pool._leaf("deepseek-ai/deepseek-v4.1-flash", 0)
+    leaf = backend.nim_pool._leaf("z-ai/glm-5.3-flash", 0)
     assert leaf.completion == 9 and leaf.prompt == 7
     assert leaf.requests == 1 and leaf.errors == 0 and leaf.inflight == 0
     assert leaf.routes == 1
@@ -392,12 +395,12 @@ async def test_models_and_health_include_nim_pool(tmp_path, monkeypatch) -> None
     ids = [m["id"] for m in r.json()["data"]]
     assert ids[0] == "kimi-k3.1-pro"
     assert "z-ai/glm-5.3-flash" in ids
-    assert "deepseek-ai/deepseek-v4.1-flash@account-2" in ids
-    assert len(ids) == 1 + 1 + 2 * 3  # instance + generic + 2 models x (1 + 2 pins)
+    assert "z-ai/glm-5.3-flash@account-2" in ids
+    assert len(ids) == 1 + 1 + 1 * 3  # instance + generic + 1 model x (1 + 2 pins)
     r = await client.get("/health")
     nim = r.json()["nim"]
     assert nim["configured"] is True and nim["accounts"] == 2
-    assert nim["models"] == ["z-ai/glm-5.3-flash", "deepseek-ai/deepseek-v4.1-flash"]
+    assert nim["models"] == ["z-ai/glm-5.3-flash"]
     await client.aclose()
     await backend.close()
 

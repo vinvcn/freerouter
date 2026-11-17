@@ -27,13 +27,11 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .errors import OpenAIError
 
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
-NIM_MODELS: tuple[str, ...] = (
-    "z-ai/glm-5.3-flash",
-    "deepseek-ai/deepseek-v4.1-flash",
-)
+# deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
+# 2026-11-16 and was dropped by decision; add replacements here.
+NIM_MODELS: tuple[str, ...] = ("z-ai/glm-5.3-flash",)
 NIM_MODEL_LABELS: dict[str, str] = {
     "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
-    "deepseek-ai/deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
 
