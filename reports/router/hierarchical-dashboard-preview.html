@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NIM instances — live TPS</title>
+<style>
+  /* The existing 8010 dashboard styles, unchanged. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #0d1117; color: #c9d1d9;
+         font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  header { max-width: 1400px; margin: auto; padding: 24px 20px 14px;
+           display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 24px; margin: 0; color: #e6edf3; }
+  h2 { font-size: 19px; margin: 28px 0 10px; color: #e6edf3; }
+  .totals { color: #8b949e; align-self: center; }
+  main { max-width: 1400px; margin: auto; padding: 0 20px 30px; }
+  .summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .summary > div { background: #10161f; border: 1px solid #30363d;
+                   border-radius: 8px; padding: 18px; }
+  .summary .label { display: block; color: #8b949e; }
+  .summary strong { display: block; color: #58a6ff; font-size: 38px; line-height: 1.3; }
+  .summary span:last-child { color: #8b949e; font-size: 13px; }
+  .hint { color: #8b949e; font-size: 14px; }
+  .trend { display: block; width: 100%; height: 70px; margin-top: 14px; }
+  .summary .chart-label { display: block; color: #8b949e; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; background: #10161f; font-size: 14px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #21262d; text-align: left;
+           vertical-align: middle; }
+  th { color: #8b949e; font-size: 12px; white-space: nowrap; }
+  .tps { color: #58a6ff; font-weight: 700; }
+  .err { color: #f85149; font-size: 12px; max-width: 200px;
+         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px; padding: 0 20px 20px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+         margin-right: 8px; background: #484f58; }
+  .dot.ok { background: #3fb950; }
+  .dot.down { background: #f85149; }
+  .name { color: #e6edf3; text-decoration: none; }
+  .name:hover { color: #58a6ff; text-decoration: underline; }
+  .sub { color: #8b949e; font-size: 13px; }
+  .active { font-size: 20px; font-weight: 600; }
+  .api { margin-top: 22px; color: #8b949e; font-size: 14px; line-height: 2; }
+  code { background: #161b22; color: #79c0ff; padding: 2px 6px; border-radius: 4px; }
+  @media (max-width: 1000px) { .summary { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 650px) {
+    th, td { padding: 8px 6px; font-size: 12px; }
+  }
+
+  /* Extensions use the same cards, colors, spacing and typography. */
+  .aggregate-panel { background: #10161f; border: 1px solid #30363d;
+    border-radius: 8px; overflow: hidden; }
+  .aggregate-table th, .aggregate-table td { padding: 12px 18px; }
+  .aggregate-table tbody tr + tr { border-top: 1px solid #21262d; }
+  .aggregate-table .name { font-weight: 600; }
+  .aggregate-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .aggregate-table { min-width: 950px; }
+  .aggregate-trends .label { display: block; margin-bottom: 5px; }
+  .aggregate-trends .chart-label { display: block; margin-top: 3px; }
+  .aggregate-trends .chart-legend { min-height: 24px; }
+  .aggregate-table .num strong { color: #58a6ff; font-size: 22px; font-weight: 600; }
+  .aggregate-trends { border-top: 1px solid #21262d; padding: 0 18px 18px; }
+  .aggregate-trends[hidden] { display: none; }
+  .chart-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    color: #8b949e; font-size: 12px; }
+  .chart-legend span { white-space: nowrap; }
+  .legend-line { display: inline-block; width: 18px; height: 3px; background: #ff9f43;
+    vertical-align: middle; margin-right: 5px; }
+  .legend-line.nim { background: #22d3ee; }
+  .legend-line.playground { background: #a3e635; }
+  .legend-line.error { background: #ff5c7a; }
+  .aggregate-trends .summary { margin-top: 14px; }
+  .metrics { position: relative; }
+  .metric-toggle { position: absolute; right: 0; top: -34px; z-index: 1;
+    background: #161b22; color: #79c0ff; border: 1px solid #30363d;
+    border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+    white-space: nowrap; }
+  .metric-toggle:hover { border-color: #58a6ff; }
+  .metrics.is-collapsed > .summary > div > .trend,
+  .metrics.is-collapsed > .summary > div > .chart-label { display: none; }
+  .metrics.is-collapsed > .summary > div { padding: 12px 18px; }
+  .metrics.is-collapsed > .summary strong { font-size: 29px; }
+  .metrics.is-collapsed > .summary > div > span:not(.label):not(.chart-label) { font-size: 12px; }
+  .metrics.is-collapsed { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0; background: #10161f; border: 1px solid #30363d; border-radius: 8px;
+    overflow: hidden; }
+  .metrics.is-collapsed > .summary { display: contents; }
+  .metrics.is-collapsed > .summary > div { border: 0; border-radius: 0; padding: 10px 14px;
+    min-width: 0; }
+  .metrics.is-collapsed > .summary > div + div { border-left: 1px solid #21262d; }
+  .metrics.is-collapsed > .summary strong { font-size: 25px; }
+  .metrics.is-collapsed > .summary .label { font-size: 12px; }
+  .model-card > .metrics.is-collapsed { border: 0; border-radius: 0; }
+  .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap; }
+  .provider-heading .metric-toggle { position: static; }
+  .provider-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .provider.is-collapsed > .provider-body { display: none; }
+  .provider.is-collapsed .provider-hint-detail { display: none; }
+  .provider-summary { display: none; color: #8b949e; font-size: 13px; margin-top: 4px;
+    gap: 16px; flex-wrap: wrap; }
+  .provider-summary strong { color: #58a6ff; font-weight: 600; margin-right: 4px; }
+  .provider.is-collapsed .provider-summary { display: flex; }
+  .summary.period { margin-top: 14px; grid-template-columns: repeat(2, 1fr); }
+  .summary.period > div { padding: 18px; }
+  .summary.period strong { font-size: 38px; }
+  .summary.period .label { font-size: 16px; }
+  .summary.period span:last-child { font-size: 12px; }
+  .provider { margin-top: 28px; }
+  .provider h2 { margin: 0 0 2px; }
+  .provider > .hint { margin: 0 0 12px; }
+  .model-card { background: #10161f; border: 1px solid #30363d;
+                border-radius: 8px; margin-top: 14px; overflow: hidden; }
+  .model-header { display: flex; align-items: flex-start; justify-content: space-between;
+                  gap: 16px; padding: 16px 18px; flex-wrap: wrap; }
+  .model-header h3 { color: #e6edf3; font-size: 17px; font-weight: 600; margin: 0; }
+  .model-header p { margin: 2px 0 0; }
+  .model-card > .summary { padding: 0 18px 18px; }
+  .model-header > div:last-child { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .model-header > div:first-child { min-width: 0; }
+  .model-header .metric-toggle { position: static; }
+  .model-card > .metrics > .summary { padding: 0 18px 18px; }
+  .model-card > .metrics.is-collapsed > .summary:first-child,
+  .model-card > .metrics.is-collapsed > .summary.period:last-child { margin-top: 0; }
+  .metrics.is-collapsed > .summary > div > span:not(.label):not(.chart-label) { display: none; }
+  .metrics:not(.is-collapsed) > .summary { margin-top: 24px; }
+  .provider-heading > div:first-child { min-width: 0; }
+  .provider-heading .hint { margin: 0; }
+  .expand { background: #161b22; color: #79c0ff; border: 1px solid #30363d;
+            border-radius: 5px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+            white-space: nowrap; }
+  .expand:hover { border-color: #58a6ff; }
+  .accounts { border-top: 1px solid #21262d; padding: 12px 18px 18px; }
+  .accounts > .hint { margin: 0 0 10px; font-size: 13px; }
+  .account-table .name { border: 0; background: none; padding: 0; cursor: pointer;
+    font: inherit; text-align: left; }
+  .account-table .name:focus-visible { outline: 1px solid #58a6ff; outline-offset: 4px; }
+  .account-row { cursor: pointer; }
+  .account-row:hover, .account-row[aria-expanded="true"] { background: #161b22; }
+  .account-detail td { padding: 16px 18px 18px; background: #0d1117; }
+  .account-detail .metrics { margin: 0; }
+  .account-detail .metrics.is-collapsed { display: none; }
+  .account-detail .metrics:not(.is-collapsed) > .summary:first-child { margin-top: 0; }
+  .nodes { margin-top: 22px; }
+  .nodes h2 { margin: 0 0 10px; }
+  .table-wrap { overflow-x: auto; }
+  .table-wrap table { min-width: 1180px; }
+  .table-wrap td:last-child, .table-wrap th:last-child { border-right: 0; }
+  .spark { width: 140px; height: 34px; display: block; }
+  .api a { color: #58a6ff; text-decoration: none; }
+  .api a:hover { text-decoration: underline; }
+  @media (max-width: 1100px) {
+    .metrics.is-collapsed { grid-template-columns: repeat(6, 145px); overflow-x: auto; }
+  }
+  @media (max-width: 650px) {
+    .summary.period { grid-template-columns: 1fr; }
+    .model-header { padding: 14px 12px; gap: 8px; }
+    .model-header h3 { font-size: 16px; }
+    .model-card > .summary, .model-card > .metrics > .summary { padding: 0 12px 12px; gap: 10px; }
+    .metric-toggle { font-size: 11px; padding: 3px 7px; }
+    .model-header > div:last-child { justify-content: flex-end; }
+    .model-card .summary strong { font-size: 29px; }
+    .metrics.is-collapsed > .summary > div { padding: 10px; }
+    .metrics.is-collapsed > .summary strong { font-size: 23px; }
+    .provider-actions { justify-content: flex-end; }
+    .provider-summary { gap: 8px 14px; font-size: 12px; }
+    .accounts { padding: 12px; }
+  }
+</style>
+</head>
+<body>
+<header><h1>NIM 自动路由</h1><span class="totals">4 / 4 个节点正常 · 7 个 API 账号</span></header>
+<main>
+  <div style="display:flex; justify-content:flex-end; margin-bottom:8px;">
+    <button class="expand metric-toggle" style="position:static;" type="button" aria-expanded="false">展开指标 ▾</button>
+  </div>
+  <section class="aggregate-panel" aria-label="全局与提供者聚合">
+    <div class="table-wrap"><table class="aggregate-table">
+      <thead><tr><th>聚合</th><th class="num">TPS 10s</th><th class="num">正在处理</th><th class="num">缓存命中率</th><th class="num">满载转移</th><th class="num">24h Tokens<br><span class="sub">输入 / 输出</span></th><th class="num">24h 请求 / 错误</th></tr></thead>
+      <tbody>
+        <tr><td><span class="name">全局</span><br><span class="sub">所有提供者</span></td><td class="num"><strong>86.40</strong></td><td class="num">6</td><td class="num">72.1%</td><td class="num">3</td><td class="num"><strong>3.84M</strong><br><span class="sub">2.91M / 0.93M</span></td><td class="num">1,284 / 7</td></tr>
+        <tr><td><span class="name">NIM API</span><br><span class="sub">2 个模型 · 7 个账号</span></td><td class="num"><strong>64.80</strong></td><td class="num">5</td><td class="num">74.3%</td><td class="num">–</td><td class="num"><strong>2.61M</strong><br><span class="sub">1.96M / 0.65M</span></td><td class="num">862 / 4</td></tr>
+        <tr><td><span class="name">Playground</span><br><span class="sub">1 个模型 · 4 个节点</span></td><td class="num"><strong>21.60</strong></td><td class="num">1</td><td class="num">68.2%</td><td class="num">3</td><td class="num"><strong>1.23M</strong><br><span class="sub">0.95M / 0.28M</span></td><td class="num">422 / 3</td></tr>
+      </tbody>
+    </table></div>
+    <div class="aggregate-trends" id="aggregate-trends" hidden>
+      <div class="summary">
+        <div><span class="label">TPS 10s</span><span class="chart-legend"><span><i class="legend-line"></i>全局</span><span><i class="legend-line nim"></i>NIM API</span><span><i class="legend-line playground"></i>Playground</span></span>
+          <canvas id="global-tps-trend" class="trend" data-global-chart="tps"></canvas><span class="chart-label">最近 3 分钟 · tokens / 秒</span></div>
+        <div><span class="label">正在处理</span><span class="chart-legend"><span><i class="legend-line"></i>全局</span><span><i class="legend-line nim"></i>NIM API</span><span><i class="legend-line playground"></i>Playground</span></span>
+          <canvas id="active-trend" class="trend" data-global-chart="active"></canvas><span class="chart-label">最近 3 分钟 · 并发请求数</span></div>
+        <div><span class="label">缓存命中率</span><span class="chart-legend"><span><i class="legend-line"></i>全局 72.1%</span><span><i class="legend-line nim"></i>NIM API 74.3%</span><span><i class="legend-line playground"></i>Playground 68.2%</span></span>
+          <canvas id="cache-trend" class="trend" data-global-chart="cache"></canvas><span class="chart-label">最近 3 分钟 · 全局按缓存输入量加权 · 0–100%</span></div>
+        <div><span class="label">满载转移</span><span class="chart-legend"><span><i class="legend-line playground"></i>全局 = Playground</span></span>
+          <canvas id="overflow-trend" class="trend" data-global-chart="overflow"></canvas><span class="chart-label">最近 3 分钟 · NIM API 不提供 · 每秒新增次数</span></div>
+      </div>
+      <div class="summary period">
+        <div><span class="label">24h Tokens</span><span class="chart-legend"><span><i class="legend-line"></i>全局</span><span><i class="legend-line nim"></i>NIM API</span><span><i class="legend-line playground"></i>Playground</span></span>
+          <canvas id="tokens-24h-trend" class="trend" data-global-chart="tokens"></canvas><span class="chart-label">最近 24 小时 · 每小时输入 + 输出 Tokens</span></div>
+        <div><span class="label">24h 请求 / 错误</span><span class="chart-legend"><span><i class="legend-line"></i>全局</span><span><i class="legend-line nim"></i>NIM API</span><span><i class="legend-line playground"></i>Playground</span><span><i class="legend-line error"></i>全局错误</span></span>
+          <canvas id="requests-24h-trend" class="trend" data-global-chart="requests"></canvas><span class="chart-label">最近 24 小时 · 每小时请求与错误</span></div>
+      </div>
+    </div>
+  </section>
+  <p class="hint">预览样张 · 模拟数据。Tokens、请求与错误统计最近 24 小时，TPS 保留现有 1s / 10s / 60s 口径。</p>
+
+  <section class="provider" data-provider="nim">
+    <div class="provider-heading"><div><h2>NIM API</h2><p class="hint">2 个模型 · 7 个 API 账号<span class="provider-hint-detail"> · 模型自动选择账号，固定账号使用 <code>@account-N</code></span></p>
+      <div class="provider-summary"><span>TPS <strong>64.80</strong></span><span>活跃 <strong>5</strong></span><span>24h Tokens <strong>2.61M</strong></span><span>24h 请求 <strong>862 / 4</strong></span></div></div>
+      <div class="provider-actions"><button class="expand provider-toggle" type="button" aria-expanded="true" data-provider-toggle="nim">收起 provider ▴</button></div></div>
+    <div class="provider-body">
+    <article class="model-card">
+      <div class="model-header"><div><h3>GLM 5.3 Flash</h3><p class="sub">z-ai/glm-5.3-flash · 7 个账号</p></div>
+        <div><button class="expand metric-toggle" type="button" aria-expanded="false" data-metrics-toggle="glm">展开指标 ▾</button>
+        <button class="expand" type="button" aria-expanded="true" aria-controls="glm-accounts" data-target="glm-accounts">收起账号 ▾</button></div></div>
+      <div class="metrics is-collapsed" data-metrics="glm">
+      <div class="summary">
+        <div><span class="label">模型 TPS</span><strong>38.20</strong><span>tokens / 秒（10 秒平均）</span>
+          <canvas class="trend" data-series="glm"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有账号输出速度之和</span></div>
+        <div><span class="label">正在处理</span><strong>3</strong><span>条请求</span>
+          <canvas class="trend" data-series="glm-active"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有账号并发请求数</span></div>
+        <div><span class="label">缓存命中率</span><strong>78.1%</strong><span>本模型缓存输入 / 总输入</span>
+          <canvas class="trend" data-series="glm-cache"></canvas><span class="chart-label">最近 3 分钟 · 本模型缓存命中率</span></div>
+        <div><span class="label">满载转移</span><strong>–</strong><span>NIM API 不提供此指标</span>
+          <canvas class="trend" data-series="unavailable"></canvas><span class="chart-label">不适用 · 7 个账号参与自动路由</span></div>
+      </div>
+      <div class="summary period">
+        <div><span class="label">24h Tokens</span><strong>1.48M</strong><span>输入 1.11M · 输出 0.37M</span>
+          <canvas class="trend" data-series="glm-tokens"></canvas><span class="chart-label">最近 24 小时 · 每小时输入 + 输出 Tokens</span></div>
+        <div><span class="label">24h 请求 / 错误</span><strong>493 / 2</strong><span>GLM 5.3 Flash · 成功率 99.6%</span>
+          <canvas class="trend" data-series="glm-requests" data-errors="glm-errors"></canvas><span class="chart-label">最近 24 小时 · 每小时请求（蓝）与错误（红）</span></div>
+      </div>
+      </div>
+      <div class="accounts" id="glm-accounts"><p class="hint">API 账号 · 各自独立统计，不显示密钥</p><div class="table-wrap" id="glm-account-grid"></div></div>
+    </article>
+
+    <article class="model-card">
+      <div class="model-header"><div><h3>DeepSeek V4.1 Flash</h3><p class="sub">deepseek-ai/deepseek-v4.1-flash · 7 个账号</p></div>
+        <div><button class="expand metric-toggle" type="button" aria-expanded="false" data-metrics-toggle="deepseek">展开指标 ▾</button>
+        <button class="expand" type="button" aria-expanded="false" aria-controls="deepseek-accounts" data-target="deepseek-accounts">展开账号 ▸</button></div></div>
+      <div class="metrics is-collapsed" data-metrics="deepseek">
+      <div class="summary">
+        <div><span class="label">模型 TPS</span><strong>26.60</strong><span>tokens / 秒（10 秒平均）</span>
+          <canvas class="trend" data-series="deepseek"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有账号输出速度之和</span></div>
+        <div><span class="label">正在处理</span><strong>2</strong><span>条请求</span>
+          <canvas class="trend" data-series="deepseek-active"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有账号并发请求数</span></div>
+        <div><span class="label">缓存命中率</span><strong>68.4%</strong><span>本模型缓存输入 / 总输入</span>
+          <canvas class="trend" data-series="deepseek-cache"></canvas><span class="chart-label">最近 3 分钟 · 本模型缓存命中率</span></div>
+        <div><span class="label">满载转移</span><strong>–</strong><span>NIM API 不提供此指标</span>
+          <canvas class="trend" data-series="unavailable"></canvas><span class="chart-label">不适用 · 7 个账号参与自动路由</span></div>
+      </div>
+      <div class="summary period">
+        <div><span class="label">24h Tokens</span><strong>1.13M</strong><span>输入 0.85M · 输出 0.28M</span>
+          <canvas class="trend" data-series="deepseek-tokens"></canvas><span class="chart-label">最近 24 小时 · 每小时输入 + 输出 Tokens</span></div>
+        <div><span class="label">24h 请求 / 错误</span><strong>369 / 2</strong><span>DeepSeek V4.1 Flash · 成功率 99.5%</span>
+          <canvas class="trend" data-series="deepseek-requests" data-errors="deepseek-errors"></canvas><span class="chart-label">最近 24 小时 · 每小时请求（蓝）与错误（红）</span></div>
+      </div>
+      </div>
+      <div class="accounts" id="deepseek-accounts" hidden><p class="hint">API 账号 · 各自独立统计，不显示密钥</p><div class="table-wrap" id="deepseek-account-grid"></div></div>
+    </article>
+    </div>
+  </section>
+
+  <section class="provider" data-provider="playground">
+    <div class="provider-heading"><div><h2>Playground</h2><p class="hint">1 个模型 · 4 个区域节点<span class="provider-hint-detail"> · 同一会话尽量走同一节点，节点满 2 条就转去空闲节点</span></p>
+      <div class="provider-summary"><span>TPS <strong>21.60</strong></span><span>活跃 <strong>1</strong></span><span>24h Tokens <strong>1.23M</strong></span><span>24h 请求 <strong>422 / 3</strong></span></div></div>
+      <div class="provider-actions"><button class="expand provider-toggle" type="button" aria-expanded="true" data-provider-toggle="playground">收起 provider ▴</button></div></div>
+    <div class="provider-body">
+    <article class="model-card">
+      <div class="model-header"><div><h3>Kimi K3.1 Pro</h3><p class="sub">kimi-k3.1-pro · 自动选择区域节点</p></div>
+        <div><button class="expand metric-toggle" type="button" aria-expanded="false" data-metrics-toggle="kimi">展开指标 ▾</button></div></div>
+      <div class="metrics is-collapsed" data-metrics="kimi">
+      <div class="summary">
+        <div><span class="label">模型 TPS</span><strong>21.60</strong><span>tokens / 秒（10 秒平均）</span>
+          <canvas class="trend" data-series="kimi"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有区域节点之和</span></div>
+        <div><span class="label">正在处理</span><strong>1</strong><span>条请求</span>
+          <canvas class="trend" data-series="kimi-active"></canvas><span class="chart-label">最近 3 分钟 · 本模型所有区域节点并发数</span></div>
+        <div><span class="label">缓存命中率</span><strong>68.2%</strong><span>24h 缓存输入 / 总输入</span>
+          <canvas class="trend" data-series="cache"></canvas><span class="chart-label">最近 3 分钟 · 0–100%</span></div>
+        <div><span class="label">满载转移</span><strong>3</strong><span>次（累计）</span>
+          <canvas class="trend" data-series="overflow"></canvas><span class="chart-label">最近 3 分钟 · 每秒新增次数</span></div>
+      </div>
+      <div class="summary period">
+        <div><span class="label">24h Tokens</span><strong>1.23M</strong><span>输入 0.95M · 输出 0.28M</span>
+          <canvas class="trend" data-series="kimi-tokens"></canvas><span class="chart-label">最近 24 小时 · 每小时输入 + 输出 Tokens</span></div>
+        <div><span class="label">24h 请求 / 错误</span><strong>422 / 3</strong><span>Kimi K3.1 Pro · 成功率 99.3%</span>
+          <canvas class="trend" data-series="kimi-requests" data-errors="kimi-errors"></canvas><span class="chart-label">最近 24 小时 · 每小时请求（蓝）与错误（红）</span></div>
+      </div>
+      </div>
+    </article>
+    <div class="nodes">
+      <h2>节点详情</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>节点</th><th>状态</th><th>正在处理</th><th>TPS 1s</th><th>TPS 10s</th><th>TPS 60s</th><th>请求 60s</th><th>错误 60s</th><th>Tokens 24h（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th></tr></thead>
+        <tbody>
+          <tr><td><a class="name" href="#kimi-k3.1-pro-ph01">kimi-k3.1-pro-ph01</a><br><span class="sub">PH-01 · 端口 8000 · http://127.0.0.1:17897</span></td><td><span class="dot ok"></span>正常<br><span class="sub">可接收</span></td><td class="active">1 / 2 条</td><td>23.40</td><td class="tps">21.60</td><td>20.80</td><td>4</td><td>0</td><td class="sub">342K / 96K</td><td><canvas class="spark" data-series="kimi"></canvas></td><td class="sub">–</td></tr>
+          <tr><td><a class="name" href="#kimi-k3.1-pro-vietnam01">kimi-k3.1-pro-vietnam01</a><br><span class="sub">Vietnam-01 · 端口 8001 · http://127.0.0.1:17898</span></td><td><span class="dot ok"></span>正常<br><span class="sub">可接收</span></td><td class="active">0 / 2 条</td><td>0.00</td><td class="tps">0.00</td><td>0.00</td><td>0</td><td>0</td><td class="sub">227K / 69K</td><td><canvas class="spark" data-series="idle"></canvas></td><td class="sub">–</td></tr>
+          <tr><td><a class="name" href="#kimi-k3.1-pro-malaysia01">kimi-k3.1-pro-malaysia01</a><br><span class="sub">Malaysia-01 · 端口 8002 · http://127.0.0.1:17899</span></td><td><span class="dot ok"></span>正常<br><span class="sub">可接收</span></td><td class="active">0 / 2 条</td><td>0.00</td><td class="tps">0.00</td><td>0.00</td><td>0</td><td>0</td><td class="sub">209K / 62K</td><td><canvas class="spark" data-series="idle"></canvas></td><td class="sub">–</td></tr>
+          <tr><td><a class="name" href="#kimi-k3.1-pro-thailand01">kimi-k3.1-pro-thailand01</a><br><span class="sub">Thailand-01 · 端口 8003 · http://127.0.0.1:17900</span></td><td><span class="dot ok"></span>正常<br><span class="sub">可接收</span></td><td class="active">0 / 2 条</td><td>0.00</td><td class="tps">0.00</td><td>0.00</td><td>0</td><td>0</td><td class="sub">172K / 53K</td><td><canvas class="spark" data-series="idle"></canvas></td><td class="sub">–</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    </div>
+  </section>
+
+  <div class="api">
+    <h2>如何连接和使用？</h2>
+    <p>所有请求都发送到同一个地址：<code>http://127.0.0.1:8011/v1/chat/completions</code></p>
+    <p><a href="http://127.0.0.1:8011/v1/models">查看模型列表</a> · <a href="http://127.0.0.1:8011/health">健康检查</a> · <a href="http://127.0.0.1:8010/how-to-connect.html">连接与使用说明（curl / Python / OpenCode）</a></p>
+    <p class="sub">Base URL：<code>http://127.0.0.1:8011/v1</code> · API Key 填 <code>dummy</code> · 默认模型 <code>kimi-k3.1-pro</code> 自动选节点；完整节点名固定节点；GLM / DeepSeek 自动选择账号，<code>@account-N</code> 固定账号。</p>
+  </div>
+</main>
+<footer>每秒自动刷新 · 点击节点名称可查看技术详情 · 24h 指标按分钟分桶聚合</footer>
+<script>
+// Static proof only: this page never polls a service or updates metrics.
+const accountData = {
+  glm: [
+    ['account-1',2,18.3,17.8,16.9,3,0,326,'253K / 73K','102 / 0','最近请求成功'],
+    ['account-2',1,12.4,12.1,11.6,3,0,284,'218K / 66K','94 / 0','最近请求成功'],
+    ['account-3',0,8.9,8.3,7.9,2,0,251,'192K / 59K','82 / 0','最近请求成功'],
+    ['account-4',0,0,0,0,0,0,188,'143K / 45K','63 / 1','最近请求成功'],
+    ['account-5',0,0,0,0,0,0,166,'128K / 38K','57 / 0','最近请求成功'],
+    ['account-6',0,0,0,0,0,0,152,'118K / 34K','52 / 1','最近请求成功'],
+    ['account-7',0,0,0,0,0,0,113,'59K / 54K','43 / 0','已配置 · 暂无流量'],
+  ],
+  deepseek: [
+    ['account-1',1,15.1,14.7,13.8,3,0,302,'226K / 76K','89 / 0','最近请求成功'],
+    ['account-2',1,12.7,11.9,11.3,3,1,271,'202K / 69K','81 / 1','429 · 1 分钟前'],
+    ['account-3',0,0,0,0,0,0,208,'156K / 52K','64 / 0','最近请求成功'],
+    ['account-4',0,0,0,0,0,0,121,'91K / 30K','42 / 0','最近请求成功'],
+    ['account-5',0,0,0,0,0,0,104,'79K / 25K','36 / 0','最近请求成功'],
+    ['account-6',0,0,0,0,0,0,74,'57K / 17K','31 / 1','最近请求成功'],
+    ['account-7',0,0,0,0,0,0,50,'39K / 11K','26 / 0','已配置 · 暂无流量'],
+  ],
+};
+function renderAccounts(model) {
+  const root = document.getElementById(model + '-account-grid');
+  root.innerHTML = `<table class="account-table"><thead><tr><th>账号</th><th>状态</th><th>正在处理</th><th>TPS 1s</th><th>TPS 10s</th><th>TPS 60s</th><th>请求 60s</th><th>错误 60s</th><th>Tokens 24h（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th></tr></thead><tbody></tbody></table>`;
+  const tbody = root.querySelector('tbody');
+  for (const a of accountData[model]) {
+    const id = `${model}-${a[0]}`;
+    const busy = a[1] > 0 || a[2] > 0;
+    const status = busy ? '最近请求成功' : '已配置 · 暂无流量';
+    const row = document.createElement('tr');
+    row.className = 'account-row';
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-expanded', 'false');
+    row.setAttribute('aria-controls', `${id}-detail`);
+    row.dataset.accountToggle = id;
+    row.innerHTML = `<td><button class="name" type="button" tabindex="-1"><span class="dot ${busy ? 'ok' : ''}"></span>${a[0]} <span class="sub">▾</span></button><br><span class="sub">${model === 'glm' ? 'GLM 5.3 Flash' : 'DeepSeek V4.1 Flash'} · 自动 / 固定路由</span></td>
+      <td><span class="dot ${busy ? 'ok' : ''}"></span>${busy ? '可接收' : '空闲'}<br><span class="sub">${status}</span></td>
+      <td class="active">${a[1]} 条</td><td>${a[2].toFixed(2)}</td><td class="tps">${a[3].toFixed(2)}</td><td>${a[4].toFixed(2)}</td>
+      <td>${a[5]}</td><td class="${a[6] ? 'err' : ''}">${a[6]}</td><td class="sub">${a[8]}</td>
+      <td><canvas class="spark" data-series="${model}" data-scale="${a[3] || 1}"></canvas></td>
+      <td class="${a[6] ? 'err' : 'sub'}">${a[6] ? a[10] : '–'}</td>`;
+    const detail = document.createElement('tr');
+    detail.className = 'account-detail';
+    detail.id = `${id}-detail`;
+    detail.hidden = true;
+    detail.innerHTML = `<td colspan="11"><div class="metrics is-collapsed" data-metrics="${id}">
+      <div class="summary">
+        <div><span class="label">账号 TPS</span><strong>${a[3].toFixed(2)}</strong><span>tokens / 秒（10 秒平均）</span><canvas class="trend" data-series="${model}" data-scale="${a[3] || 1}"></canvas><span class="chart-label">最近 3 分钟 · 本账号输出速度</span></div>
+        <div><span class="label">正在处理</span><strong>${a[1]}</strong><span>条请求</span><canvas class="trend" data-series="${model}-active" data-scale="${a[1] || 1}"></canvas><span class="chart-label">最近 3 分钟 · 本账号并发请求数</span></div>
+        <div><span class="label">缓存命中率</span><strong>${((model === 'glm' ? 78.1 : 68.4) * (0.92 + Number(a[0].slice(-1)) * 0.01)).toFixed(1)}%</strong><span>本账号缓存输入 / 总输入</span><canvas class="trend" data-series="${model}-cache" data-scale="${0.92 + Number(a[0].slice(-1)) * 0.01}"></canvas><span class="chart-label">最近 3 分钟 · 本账号缓存命中率</span></div>
+        <div><span class="label">满载转移</span><strong>–</strong><span>NIM API 不提供此指标</span><canvas class="trend" data-series="unavailable"></canvas><span class="chart-label">不适用 · 固定账号不自动转移</span></div>
+      </div>
+      <div class="summary period">
+        <div><span class="label">24h Tokens</span><strong>${a[7]}K</strong><span>输入 / 输出：${a[8]}</span><canvas class="trend" data-series="${model}-tokens" data-scale="0.22"></canvas><span class="chart-label">最近 24 小时 · 每小时输入 + 输出 Tokens</span></div>
+        <div><span class="label">24h 请求 / 错误</span><strong>${a[9]}</strong><span>${a[0]} · ${a[10]}</span><canvas class="trend" data-series="${model}-requests" data-errors="${model}-errors" data-scale="0.21"></canvas><span class="chart-label">最近 24 小时 · 每小时请求（蓝）与错误（红）</span></div>
+      </div>
+    </div></td>`;
+    const toggle = () => {
+      const open = detail.hidden;
+      detail.hidden = !open;
+      row.setAttribute('aria-expanded', String(open));
+      row.querySelector('.name .sub').textContent = open ? '▴' : '▾';
+      detail.querySelector('.metrics').classList.toggle('is-collapsed', !open);
+      if (open) drawMetrics();
+    };
+    row.addEventListener('click', toggle);
+    row.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault(); toggle();
+      }
+    });
+    tbody.append(row, detail);
+  }
+}
+renderAccounts('glm');
+renderAccounts('deepseek');
+document.querySelectorAll('.expand[data-target]').forEach(button => {
+  button.addEventListener('click', () => {
+    const panel = document.getElementById(button.dataset.target);
+    const open = panel.hidden;
+    panel.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? '收起账号 ▾' : '展开账号 ▸';
+  });
+});
+const series = {
+  glm: [24,26,25,28,27,30,29,33,32,35,34,37,36,38.2],
+  deepseek: [16,18,17,19,20,19,22,23,21,24,23,25,26,26.6],
+  'nim-tps': [40,44,42,47,47,49,51,56,53,59,57,62,62,64.8],
+  kimi: [12,14,13,16,18,16,19,20,18,21,19,22,20,21.6],
+  'nim-active': [0,1,1,2,2,3,3,4,4,5,5,5,5,5],
+  'glm-active': [0,0,1,1,1,2,2,2,2,3,3,3,3,3],
+  'deepseek-active': [0,0,0,1,1,1,1,1,2,2,2,2,2,2],
+  'kimi-active': [0,0,0,0,0,0,0,1,1,1,1,1,1,1],
+  cache: [42,44,49,51,54,55,59,61,63,64,66,67,68,68.2],
+  'nim-cache': [64,65,66,67,68,69,70,71,71,72,73,73,74,74.3],
+  'nim-cache-input': [30,32,31,34,36,35,38,40,42,43,45,47,49,50],
+  'playground-cache-input': [20,19,21,20,22,23,21,24,23,25,24,26,27,28],
+  'glm-cache': [70,71,72,73,74,75,75,76,76,77,77,78,78,78.1],
+  'deepseek-cache': [56,57,58,59,60,61,62,63,64,64,65,66,67,68.4],
+  overflow: [0,0,0,0,0,0,1,0,0,0,0,0,0,0],
+  'nim-tokens': [42,39,30,22,18,23,42,68,88,106,119,130,141,134,124,120,132,149,158,143,128,115,98,82],
+  'glm-tokens': [23,22,17,13,11,14,25,39,49,59,67,73,79,75,70,68,74,84,89,81,72,65,55,46],
+  'deepseek-tokens': [19,17,13,9,7,9,17,29,39,47,52,57,62,59,54,52,58,65,69,62,56,50,43,36],
+  'kimi-tokens': [30,29,24,19,17,15,20,30,38,45,54,58,63,62,57,55,60,67,73,66,59,53,45,39],
+  'nim-requests': [18,16,13,10,8,12,21,29,38,45,50,55,59,56,51,48,53,61,65,57,48,41,33,26],
+  'glm-requests': [10,9,7,6,5,7,12,17,22,26,29,32,34,32,29,27,30,35,37,33,28,24,19,15],
+  'deepseek-requests': [8,7,6,4,3,5,9,12,16,19,21,23,25,24,22,21,23,26,28,24,20,17,14,11],
+  'kimi-requests': [13,12,11,9,9,9,14,19,24,29,31,33,36,35,32,31,33,37,39,35,30,26,21,17],
+  'nim-errors': [0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,1,0,1,0,0],
+  'glm-errors': [0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0],
+  'deepseek-errors': [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0],
+  'kimi-errors': [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,1],
+  unavailable: [],
+  idle: [0,0,0,0,0,0,0,0,0,0],
+};
+function draw(canvas, values, color = '#58a6ff', fixedMax = null) {
+  const width = canvas.width = canvas.clientWidth || 300;
+  const height = canvas.height = canvas.clientHeight || 70;
+  const ctx = canvas.getContext('2d');
+  if (!values.length) {
+    ctx.fillStyle = '#8b949e'; ctx.font = '12px sans-serif';
+    ctx.fillText('此提供者 / 模型不适用', 4, 18);
+    return;
+  }
+  const max = fixedMax || Math.max(1, ...values);
+  ctx.fillStyle = '#8b949e'; ctx.font = '11px sans-serif';
+  ctx.fillText(max.toFixed(1), 3, 11);
+  ctx.textAlign = 'right'; ctx.fillText('当前 ' + values.at(-1).toFixed(1), width - 3, 11);
+  ctx.textAlign = 'left';
+  ctx.beginPath();
+  values.forEach((value, i) => {
+    const x = (i / (values.length - 1)) * (width - 4) + 2;
+    const y = height - 5 - (value / max) * (height - 25);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke();
+}
+function drawMetrics() {
+  document.querySelectorAll('.metrics:not(.is-collapsed) canvas[data-series], .spark[data-series]').forEach(canvas => {
+    if (canvas.closest('[hidden]')) return;
+    const name = canvas.dataset.series;
+    const scale = Number(canvas.dataset.scale || 1);
+    const color = name.endsWith('cache') ? '#a3e635' : name === 'overflow' ? '#d29922' : '#58a6ff';
+    const values = series[name].map(value => value * scale);
+    draw(canvas, values, color, name.endsWith('cache') ? 100 : name === 'overflow' ? 1 : null);
+    if (canvas.dataset.errors) {
+      drawErrors(canvas, series[canvas.dataset.errors].map(value => value * scale), Math.max(1, ...values));
+    }
+  });
+}
+function drawErrors(canvas, values, scaleMax) {
+  const ctx = canvas.getContext('2d');
+  ctx.beginPath();
+  values.forEach((value, i) => {
+    const x = (i / (values.length - 1)) * (canvas.width - 4) + 2;
+    const y = canvas.height - 5 - (value / scaleMax) * (canvas.height - 25);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = '#ff5c7a'; ctx.lineWidth = 1.8; ctx.stroke();
+}
+drawMetrics();
+function drawLines(canvas, lines, fixedMax = null) {
+  const width = canvas.width = canvas.clientWidth || 300;
+  const height = canvas.height = canvas.clientHeight || 70;
+  const ctx = canvas.getContext('2d');
+  const max = fixedMax || Math.max(1, ...lines.flatMap(line => line.values));
+  ctx.fillStyle = '#8b949e'; ctx.font = '11px sans-serif';
+  ctx.fillText(max.toFixed(1), 3, 11);
+  ctx.textAlign = 'right'; ctx.fillText('当前 ' + lines[0].values.at(-1).toFixed(1), width - 3, 11);
+  ctx.textAlign = 'left';
+  for (const line of lines) {
+    ctx.beginPath();
+    line.values.forEach((value, i) => {
+      const x = (i / (line.values.length - 1)) * (width - 4) + 2;
+      const y = height - 5 - (value / max) * (height - 25);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.strokeStyle = line.color; ctx.lineWidth = line.color === '#ff9f43' ? 2.5 : 2;
+    ctx.stroke();
+  }
+}
+function drawGlobal() {
+  const panel = document.getElementById('aggregate-trends');
+  if (panel.hidden) return;
+  const nim = series['nim-tps'];
+  const playground = series.kimi;
+  const global = nim.map((v, i) => v + playground[i]);
+  const colors = ['#ff9f43', '#22d3ee', '#a3e635'];
+  const groups = [
+    ['tps', [global, nim, playground]],
+    ['active', [series['nim-active'].map((v, i) => v + series['kimi-active'][i]), series['nim-active'], series['kimi-active']]],
+    ['tokens', [series['nim-tokens'].map((v, i) => v + series['kimi-tokens'][i]), series['nim-tokens'], series['kimi-tokens']]],
+    ['requests', [series['nim-requests'].map((v, i) => v + series['kimi-requests'][i]), series['nim-requests'], series['kimi-requests']]],
+  ];
+  for (const [name, values] of groups) {
+    const canvas = document.querySelector(`[data-global-chart="${name}"]`);
+    drawLines(canvas, values.map((v, i) => ({values: v, color: colors[i]})));
+    if (name === 'requests') {
+      drawErrors(canvas, series['nim-errors'].map((v, i) => v + series['kimi-errors'][i]), 104);
+    }
+  }
+  const globalCache = series['nim-cache'].map((v, i) => {
+    const nimInput = series['nim-cache-input'][i];
+    const playgroundInput = series['playground-cache-input'][i];
+    return (v * nimInput + series.cache[i] * playgroundInput) /
+      (nimInput + playgroundInput);
+  });
+  drawLines(document.querySelector('[data-global-chart="cache"]'), [
+    {values: globalCache, color: '#ff9f43'},
+    {values: series['nim-cache'], color: '#22d3ee'},
+    {values: series.cache, color: '#a3e635'},
+  ], 100);
+  draw(document.querySelector('[data-global-chart="overflow"]'), series.overflow, '#d29922', 1);
+}
+document.querySelectorAll('.provider-toggle').forEach(button => {
+  button.addEventListener('click', () => {
+    const provider = document.querySelector(`[data-provider="${button.dataset.providerToggle}"]`);
+    const open = provider.classList.toggle('is-collapsed') === false;
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? '收起 provider ▴' : '展开 provider ▾';
+    if (open) drawMetrics();
+  });
+});
+document.querySelectorAll('.metric-toggle').forEach(button => {
+  button.addEventListener('click', () => {
+    const name = button.dataset.metricsToggle;
+    if (!name) {
+      const trends = document.getElementById('aggregate-trends');
+      const open = trends.hidden;
+      trends.hidden = !open;
+      button.setAttribute('aria-expanded', String(open));
+      button.textContent = open ? '收起指标 ▴' : '展开指标 ▾';
+      if (open) drawGlobal();
+      return;
+    }
+    const panel = document.querySelector(`[data-metrics="${name}"]`);
+    const open = panel.classList.toggle('is-collapsed') === false;
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? '收起指标 ▴' : '展开指标 ▾';
+    drawMetrics();
+  });
+});
+</script>
+</body>
+</html>

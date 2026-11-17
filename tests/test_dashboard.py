@@ -217,6 +217,120 @@ def test_router_history_ignores_missing_data_and_counter_reset(dash) -> None:
     assert dash.router_history[1][1:] == [1, None, 0]
 
 
+def test_scope_live_windows_cache_and_reset(dash) -> None:
+    now = time.time()
+    for i in range(30, 0, -1):
+        dash.record_scope_sample("nim|m|account-1", now - i, {
+            "prompt_tokens": 20 * (31 - i), "completion_tokens": 10 * (31 - i),
+            "cached_tokens": 5 * (31 - i), "requests": (31 - i), "errors": 0,
+        }, 2)
+    live = dash.scope_live(["nim|m|account-1"], now)
+    assert abs(live["tps_10s"] - 10.0) < 0.5
+    assert live["req_60s"] == 29
+    assert abs(live["cache_rate"] - 0.25) < 0.01
+    assert live["inflight"] == 2
+    # counter reset (router restart) contributes zero, never garbage
+    dash.record_scope_sample("nim|m|account-1", now + 1, {
+        "prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 0,
+        "requests": 1, "errors": 0,
+    }, 0)
+    assert dash.scope_live(["nim|m|account-1"], now + 1)["tps_1s"] == 0.0
+
+
+def test_scope_24h_hours_and_aggregation(dash) -> None:
+    now = time.time()
+    dash.record_scope_sample("a", now, {
+        "prompt_tokens": 100, "completion_tokens": 40,
+        "cached_tokens": 10, "requests": 2, "errors": 1}, 1)
+    dash.record_scope_sample("a", now + 1, {
+        "prompt_tokens": 160, "completion_tokens": 70,
+        "cached_tokens": 10, "requests": 4, "errors": 1}, 1)
+    dash.record_scope_sample("b", now + 1, {
+        "prompt_tokens": 50, "completion_tokens": 30,
+        "cached_tokens": 0, "requests": 2, "errors": 0}, 1)
+    totals = dash.scope_24h(["a", "b"], now + 2)
+    # only deltas count: baseline samples contribute zero
+    assert totals["tokens_24h"] == {"input": 60, "output": 30, "cached": 0}
+    assert totals["requests_24h"] == 2 and totals["errors_24h"] == 0
+    assert totals["tokens_hourly"][-1][1:] == [60, 30]
+    series = dash.scope_series(["a", "b"], now + 2)
+    assert series["active"][-1][1] == 2  # gauge: newest per scope, summed
+
+
+def test_api_stats_builds_provider_hierarchy(dash) -> None:
+    now = time.time()
+    dash.state["alpha"] = fake_entry("alpha")
+    models_state = {
+        "z-ai/glm-5.3-flash": {
+            "inflight": 2, "routes_total": 3, "sticky_routes": 1,
+            "accounts": {
+                "account-1": {
+                    "inflight": 1, "prompt_tokens_total": 120,
+                    "completion_tokens_total": 60, "cached_tokens_total": 28,
+                    "requests_total": 4, "errors_total": 0,
+                    "routes_total": 2, "sticky_routes": 1,
+                    "last_error": None, "last_error_age_s": None,
+                },
+                "account-2": {
+                    "inflight": 1, "prompt_tokens_total": 60,
+                    "completion_tokens_total": 30, "cached_tokens_total": 0,
+                    "requests_total": 2, "errors_total": 1,
+                    "routes_total": 1, "sticky_routes": 0,
+                    "last_error": "rate limited", "last_error_age_s": 4.0,
+                },
+            },
+        },
+        "deepseek-ai/deepseek-v4.1-flash": {
+            "inflight": 0, "routes_total": 0, "sticky_routes": 0, "accounts": {},
+        },
+    }
+    dash.router_state["routing"] = {
+        "inflight": {}, "overflow_routes": 3,
+        "prompt_tokens_total": 10, "cached_tokens_total": 2,
+        "routes_total": 5,
+        "nim": {
+            "configured": True, "accounts": 2,
+            "models": ["z-ai/glm-5.3-flash", "deepseek-ai/deepseek-v4.1-flash"],
+            "routes_total": 3, "sticky_routes": 1,
+            "models_state": models_state,
+        },
+    }
+    for i in range(3):
+        ts = now - 2 + i
+        dash.record_scope_sample("nim|z-ai/glm-5.3-flash|account-1", ts, {
+            "prompt_tokens": 100 + 10 * i, "completion_tokens": 50 + 5 * i,
+            "cached_tokens": 20 + 4 * i, "requests": 2 + i, "errors": 0,
+        }, 1)
+        dash.record_scope_sample("nim|z-ai/glm-5.3-flash|account-2", ts, {
+            "prompt_tokens": 60, "completion_tokens": 30, "cached_tokens": 0,
+            "requests": 1 + i, "errors": 1 if i == 2 else 0,
+        }, 1)
+        dash.record_scope_sample("playground", ts, {
+            "prompt_tokens": 10 + 2 * i, "completion_tokens": 5,
+            "cached_tokens": 2 + i, "requests": 5, "errors": 0,
+        }, None)
+    stats = dash.api_stats()
+    providers = {p["id"]: p for p in stats["providers"]}
+    assert list(providers) == ["nim", "playground"]
+    nim = providers["nim"]
+    assert nim["configured"] is True and nim["accounts"] == 2
+    glm = nim["models"][0]
+    assert glm["id"] == "z-ai/glm-5.3-flash"
+    assert [leaf["id"] for leaf in glm["leaves"]] == ["account-1", "account-2"]
+    assert glm["metrics"]["inflight"] == 2
+    # 24h = summed deltas only (baselines contribute zero)
+    assert glm["metrics"]["requests_24h"] == 4  # 2 + 2
+    assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
+    assert glm["metrics"]["errors_24h"] == 1
+    assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
+    pg = providers["playground"]
+    assert pg["models"][0]["leaves"][0]["id"] == "alpha"
+    assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
+    assert stats["metrics"]["overflow_routes"] == 3
+    assert stats["totals"]["api_accounts"] == 2
+    assert "nim" in stats["router"]
+
+
 def test_http_routes(dash) -> None:
     dash.state["alpha"] = fake_entry("alpha")
     server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
@@ -233,6 +347,10 @@ def test_http_routes(dash) -> None:
             assert "__ROUTER_V1__" not in html
             assert "model_not_found" in html
             assert "kimi-k3.1-pro-ph01" in html
+            # hierarchical dashboard structure
+            assert "aggregate-table" in html
+            assert "z-ai/glm-5.3-flash" in html
+            assert "@account-2" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:
@@ -244,7 +362,10 @@ def test_http_routes(dash) -> None:
 
         # stats API
         with urllib.request.urlopen(base + "/api/stats", timeout=5) as resp:
-            assert json.load(resp)["totals"]["instances"] == 1
+            stats = json.load(resp)
+            assert stats["totals"]["instances"] == 1
+            # NIM provider omitted while no API keys are configured
+            assert [p["id"] for p in stats["providers"]] == ["playground"]
 
         # instance API (found)
         with urllib.request.urlopen(base + "/api/instance/alpha", timeout=5) as resp:

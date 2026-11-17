@@ -79,6 +79,223 @@ def record_router_sample(routing: dict | None, now: float) -> None:
     router_state["routing"] = routing
 
 
+# -- per-scope sliding statistics (provider → model → account/node) ------
+#
+# Each second every poller diffs the cumulative counters of its source
+# (the router for API accounts, wrappers for Playground nodes) into a
+# per-scope row [ts, ctok_d, ptok_d, cached_d, req_d, err_d, inflight].
+# Rows drive the TPS windows, 60s request/error counts and cache rates;
+# hourly buckets keep the 24h sliding totals. Only the dashboard writes
+# these, so no extra wrapper traffic is created. Counter resets (service
+# restarts) contribute zero for the reset components.
+
+NIM_MODEL_LABELS = {
+    "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
+    "deepseek-ai/deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+}
+PLAYGROUND_MODEL_LABEL = "Kimi K3.1 Pro"
+DAY_S = 86400
+HOUR_S = 3600
+
+_scope_rows: dict[str, deque] = {}
+_scope_hours: dict[str, deque] = {}
+_scope_cum: dict[str, tuple] = {}
+
+
+def record_scope_sample(
+    scope: str, now: float, cum: dict | None, inflight: int | None
+) -> None:
+    """Diff one scope's cumulative counters into rows and 24h buckets."""
+    rows = _scope_rows.setdefault(scope, deque(maxlen=HISTORY_LEN))
+    if cum is None:
+        rows.append([now, None, None, None, None, None, inflight])
+        return
+    current = (
+        int(cum.get("prompt_tokens") or 0),
+        int(cum.get("completion_tokens") or 0),
+        int(cum.get("cached_tokens") or 0),
+        int(cum.get("requests") or 0),
+        int(cum.get("errors") or 0),
+    )
+    previous = _scope_cum.get(scope)
+    _scope_cum[scope] = current
+    if previous is None:
+        rows.append([now, 0, 0, 0, 0, 0, inflight])
+        return
+    ptok_d, ctok_d, cached_d, req_d, err_d = (
+        max(0, cur - old) for cur, old in zip(current, previous)
+    )
+    rows.append([now, ctok_d, ptok_d, cached_d, req_d, err_d, inflight])
+    hours = _scope_hours.setdefault(scope, deque(maxlen=25))
+    slot = int(now // HOUR_S) * HOUR_S
+    values = [ptok_d, ctok_d, cached_d, req_d, err_d]
+    if hours and hours[-1][0] == slot:
+        hours[-1] = [slot] + [a + b for a, b in zip(hours[-1][1:], values)]
+    else:
+        hours.append([slot] + values)
+
+
+def _window_sums(rows: deque, now: float, window: float) -> tuple:
+    """Sum the non-None row deltas of the last ``window`` seconds."""
+    cut = now - window
+    ctok = ptok = cached = reqs = errs = 0
+    seen = False
+    for row in rows:
+        if row[0] < cut or row[1] is None:
+            continue
+        seen = True
+        ctok += row[1]
+        ptok += row[2]
+        cached += row[3]
+        reqs += row[4]
+        errs += row[5]
+    return seen, ctok, ptok, cached, reqs, errs
+
+
+def scope_live(scopes: list[str], now: float, cache_from: list[str] | None = None) -> dict:
+    """TPS windows, 60s request/error counts and cache rate for scopes."""
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    seen1 = seen10 = seen60 = False
+    ctok1 = ctok10 = ctok60 = ptok60 = cached60 = req60 = err60 = 0
+    inflight = 0
+    any_inflight = False
+    for scope in scopes:
+        latest = None
+        for row in reversed(_scope_rows.get(scope) or ()):
+            if row[0] < now - 5:
+                break
+            if row[6] is not None:
+                latest = row[6]
+                break
+        if latest is not None:
+            inflight += latest
+            any_inflight = True
+        seen, c1, _, _, _, _ = _window_sums(
+            _scope_rows.get(scope) or (), now, 1.0
+        )
+        seen1 = seen1 or seen
+        ctok1 += c1
+        seen, c10, _, _, _, _ = _window_sums(
+            _scope_rows.get(scope) or (), now, 10.0
+        )
+        seen10 = seen10 or seen
+        ctok10 += c10
+        seen, c60, p60, ca60, r60, e60 = _window_sums(
+            _scope_rows.get(scope) or (), now, 60.0
+        )
+        seen60 = seen60 or seen
+        ctok60 += c60
+        ptok60 += p60
+        cached60 += ca60
+        req60 += r60
+        err60 += e60
+    out: dict = {
+        "tps_1s": round(ctok1, 3) if seen1 else None,
+        "tps_10s": round(ctok10 / 10.0, 3) if seen10 else None,
+        "tps_60s": round(ctok60 / 60.0, 3) if seen60 else None,
+        "req_60s": req60 if seen60 else None,
+        "err_60s": err60 if seen60 else None,
+        "cache_rate": None,
+        "inflight": inflight if any_inflight else None,
+    }
+    cache_scopes = cache_from if cache_from is not None else scopes
+    c_seen = False
+    c_ptok = c_cached = 0
+    for scope in cache_scopes:
+        seen, _, p60, ca60, _, _ = _window_sums(
+            _scope_rows.get(scope) or (), now, 60.0
+        )
+        c_seen = c_seen or seen
+        c_ptok += p60
+        c_cached += ca60
+    if c_seen and c_ptok > 0:
+        out["cache_rate"] = round(c_cached / c_ptok, 4)
+    return out
+
+
+def scope_24h(scopes: list[str], now: float) -> dict:
+    """24h sliding totals plus per-hour arrays for the trend charts."""
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    cut = now - DAY_S
+    tokens: dict[int, list[int]] = {}
+    requests: dict[int, list[int]] = {}
+    total = [0, 0, 0, 0, 0]
+    for scope in scopes:
+        for slot in _scope_hours.get(scope) or ():
+            hour, ptok, ctok, cached, reqs, errs = slot
+            if hour < cut:
+                continue
+            total[0] += ptok
+            total[1] += ctok
+            total[2] += cached
+            total[3] += reqs
+            total[4] += errs
+            cell = tokens.setdefault(hour, [0, 0])
+            cell[0] += ptok
+            cell[1] += ctok
+            rcell = requests.setdefault(hour, [0, 0])
+            rcell[0] += reqs
+            rcell[1] += errs
+    return {
+        "tokens_24h": {"input": total[0], "output": total[1], "cached": total[2]},
+        "requests_24h": total[3],
+        "errors_24h": total[4],
+        "tokens_hourly": [[h, v[0], v[1]] for h, v in sorted(tokens.items())],
+        "requests_hourly": [[h, v[0], v[1]] for h, v in sorted(requests.items())],
+    }
+
+
+def scope_series(scopes: list[str], now: float, cache_from: list[str] | None = None) -> dict:
+    """Downsampled 3-minute series (tps / active / cache %) for charts."""
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    cache_scopes = cache_from if cache_from is not None else scopes
+    step = 3.0
+    slots: dict[int, dict[str, list]] = {}
+    cache_slots: dict[int, dict[str, list]] = {}
+    for scope in scopes:
+        for row in _scope_rows.get(scope) or ():
+            if row[1] is None:
+                continue
+            slots.setdefault(int(row[0] // step), {}).setdefault(
+                scope, []
+            ).append(row)
+    for scope in cache_scopes:
+        for row in _scope_rows.get(scope) or ():
+            if row[1] is None:
+                continue
+            cache_slots.setdefault(int(row[0] // step), {}).setdefault(
+                scope, []
+            ).append(row)
+    tps: list[list] = []
+    active: list[list] = []
+    cache: list[list] = []
+    for slot in sorted(slots):
+        by_scope = slots[slot]
+        rows = [r for group in by_scope.values() for r in group]
+        ts = max(r[0] for r in rows)
+        # Partial tail slots cover less than ``step`` seconds; divide by
+        # the span the rows actually cover so the newest point is honest.
+        span = max(1.0, ts - min(r[0] for r in rows) + 1.0)
+        ctok = sum(r[1] for r in rows)
+        tps.append([ts, round(ctok / span, 3)])
+        # Inflight is a gauge: take each scope's newest value, then sum.
+        inflight = 0
+        for group in by_scope.values():
+            if group[-1][6] is not None:
+                inflight += group[-1][6]
+        active.append([ts, inflight])
+    for slot in sorted(cache_slots):
+        rows = [r for group in cache_slots[slot].values() for r in group]
+        ts = max(r[0] for r in rows)
+        ptok = sum(r[2] for r in rows)
+        cached = sum(r[3] for r in rows)
+        cache.append([ts, round(cached / ptok * 100, 2) if ptok > 0 else None])
+    return {"tps": tps, "active": active, "cache": cache}
+
+
 def router_poll_loop() -> None:
     """Poll only /metrics: never wake a Playground tab for the dashboard."""
     url = f"http://127.0.0.1:{ROUTER_PORT}/metrics"
@@ -92,6 +309,33 @@ def router_poll_loop() -> None:
         with _lock:
             now = time.time()
             record_router_sample(routing, now)
+            if routing:
+                # Playground-level cache source: only the router counts
+                # cached prompt tokens for wrapper traffic.
+                record_scope_sample("playground", now, {
+                    "prompt_tokens": routing.get("prompt_tokens_total"),
+                    "completion_tokens": routing.get("completion_tokens_total"),
+                    "cached_tokens": routing.get("cached_tokens_total"),
+                    "requests": routing.get("routes_total"),
+                    "errors": 0,
+                }, None)
+                nim = routing.get("nim") or {}
+                for model in nim.get("models") or []:
+                    model_state = (nim.get("models_state") or {}).get(model) or {}
+                    for label, st in (model_state.get("accounts") or {}).items():
+                        record_scope_sample(
+                            f"nim|{model}|{label}", now,
+                            {
+                                "prompt_tokens": st.get("prompt_tokens_total"),
+                                "completion_tokens": st.get("completion_tokens_total"),
+                                "cached_tokens": st.get("cached_tokens_total"),
+                                "requests": st.get("requests_total"),
+                                "errors": st.get("errors_total"),
+                            },
+                            int(st.get("inflight") or 0),
+                        )
+            else:
+                record_scope_sample("playground", now, None, None)
             router_state["routing"] = routing
             router_state["updated"] = now
         time.sleep(POLL_INTERVAL_S)
@@ -185,6 +429,17 @@ def poll_loop(cfg: dict[str, str]) -> None:
                         float(wins.get("tps_60s") or 0.0),
                         int(metrics.get("active_streams") or 0),
                     ]
+                )
+                record_scope_sample(
+                    f"playground|{DEFAULT_MODEL}|{name}", now,
+                    {
+                        "prompt_tokens": metrics.get("prompt_tokens_total"),
+                        "completion_tokens": metrics.get("completion_tokens_total"),
+                        "cached_tokens": 0,
+                        "requests": metrics.get("requests_total"),
+                        "errors": metrics.get("errors_total"),
+                    },
+                    int(metrics.get("active_streams") or 0),
                 )
         time.sleep(POLL_INTERVAL_S)
 
@@ -295,6 +550,7 @@ def api_stats() -> dict:
             _instance_snapshot(name, entry, now)
             for name, entry in sorted(state.items())
         ]
+        routing = router_state.get("routing")
     total_tps_10s = 0.0
     total_tps_60s = 0.0
     total_active = 0
@@ -303,6 +559,133 @@ def api_stats() -> dict:
         total_tps_10s += float(wins.get("tps_10s") or 0.0)
         total_tps_60s += float(wins.get("tps_60s") or 0.0)
         total_active += int((inst["metrics"] or {}).get("active_streams") or 0)
+
+    # -- hierarchy: provider → model → account / node --------------------
+    nim_state = (routing or {}).get("nim") or {}
+    models_state = nim_state.get("models_state") or {}
+
+    nim_models: list[dict] = []
+    nim_scopes: list[str] = []
+    for model in nim_state.get("models") or sorted(models_state):
+        accounts_state = (models_state.get(model) or {}).get("accounts") or {}
+        leaves = []
+        model_scopes = []
+        for label, st in accounts_state.items():
+            scope = f"nim|{model}|{label}"
+            model_scopes.append(scope)
+            nim_scopes.append(scope)
+            leaves.append({
+                "id": label,
+                "kind": "account",
+                "scope": scope,
+                "state": {
+                    "inflight": int(st.get("inflight") or 0),
+                    "routes_total": st.get("routes_total"),
+                    "sticky_routes": st.get("sticky_routes"),
+                    "last_error": st.get("last_error"),
+                    "last_error_age_s": st.get("last_error_age_s"),
+                },
+                "metrics": {
+                    **scope_live([scope], now),
+                    **scope_24h([scope], now),
+                },
+                "series": scope_series([scope], now),
+            })
+        nim_models.append({
+            "id": model,
+            "label": NIM_MODEL_LABELS.get(model, model),
+            "scope": f"nim|{model}",
+            "metrics": {
+                **scope_live(model_scopes, now),
+                **scope_24h(model_scopes, now),
+            },
+            "series": scope_series(model_scopes, now),
+            "leaves": leaves,
+        })
+    nim_metrics = {**scope_live(nim_scopes, now), **scope_24h(nim_scopes, now)}
+    nim_metrics["series"] = scope_series(nim_scopes, now)
+    nim_metrics["routes_total"] = nim_state.get("routes_total")
+    nim_metrics["sticky_routes"] = nim_state.get("sticky_routes")
+
+    pg_scopes: list[str] = []
+    pg_leaves = []
+    for inst in instances:
+        m = inst["metrics"] or {}
+        scope = f"playground|{DEFAULT_MODEL}|{inst['name']}"
+        pg_scopes.append(scope)
+        pg_leaves.append({
+            "id": inst["name"],
+            "kind": "node",
+            "scope": scope,
+            "up": inst["up"],
+            "config": {
+                "node": inst["config"].get("node"),
+                "port": inst["config"].get("port"),
+                "proxy": inst["config"].get("proxy"),
+            },
+            "windows": m.get("windows") or {},
+            "active_cap": 2,
+            "history": inst["history"],
+            "metrics": {**scope_live([scope], now), **scope_24h([scope], now)},
+            "series": scope_series([scope], now),
+            "last_error": m.get("last_error"),
+            "last_error_age_s": m.get("last_error_age_s"),
+            "error": inst["error"],
+        })
+    # Playground cache rate: only the router counts cached prompt tokens.
+    pg_metrics = {
+        **scope_live(pg_scopes, now, cache_from=["playground"]),
+        **scope_24h(pg_scopes, now),
+    }
+    pg_metrics["series"] = scope_series(
+        pg_scopes, now, cache_from=["playground"]
+    )
+    overflow = int((routing or {}).get("overflow_routes") or 0)
+    pg_metrics["overflow_routes"] = overflow
+
+    # Global cache mixes the router's Playground counters with the NIM
+    # accounts' own cached tokens (node rows carry cached_tokens = 0, so
+    # they must stay out of the denominator).
+    global_cache_from = nim_scopes + ["playground"]
+    global_scopes = pg_scopes + nim_scopes
+    global_metrics = {
+        **scope_live(global_scopes, now, cache_from=global_cache_from),
+        **scope_24h(global_scopes, now),
+    }
+    global_metrics["series"] = scope_series(
+        global_scopes, now, cache_from=global_cache_from
+    )
+    global_metrics["overflow_routes"] = overflow
+
+    providers: list[dict] = []
+    if nim_state.get("configured"):
+        providers.append({
+            "id": "nim",
+            "label": "NIM API",
+            "configured": True,
+            "accounts": nim_state.get("accounts") or 0,
+            "metrics": nim_metrics,
+            "models": nim_models,
+        })
+    providers.append({
+        "id": "playground",
+        "label": "Playground",
+        "metrics": pg_metrics,
+        "models": [{
+            "id": DEFAULT_MODEL,
+            "label": PLAYGROUND_MODEL_LABEL,
+            "scope": f"playground|{DEFAULT_MODEL}",
+            "metrics": {
+                **scope_live(pg_scopes, now, cache_from=["playground"]),
+                **scope_24h(pg_scopes, now),
+            },
+            "series": scope_series(
+                pg_scopes, now, cache_from=["playground"]
+            ),
+            "leaves": pg_leaves,
+        }],
+    })
+
     return {
         "ok": True,
         "now": now,
@@ -312,16 +695,20 @@ def api_stats() -> dict:
             "active_streams": total_active,
             "instances": len(instances),
             "instances_up": sum(1 for i in instances if i["up"]),
+            "api_accounts": nim_state.get("accounts") or 0,
         },
         "instances": instances,
         "global_tps_history": global_tps_history(instances, now),
-        "router": router_state.get("routing"),
+        "router": routing,
         "router_history": list(router_history),
+        "metrics": global_metrics,
+        "providers": providers,
     }
 
 
-PAGE = """<!DOCTYPE html>
-<html lang="en">
+PAGE = """
+<!DOCTYPE html>
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -329,75 +716,145 @@ PAGE = """<!DOCTYPE html>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: #0d1117; color: #c9d1d9;
          font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
   header { max-width: 1400px; margin: auto; padding: 24px 20px 14px;
            display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   h1 { font-size: 24px; margin: 0; color: #e6edf3; }
-  h2 { font-size: 19px; margin: 28px 0 10px; color: #e6edf3; }
+  h2 { font-size: 19px; margin: 0; color: #e6edf3; }
   .totals { color: #8b949e; align-self: center; }
   main { max-width: 1400px; margin: auto; padding: 0 20px 30px; }
-  .summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-  .summary > div { background: #10161f; border: 1px solid #30363d;
-                   border-radius: 8px; padding: 18px; }
-  .summary .label { display: block; color: #8b949e; }
-  .summary strong { display: block; color: #58a6ff; font-size: 38px; line-height: 1.3; }
-  .summary span:last-child { color: #8b949e; font-size: 13px; }
-  .hint { color: #8b949e; font-size: 14px; }
-  .trend { display: block; width: 100%; height: 70px; margin-top: 14px; }
-  .summary .chart-label { display: block; color: #8b949e; font-size: 12px; }
-  table { border-collapse: collapse; width: 100%; background: #10161f; font-size: 14px; }
+  .hint { color: #8b949e; font-size: 14px; margin: 14px 0 0; }
+  .sub { color: #8b949e; font-size: 13px; }
+  .expand { background: #161b22; border: 1px solid #30363d; border-radius: 5px;
+            color: #79c0ff; font-size: 12px; padding: 3px 10px; cursor: pointer; }
+  .expand:hover { border-color: #58a6ff; color: #58a6ff; }
+  /* aggregate panel (global vs providers) */
+  .aggregate-panel { background: #10161f; border: 1px solid #30363d;
+                     border-radius: 8px; overflow: hidden; margin-top: 6px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
   th, td { padding: 10px 12px; border-bottom: 1px solid #21262d; text-align: left;
            vertical-align: middle; }
   th { color: #8b949e; font-size: 12px; white-space: nowrap; }
-  .tps { color: #58a6ff; font-weight: 700; }
-  .err { color: #f85149; font-size: 12px; max-width: 200px;
-         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px; padding: 0 20px 20px; }
+  .aggregate-table { min-width: 950px; }
+  .aggregate-table th, .aggregate-table td { padding: 12px 18px; }
+  .aggregate-table tbody tr + tr { border-top: 1px solid #21262d; }
+  .aggregate-table tbody tr:last-child td { border-bottom: 0; }
+  .aggregate-table .name { font-weight: 600; color: #e6edf3; }
+  .aggregate-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .aggregate-table .num strong { color: #58a6ff; font-size: 22px; font-weight: 600; }
+  .aggregate-trends { border-top: 1px solid #21262d; padding: 14px 18px 18px; }
+  /* metric cell grids (aggregate trends, model and account metrics) */
+  .metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+             gap: 12px; padding: 0 18px 18px; }
+  .metrics > div { background: #0d1117; border: 1px solid #21262d;
+                   border-radius: 6px; padding: 14px; min-width: 0; }
+  .metrics .label { display: block; color: #8b949e; font-size: 12px; }
+  .metrics strong { display: block; color: #58a6ff; font-size: 29px; font-weight: 600;
+                    line-height: 1.25; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .metrics > div > span:not(.label):not(.chart-label):not(.chart-legend) {
+    display: block; color: #8b949e; font-size: 12px; }
+  .metrics .trend { display: block; width: 100%; height: 64px; margin-top: 10px; }
+  .metrics .chart-label { display: block; color: #8b949e; font-size: 11px; margin-top: 3px; }
+  .metrics.is-collapsed { grid-template-columns: repeat(6, 150px); overflow-x: auto;
+                          padding-bottom: 12px; }
+  .metrics.is-collapsed > div { border: 0; background: none; padding: 4px 2px; }
+  .metrics.is-collapsed strong { font-size: 25px; }
+  .metrics.is-collapsed .trend, .metrics.is-collapsed .chart-label,
+  .metrics.is-collapsed > div > span:not(.label):not(.chart-legend) { display: none; }
+  .chart-legend { display: flex; gap: 4px 12px; flex-wrap: wrap; color: #8b949e;
+                  font-size: 12px; }
+  .legend-line { display: inline-block; width: 16px; height: 3px; vertical-align: middle;
+                 margin-right: 5px; }
+  /* providers → models → accounts/nodes */
+  .provider { margin-top: 28px; }
+  .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
+                      gap: 16px; flex-wrap: wrap; }
+  .provider-heading > div:first-child p { margin: 2px 0 0; }
+  .provider-summary { display: flex; gap: 6px 18px; flex-wrap: wrap; color: #8b949e;
+                      font-size: 13px; align-items: baseline; }
+  .provider-summary strong { color: #58a6ff; font-weight: 600; margin-left: 4px;
+                             font-variant-numeric: tabular-nums; }
+  .provider-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .provider.is-collapsed .provider-body { display: none; }
+  .provider-body { margin-top: 12px; }
+  .model-card { background: #10161f; border: 1px solid #30363d; border-radius: 8px;
+                margin-top: 14px; overflow: hidden; }
+  .model-header { display: flex; align-items: flex-start; justify-content: space-between;
+                  gap: 16px; padding: 16px 18px 12px; flex-wrap: wrap; }
+  .model-header h3 { color: #e6edf3; font-size: 17px; font-weight: 600; margin: 0; }
+  .model-header p { margin: 2px 0 0; }
+  .model-header > div:last-child { display: flex; align-items: center; gap: 8px; }
+  .model-card .metrics { margin-top: 4px; }
+  .accounts { padding: 0 0 6px; }
+  .accounts thead th { border-top: 1px solid #21262d; padding: 8px 18px; }
+  .accounts td { padding: 8px 12px; }
+  .accounts td:first-child, .accounts th:first-child { padding-left: 18px; }
+  .accounts td:last-child, .accounts th:last-child { padding-right: 18px; }
+  .account-table { min-width: 1080px; }
+  .account-row[role="button"] { cursor: pointer; }
+  .account-row[role="button"]:hover, .account-row[aria-expanded="true"] { background: #161b22; }
+  .account-detail td { padding: 14px 18px 16px; background: #0d1117;
+                       border-bottom: 1px solid #21262d; }
+  .account-detail .metrics { padding: 0; }
+  .name { color: #e6edf3; text-decoration: none; background: none; border: 0; padding: 0;
+          font: inherit; text-align: left; }
+  a.name:hover { color: #58a6ff; text-decoration: underline; }
+  .caret { color: #8b949e; font-size: 11px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
          margin-right: 8px; background: #484f58; }
   .dot.ok { background: #3fb950; }
   .dot.down { background: #f85149; }
-  .name { color: #e6edf3; text-decoration: none; }
-  .name:hover { color: #58a6ff; text-decoration: underline; }
-  .sub { color: #8b949e; font-size: 13px; }
-  .active { font-size: 20px; font-weight: 600; }
-  .api { margin-top: 22px; color: #8b949e; font-size: 14px; line-height: 2; }
+  .tps { color: #58a6ff; font-weight: 700; }
+  .err { color: #f85149; font-size: 12px; max-width: 220px; overflow: hidden;
+         text-overflow: ellipsis; white-space: nowrap; }
+  .active { font-size: 17px; font-weight: 600; }
+  .num { font-variant-numeric: tabular-nums; }
+  .api { margin-top: 26px; color: #8b949e; font-size: 14px; line-height: 2; }
   code { background: #161b22; color: #79c0ff; padding: 2px 6px; border-radius: 4px; }
-  @media (max-width: 1000px) { .summary { grid-template-columns: repeat(2, 1fr); } }
+  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px;
+           padding: 0 20px 20px; }
+  @media (max-width: 1000px) {
+    .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .metrics.is-collapsed { grid-template-columns: repeat(3, 150px); }
+  }
   @media (max-width: 650px) {
     th, td { padding: 8px 6px; font-size: 12px; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0 12px 12px; }
+    .metrics > div { padding: 10px; }
+    .metrics strong { font-size: 24px; }
+    .model-header, .aggregate-table th, .aggregate-table td { padding-left: 12px;
+                                                              padding-right: 12px; }
+    .provider-heading { flex-direction: column; }
   }
 </style>
 </head>
 <body>
 <header><h1>NIM 自动路由</h1><span class="totals" id="totals">读取中…</span></header>
 <main>
-  <div class="summary">
-    <div><span class="label">全局 TPS</span><strong id="global-tps">–</strong><span>tokens / 秒（10 秒平均）</span>
-      <canvas id="global-tps-trend" class="trend" tabindex="0"
-              title="最近 3 分钟所有节点的 TPS 10s 之和"></canvas>
-      <span class="chart-label">最近 3 分钟 · 所有节点输出速度之和</span></div>
-    <div><span class="label">正在处理</span><strong id="active">–</strong><span>条请求</span>
-      <canvas id="active-trend" class="trend" title="最近 3 分钟并发请求数"></canvas>
-      <span class="chart-label">最近 3 分钟 · 并发请求数</span></div>
-    <div><span class="label">缓存命中率</span><strong id="cache">–</strong><span>越高越好</span>
-      <canvas id="cache-trend" class="trend" title="最近 3 分钟每批请求的缓存命中率"></canvas>
-      <span class="chart-label">最近 3 分钟 · 0–100%</span></div>
-    <div><span class="label">满载转移</span><strong id="overflow">–</strong><span>次（累计）</span>
-      <canvas id="overflow-trend" class="trend" title="最近 3 分钟每秒新增转移次数"></canvas>
-      <span class="chart-label">最近 3 分钟 · 每秒新增次数</span></div>
+  <div style="display:flex; justify-content:flex-end; margin-bottom:8px;">
+    <button class="expand" id="aggregate-toggle" type="button" aria-expanded="false"
+            aria-controls="aggregate-trends">展开指标 ▾</button>
   </div>
-  <p class="hint">同一会话尽量走同一节点；节点满 2 条就转去空闲节点；空闲 5 分钟后忘掉粘连。</p>
-  <h2>节点详情</h2>
-  <table>
-    <thead><tr>
-      <th>节点</th><th>状态</th><th>正在处理</th><th>TPS 1s</th><th>TPS 10s</th>
-      <th>TPS 60s</th><th>请求 60s</th><th>错误 60s</th>
-      <th>Tokens（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th>
-    </tr></thead>
-    <tbody id="rows"></tbody>
-  </table>
+  <section class="aggregate-panel" aria-label="全局与提供者聚合">
+    <div class="table-wrap"><table class="aggregate-table">
+      <thead><tr>
+        <th>聚合</th><th class="num">TPS 10s</th><th class="num">正在处理</th>
+        <th class="num">缓存命中率</th><th class="num">满载转移</th>
+        <th class="num">24h Tokens<br><span class="sub">输入 / 输出</span></th>
+        <th class="num">24h 请求 / 错误</th>
+      </tr></thead>
+      <tbody id="aggregate-rows"></tbody>
+    </table></div>
+    <div class="aggregate-trends" id="aggregate-trends" hidden>
+      <div class="metrics" id="aggregate-cells"></div>
+    </div>
+  </section>
+  <p class="hint">同一会话尽量走同一节点 / 账号；节点满 2 条转空闲节点；API 账号按最少占用分配并粘连
+    5 分钟；上游错误原样返回，账号与节点之间都不自动转移。</p>
+  <div id="providers"></div>
   <div class="api">
     <h2>如何连接和使用？</h2>
     <p>所有请求都发送到同一个地址：<code>__ROUTER_V1__/chat/completions</code></p>
@@ -407,12 +864,523 @@ PAGE = """<!DOCTYPE html>
       <a href="/how-to-connect.html" target="_blank">连接与使用说明（curl / Python / OpenCode）</a>
     </p>
     <p class="sub">Base URL：<code>__ROUTER_V1__</code> · API Key 填 <code>dummy</code> ·
-      默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；完整节点名（如
+      默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；NIM API 模型
+      <code>z-ai/glm-5.3-flash</code>、<code>deepseek-ai/deepseek-v4.1-flash</code>
+      自动选 API 账号（最少占用 + 会话粘连）；模型名加 <code>@account-N</code>（如
+      <code>z-ai/glm-5.3-flash@account-2</code>）固定账号；完整节点名（如
       <code>__DEFAULT_INSTANCE__</code>）固定节点；未知名称返回 <code>model_not_found</code>。</p>
   </div>
 </main>
-<footer>每秒自动刷新 · 点击节点名称可查看技术详情</footer>
+<footer>每秒自动刷新 · 点击账号行可展开该账号的完整指标 · 点击节点名称查看技术详情</footer>
 <script>
+const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
+      ERR_COLOR = "#ff5c7a", BLUE = "#58a6ff", CACHE_COLOR = "#a3e635",
+      OVERFLOW_COLOR = "#d29922";
+const fmt = v => v == null ? "–" : Number(v).toFixed(2);
+const fmtInt = v => v == null ? "–" : String(Math.round(v));
+const fmtPct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
+function fmtTokens(n) {
+  if (n == null) return "–";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+function fmtAge(s) { return s == null ? "" : `${Math.round(s)}s 前`; }
+function successRate(m) {
+  if (!m || !m.requests_24h) return "–";
+  return ((1 - (m.errors_24h || 0) / m.requests_24h) * 100).toFixed(1) + "%";
+}
+const tokSum = m => m && m.tokens_24h ? (m.tokens_24h.input || 0) + (m.tokens_24h.output || 0) : null;
+const tokPoints = m => ((m && m.tokens_hourly) || []).map(r => [r[0], r[1] + r[2]]);
+const reqPoints = m => ((m && m.requests_hourly) || []).map(r => [r[0], r[1]]);
+const errPoints = m => ((m && m.requests_hourly) || []).map(r => [r[0], r[2]]);
+
+const state = {
+  topology: "",
+  openTrends: false,
+  collapsedProviders: new Set(),
+  openModelMetrics: new Set(),
+  collapsedAccounts: new Set(),
+  openLeaf: new Set(),
+};
+let DATA = null;
+const lastCells = {};   // scope -> cell descriptors (for late expansion draws)
+
+// -- chart primitives ----------------------------------------------------
+function prepare(canvas) {
+  const w = canvas.width = canvas.clientWidth || canvas.width || 300;
+  const h = canvas.height = canvas.clientHeight || 70;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
+  return {ctx, w, h};
+}
+function drawEmpty(canvas, text) {
+  const {ctx} = prepare(canvas);
+  ctx.fillText(text || "暂无趋势数据", 4, 18);
+}
+function strokePoints(ctx, pts, t0, t1, max, w, h, color, width) {
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const x = 2 + (p[0] - t0) / Math.max(1e-9, t1 - t0) * (w - 4);
+    const y = h - 5 - (p[1] / max) * (h - 25);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
+}
+function drawLines(canvas, lines, opts = {}) {
+  const {ctx, w, h} = prepare(canvas);
+  const clean = (lines || [])
+    .map(l => ({color: l.color, pts: (l.values || []).filter(p => p[1] != null)}))
+    .filter(l => l.pts.length > 1);
+  if (!clean.length) { drawEmpty(canvas, opts.emptyText); return; }
+  let t0 = Infinity, t1 = -Infinity, max = opts.fixedMax || 0;
+  for (const l of clean) {
+    t0 = Math.min(t0, l.pts[0][0]);
+    t1 = Math.max(t1, l.pts[l.pts.length - 1][0]);
+    if (!opts.fixedMax) for (const p of l.pts) max = Math.max(max, p[1]);
+  }
+  max = opts.fixedMax || Math.max(1e-9, max);
+  ctx.fillText(String(Number(max.toFixed(opts.fixedMax === 100 ? 0 : 2))), 3, 11);
+  const first = clean[0].pts;
+  const latest = first[first.length - 1][1];
+  ctx.textAlign = "right";
+  ctx.fillText("当前 " + (opts.currentFmt ? opts.currentFmt(latest) : Number(latest).toFixed(2)), w - 3, 11);
+  ctx.textAlign = "left";
+  for (const l of clean) {
+    strokePoints(ctx, l.pts, t0, t1, max, w, h, l.color,
+                 l.color === GLOBAL_COLOR ? 2.5 : 2);
+  }
+  if (opts.errorLine && opts.errorLine.length > 1) {
+    strokePoints(ctx, opts.errorLine, t0, t1, max, w, h, ERR_COLOR, 1.6);
+  }
+}
+function drawSpark(canvas, values, color) {
+  const pts = (values || []).filter(v => v != null);
+  if (pts.length < 2) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const max = Math.max(1e-9, ...pts);
+  ctx.beginPath();
+  pts.forEach((v, i) => {
+    const x = (i / (pts.length - 1)) * (w - 2) + 1;
+    const y = h - 2 - (v / max) * (h - 6);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color || BLUE; ctx.lineWidth = 1.5; ctx.stroke();
+}
+
+// -- cell builders --------------------------------------------------------
+function legendHTML(items) {
+  return items.map(([color, text]) =>
+    `<span><i class="legend-line" style="background:${color}"></i>${text}</span>`
+  ).join("");
+}
+function cellHTML(c) {
+  return `<div>
+    <span class="label">${c.label}</span>
+    ${c.legend ? `<span class="chart-legend">${c.legend}</span>` : ""}
+    <strong>${c.value}</strong>
+    <span>${c.sub || ""}</span>
+    <canvas class="trend"></canvas>
+    <span class="chart-label">${c.chartLabel || ""}</span>
+  </div>`;
+}
+function nimCells(m, level) {
+  const who = level === "account" ? "账号" : level === "model" ? "模型" : "提供者";
+  const cacheSub = level === "account" ? "本账号缓存输入 / 总输入"
+    : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
+  return [
+    {label: `${who} TPS`, value: fmt(m.tps_10s), sub: "tokens / 秒（10 秒平均）",
+     points: (m.series || {}).tps, color: BLUE,
+     chartLabel: "最近 3 分钟 · 输出速度"},
+    {label: "正在处理", value: fmtInt(m.inflight), sub: "条请求",
+     points: (m.series || {}).active, color: BLUE,
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
+     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100,
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: "–", sub: "NIM API 不提供此指标",
+     points: [], color: OVERFLOW_COLOR, empty: "不适用",
+     chartLabel: "不适用 · 账号间不自动转移"},
+    {label: "24h Tokens", value: fmtTokens(tokSum(m)),
+     sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
+     points: tokPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
+     sub: level === "account" ? ((m.requests_24h || 0) > 0 ? "按真实请求统计" : "已配置 · 暂无流量")
+          : `成功率 ${successRate(m)}`,
+     points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
+  ];
+}
+function pgCells(m, level) {
+  const who = level === "model" ? "模型" : "提供者";
+  return [
+    {label: `${who} TPS`, value: fmt(m.tps_10s), sub: "tokens / 秒（10 秒平均）",
+     points: (m.series || {}).tps, color: BLUE,
+     chartLabel: "最近 3 分钟 · 输出速度"},
+    {label: "正在处理", value: fmtInt(m.inflight), sub: "条请求",
+     points: (m.series || {}).active, color: BLUE,
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
+     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100,
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: fmtInt(m.overflow_routes), sub: "次（累计）",
+     points: overflowHistory(), color: OVERFLOW_COLOR, fixedMax: 1,
+     chartLabel: "最近 3 分钟 · 每秒新增次数"},
+    {label: "24h Tokens", value: fmtTokens(tokSum(m)),
+     sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
+     points: tokPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
+     sub: `成功率 ${successRate(m)}`,
+     points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
+  ];
+}
+function overflowHistory() {
+  return (DATA && DATA.router_history || [])
+    .filter(r => r[3] != null).map(r => [r[0], r[3]]);
+}
+function drawCells(panel, cells) {
+  panel.innerHTML = cells.map(cellHTML).join("");
+  const canvases = panel.querySelectorAll("canvas");
+  cells.forEach((c, i) => {
+    const cv = canvases[i];
+    if (!cv) return;
+    const opts = {fixedMax: c.fixedMax, emptyText: c.empty,
+                  errorLine: c.errPoints ? c.errPoints.filter(p => p[1] != null) : null};
+    drawLines(cv, [{values: (c.points || []).filter(p => p[1] != null), color: c.color}], opts);
+  });
+}
+
+// -- topology -------------------------------------------------------------
+function providerHTML(p) {
+  const collapsed = state.collapsedProviders.has(p.id);
+  const isNode = p.models.length && p.models[0].leaves.length &&
+                 p.models[0].leaves[0].kind === "node";
+  const count = p.models.reduce((a, m) => a + m.leaves.length, 0);
+  const sub = p.id === "nim"
+    ? `${p.models.length} 个模型 · ${p.accounts} 个 API 账号`
+    : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
+  return `<article class="provider ${collapsed ? "is-collapsed" : ""}" data-provider="${p.id}">
+    <div class="provider-heading">
+      <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
+      <div class="provider-summary">
+        <span>TPS 10s<strong data-ps="tps">–</strong></span>
+        <span>正在处理<strong data-ps="active">–</strong></span>
+        <span>24h Tokens<strong data-ps="tokens">–</strong></span>
+        <span>24h 请求 / 错误<strong data-ps="reqs">–</strong></span>
+      </div>
+      <div class="provider-actions">
+        <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
+                data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
+      </div>
+    </div>
+    <div class="provider-body">${p.models.map(modelHTML).join("")}</div>
+  </article>`;
+}
+function modelHTML(m) {
+  const isNode = m.leaves.length && m.leaves[0].kind === "node";
+  const metricsOpen = state.openModelMetrics.has(m.scope);
+  const accountsCollapsed = state.collapsedAccounts.has(m.scope);
+  return `<article class="model-card" data-model="${m.scope}">
+    <div class="model-header">
+      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${m.leaves.length} ${isNode ? "个节点" : "个账号"}</p></div>
+      <div>
+        <button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
+                data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
+        <button class="expand accounts-toggle" type="button" aria-expanded="${!accountsCollapsed}"
+                data-accounts-toggle="${m.scope}">${accountsCollapsed ? "展开列表 ▸" : "收起列表 ▾"}</button>
+      </div>
+    </div>
+    <div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
+    <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
+      <table class="account-table">
+        <thead><tr>
+          <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理</th>
+          <th>TPS 1s</th><th>TPS 10s</th><th>TPS 60s</th>
+          <th>请求 60s</th><th>错误 60s</th>
+          <th>Tokens 24h（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </article>`;
+}
+function renderTopology(data) {
+  const sig = JSON.stringify(data.providers.map(p => [
+    p.id, p.accounts, p.models.map(m => [m.id, m.leaves.map(l => l.id)]),
+  ]));
+  const root = document.getElementById("providers");
+  if (sig === state.topology) return;
+  state.topology = sig;
+  root.innerHTML = data.providers.map(providerHTML).join("");
+}
+
+// -- per-tick updates ------------------------------------------------------
+function aggRow(name, sub, m, showOverflow) {
+  const t = m.tokens_24h || {input: 0, output: 0};
+  return `<tr>
+    <td><span class="name">${name}</span><br><span class="sub">${sub}</span></td>
+    <td class="num"><strong>${fmt(m.tps_10s)}</strong></td>
+    <td class="num">${fmtInt(m.inflight)}</td>
+    <td class="num">${fmtPct(m.cache_rate)}</td>
+    <td class="num">${showOverflow ? fmtInt(m.overflow_routes) : "–"}</td>
+    <td class="num"><strong>${fmtTokens(tokSum(m))}</strong><br>
+        <span class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}</span></td>
+    <td class="num">${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}</td>
+  </tr>`;
+}
+function cellHeadline(key, g, nim, pg) {
+  if (key === "tps") return `${fmt(g.tps_10s)} / ${fmt(nim.tps_10s)} / ${fmt(pg.tps_10s)}`;
+  if (key === "active") return `${fmtInt(g.inflight)} / ${fmtInt(nim.inflight)} / ${fmtInt(pg.inflight)}`;
+  if (key === "cache") return `${fmtPct(g.cache_rate)} / ${fmtPct(nim.cache_rate)} / ${fmtPct(pg.cache_rate)}`;
+  if (key === "overflow") return `${fmtInt(g.overflow_routes)}（仅 Playground）`;
+  if (key === "tokens") return `${fmtTokens(tokSum(g))} / ${fmtTokens(tokSum(nim))} / ${fmtTokens(tokSum(pg))}`;
+  return `${fmtInt(g.requests_24h)} / ${fmtInt(nim.requests_24h)} / ${fmtInt(pg.requests_24h)}`;
+}
+function renderAggregate(data) {
+  const byId = {};
+  for (const p of data.providers || []) byId[p.id] = p;
+  const nim = (byId.nim || {}).metrics || {};
+  const pg = (byId.playground || {}).metrics || {};
+  const g = data.metrics || {};
+  const nimModels = (byId.nim || {models: []}).models.length;
+  const nimAccounts = (byId.nim || {accounts: 0}).accounts;
+  const pgModels = (byId.playground || {models: []}).models.length;
+  document.getElementById("aggregate-rows").innerHTML =
+    aggRow("全局", "所有提供者", g, true) +
+    aggRow("NIM API", `${nimModels} 个模型 · ${nimAccounts} 个账号`, nim, false) +
+    aggRow("Playground", `${pgModels} 个模型 · ${(data.totals || {}).instances || 0} 个节点`, pg, true);
+  if (!state.openTrends) return;
+  const cells = [
+    {label: "TPS 10s", value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · tokens / 秒"},
+    {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
+     legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
+     chartLabel: "最近 3 分钟 · 每秒新增次数"},
+    {label: "24h Tokens", value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: cellHeadline("requests", g, nim, pg), sub: "全局 / NIM API / Playground",
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"], [ERR_COLOR, "全局错误"]]),
+     chartLabel: "最近 24 小时 · 每小时请求与错误"},
+  ];
+  const panel = document.getElementById("aggregate-cells");
+  drawCells(panel, cells);
+  const canvases = panel.querySelectorAll("canvas");
+  const lineSets = [
+    [{values: (g.series || {}).tps, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).tps, color: NIM_COLOR},
+     {values: (pg.series || {}).tps, color: PG_COLOR}],
+    [{values: (g.series || {}).active, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).active, color: NIM_COLOR},
+     {values: (pg.series || {}).active, color: PG_COLOR}],
+    [{values: (g.series || {}).cache, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).cache, color: NIM_COLOR},
+     {values: (pg.series || {}).cache, color: PG_COLOR}],
+    [{values: overflowHistory(), color: OVERFLOW_COLOR}],
+    [{values: tokPoints(g), color: GLOBAL_COLOR},
+     {values: tokPoints(nim), color: NIM_COLOR},
+     {values: tokPoints(pg), color: PG_COLOR}],
+  ];
+  const opts = [
+    {}, {}, {fixedMax: 100},
+    {fixedMax: 1, currentFmt: v => String(Math.round(v))},
+    {currentFmt: fmtTokens},
+  ];
+  lineSets.forEach((lines, i) => {
+    if (canvases[i]) drawLines(canvases[i], lines, opts[i]);
+  });
+  if (canvases[5]) {
+    drawLines(canvases[5], [
+      {values: reqPoints(g), color: GLOBAL_COLOR},
+      {values: reqPoints(nim), color: NIM_COLOR},
+      {values: reqPoints(pg), color: PG_COLOR},
+    ], {currentFmt: fmtInt, errorLine: errPoints(g).filter(p => p[1] != null)});
+  }
+}
+function fillProviderSummary(p) {
+  const root = document.querySelector(`[data-provider="${p.id}"]`);
+  if (!root) return;
+  const m = p.metrics || {};
+  const set = (key, v) => {
+    const el = root.querySelector(`[data-ps="${key}"]`);
+    if (el) el.textContent = v;
+  };
+  set("tps", fmt(m.tps_10s));
+  set("active", fmtInt(m.inflight));
+  set("tokens", fmtTokens(tokSum(m)));
+  set("reqs", `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`);
+}
+function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
+function leafRow(leaf, isNode) {
+  const live = leaf.metrics || {};
+  const inflight = live.inflight == null ? 0 : live.inflight;
+  let nameCell, statusCell, errText;
+  if (isNode) {
+    nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
+      <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
+    statusCell = `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
+      <span class="sub">${inflight >= (leaf.active_cap || 2) ? "已满" : "可接收"}</span>`;
+    errText = leaf.last_error || leaf.error || "";
+  } else {
+    const st = leaf.state || {};
+    const note = st.last_error
+      ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
+      : ((live.requests_24h || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量");
+    nameCell = `<span class="name"><span class="dot ${inflight > 0 ? "ok" : ""}"></span>${leaf.id}
+        <span class="caret">▾</span></span><br>
+      <span class="sub">自动 / 固定路由（@account-N）</span>`;
+    statusCell = `<span class="dot ${inflight > 0 ? "ok" : ""}"></span>${inflight > 0 ? "可接收" : "空闲"}<br>
+      <span class="sub">${note}</span>`;
+    errText = st.last_error || "";
+  }
+  const t = live.tokens_24h || {input: 0, output: 0};
+  const open = state.openLeaf.has(leaf.scope);
+  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
+      data-leaf-scope="${leaf.scope}">
+    <td>${nameCell}</td>
+    <td>${statusCell}</td>
+    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
+    <td>${fmt(live.tps_1s)}</td>
+    <td class="tps">${fmt(live.tps_10s)}</td>
+    <td>${fmt(live.tps_60s)}</td>
+    <td>${fmtInt(live.req_60s)}</td>
+    <td class="${live.err_60s ? "err" : ""}">${fmtInt(live.err_60s)}</td>
+    <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
+    <td><canvas class="spark" width="140" height="34"></canvas></td>
+    <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>
+  </tr>`;
+}
+function accountCells(leaf) {
+  const m = leaf.metrics || {};
+  const cells = nimCells(m, "account");
+  const st = leaf.state || {};
+  if (st.routes_total != null) {
+    cells[0].sub = `tokens / 秒（10 秒平均）· 路由 ${st.routes_total} 次 · 粘连 ${st.sticky_routes || 0}`;
+  }
+  return cells;
+}
+function fillAccountsTable(m) {
+  const isNode = m.leaves.length && m.leaves[0].kind === "node";
+  const body = document.querySelector(`[data-accounts-body="${m.scope}"] tbody`);
+  if (!body) return;
+  const openLeaves = m.leaves.filter(l => state.openLeaf.has(l.scope));
+  body.innerHTML =
+    m.leaves.map(leaf => leafRow(leaf, isNode)).join("") +
+    openLeaves.map(leaf =>
+      `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="11"><div class="metrics"></div></td></tr>`
+    ).join("");
+  body.querySelectorAll("tr[data-leaf-scope]").forEach(tr => {
+    const leaf = m.leaves.find(l => l.scope === tr.dataset.leafScope);
+    const cv = tr.querySelector("canvas.spark");
+    if (leaf && cv) drawSpark(cv, ((leaf.series || {}).tps || []).map(p => p[1]));
+  });
+  for (const leaf of openLeaves) {
+    const panel = document.getElementById(detailId(leaf.scope));
+    if (panel) drawCells(panel.querySelector(".metrics"), accountCells(leaf));
+  }
+}
+function update(data) {
+  const t = data.totals || {};
+  document.getElementById("totals").textContent =
+    `${t.instances_up ?? "–"} / ${t.instances ?? "–"} 个节点正常 · ${t.api_accounts || 0} 个 API 账号`;
+  renderAggregate(data);
+  renderTopology(data);
+  for (const p of data.providers || []) {
+    fillProviderSummary(p);
+    for (const m of p.models) {
+      const panel = document.querySelector(`[data-metrics="${m.scope}"]`);
+      if (panel) {
+        const cells = p.id === "nim" ? nimCells(m, "model") : pgCells(m, "model");
+        lastCells[m.scope] = cells;
+        if (panel.classList.contains("is-collapsed")) {
+          panel.innerHTML = cells.map(cellHTML).join("");
+        } else {
+          drawCells(panel, cells);
+        }
+      }
+      fillAccountsTable(m);
+    }
+  }
+}
+
+// -- interactions ----------------------------------------------------------
+function toggleAggregate() {
+  state.openTrends = !state.openTrends;
+  const btn = document.getElementById("aggregate-toggle");
+  const panel = document.getElementById("aggregate-trends");
+  panel.hidden = !state.openTrends;
+  btn.setAttribute("aria-expanded", String(state.openTrends));
+  btn.textContent = state.openTrends ? "收起指标 ▴" : "展开指标 ▾";
+  if (state.openTrends && DATA) renderAggregate(DATA);
+}
+function toggleProvider(id) {
+  const article = document.querySelector(`[data-provider="${id}"]`);
+  const btn = article.querySelector("[data-provider-toggle]");
+  const collapsed = article.classList.toggle("is-collapsed");
+  if (collapsed) state.collapsedProviders.add(id);
+  else state.collapsedProviders.delete(id);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.textContent = collapsed ? "展开 provider ▸" : "收起 provider ▴";
+}
+function toggleModelMetrics(scope) {
+  const panel = document.querySelector(`[data-metrics="${scope}"]`);
+  if (!panel) return;
+  const open = !panel.classList.toggle("is-collapsed");
+  const btn = document.querySelector(`[data-metrics-toggle="${scope}"]`);
+  if (open) state.openModelMetrics.add(scope);
+  else state.openModelMetrics.delete(scope);
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = open ? "收起指标 ▴" : "展开指标 ▾";
+  if (open && lastCells[scope]) drawCells(panel, lastCells[scope]);
+}
+function toggleAccounts(scope) {
+  const body = document.querySelector(`[data-accounts-body="${scope}"]`);
+  if (!body) return;
+  const collapsed = body.hidden = !body.hidden;
+  if (collapsed) state.collapsedAccounts.add(scope);
+  else state.collapsedAccounts.delete(scope);
+  const btn = document.querySelector(`[data-accounts-toggle="${scope}"]`);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.textContent = collapsed ? "展开列表 ▸" : "收起列表 ▾";
+}
+function toggleLeaf(scope) {
+  if (state.openLeaf.has(scope)) state.openLeaf.delete(scope);
+  else state.openLeaf.add(scope);
+  if (DATA) update(DATA);
+}
+document.addEventListener("click", event => {
+  const el = event.target;
+  if (!(el instanceof Element)) return;
+  if (el.closest("#aggregate-toggle")) return toggleAggregate();
+  const pt = el.closest("[data-provider-toggle]");
+  if (pt) return toggleProvider(pt.dataset.providerToggle);
+  const mt = el.closest("[data-metrics-toggle]");
+  if (mt) return toggleModelMetrics(mt.dataset.metricsToggle);
+  const at = el.closest("[data-accounts-toggle]");
+  if (at) return toggleAccounts(at.dataset.accountsToggle);
+  const row = el.closest("tr.account-row[data-leaf-scope]");
+  if (row && !el.closest("a")) return toggleLeaf(row.dataset.leafScope);
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("tr.account-row[data-leaf-scope]");
+  if (row) { event.preventDefault(); toggleLeaf(row.dataset.leafScope); }
+});
+
+// -- main loop -------------------------------------------------------------
 async function tick() {
   let data;
   try { data = await (await fetch("/api/stats")).json(); }
@@ -420,106 +1388,9 @@ async function tick() {
     document.getElementById("totals").textContent = "读取失败，请检查看板服务";
     return;
   }
-  const t = data.totals;
-  document.getElementById("global-tps").textContent = fmt(t.tps_10s);
-  const routing = data.router || {};
-  const inflight = routing.inflight || {};
-  document.getElementById("totals").textContent =
-    `${t.instances_up} / ${t.instances} 个节点正常`;
-  document.getElementById("active").textContent =
-    data.router ? Object.values(inflight).reduce((a, b) => a + Number(b || 0), 0) : "–";
-  document.getElementById("cache").textContent = data.router
-    ? `${(100 * (routing.cache_hit_rate || 0)).toFixed(1)}%` : "–";
-  document.getElementById("overflow").textContent = data.router
-    ? routing.overflow_routes || 0 : "–";
-  drawTrend("global-tps-trend", data.global_tps_history || [], 1, "#58a6ff",
-    v => `${v.toFixed(2)} tokens/s`);
-  const history = data.router_history || [];
-  drawTrend("active-trend", history, 1, "#58a6ff", v => `${v} 条`);
-  drawTrend("cache-trend", history, 2, "#3fb950", v => `${v.toFixed(1)}%`, 100);
-  drawTrend("overflow-trend", history, 3, "#d29922", v => `${v} 次`);
-  const rows = document.getElementById("rows");
-  rows.innerHTML = "";
-  for (const inst of data.instances || []) {
-    const m = inst.metrics || {};
-    const w = m.windows || {};
-    const active = Number(m.active_streams || 0);
-    const tr = document.createElement("tr");
-    if (!inst.up) tr.style.opacity = ".55";
-    tr.innerHTML = `
-      <td><a class="name" href="/instance/${encodeURIComponent(inst.name)}">${inst.name}</a><br>
-          <span class="sub">${inst.config.node} · 端口 ${inst.config.port} · ${inst.config.proxy}</span></td>
-      <td><span class="dot ${inst.up ? "ok" : "down"}"></span>${inst.up ? "正常" : "异常"}<br>
-          <span class="sub">${active >= 2 ? "已满" : "可接收"}</span></td>
-      <td class="active">${active} / 2 条</td>
-      <td>${fmt(w.tps_1s)}</td>
-      <td class="tps">${fmt(w.tps_10s)}</td>
-      <td>${fmt(w.tps_60s)}</td>
-      <td>${w.req_60s ?? "–"}</td>
-      <td class="${w.err_60s ? "err" : ""}">${w.err_60s ?? "–"}</td>
-      <td class="sub">${m.prompt_tokens_total ?? "–"} / ${m.completion_tokens_total ?? "–"}</td>
-      <td><canvas width="140" height="34"></canvas></td>
-      <td class="err errcell">–</td>`;
-    const errText = String(m.last_error || inst.error || "–");
-    const errCell = tr.querySelector(".errcell");
-    errCell.textContent = errText;
-    if (errText !== "–") errCell.title = errText;
-    rows.appendChild(tr);
-    sparkline(tr.querySelector("canvas"), inst.history || []);
-  }
-}
-function fmt(v) { return v == null ? "–" : Number(v).toFixed(2); }
-function drawTrend(id, history, column, color, formatValue, fixedMax) {
-  const canvas = document.getElementById(id);
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width = canvas.clientWidth || 300;
-  const h = canvas.height = 70;
-  ctx.clearRect(0, 0, w, h);
-  const samples = history.map(r => ({ts: r[0], value: r[column]}))
-    .filter(r => r.value != null);
-  if (!samples.length) {
-    ctx.fillStyle = "#8b949e"; ctx.font = "12px sans-serif";
-    ctx.fillText("暂无趋势数据", 4, 18);
-    return;
-  }
-  const max = fixedMax || Math.max(1, ...samples.map(r => r.value));
-  const latest = samples[samples.length - 1].value;
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
-  ctx.fillText(formatValue(max), 3, 11);
-  ctx.textAlign = "right";
-  ctx.fillText("当前 " + formatValue(latest), w - 3, 11);
-  ctx.textAlign = "left";
-  if (samples.length > 1) {
-    ctx.beginPath();
-    samples.forEach((r, i) => {
-      const x = (i / (samples.length - 1)) * (w - 4) + 2;
-      const y = h - 5 - (r.value / max) * (h - 25);
-      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-    });
-    ctx.strokeStyle = color; ctx.lineWidth = 1.8; ctx.stroke();
-  }
-  canvas.onmousemove = event => {
-    const rect = canvas.getBoundingClientRect();
-    const index = Math.min(samples.length - 1, Math.max(0,
-      Math.round((event.clientX - rect.left) / rect.width * (samples.length - 1))));
-    const sample = samples[index];
-    const age = Math.max(0, Math.round(history[history.length - 1][0] - sample.ts));
-    canvas.title = `${formatValue(sample.value)} · ${age} 秒前`;
-  };
-}
-function sparkline(canvas, history) {
-  if (!history || history.length < 2) return;
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width, h = canvas.height;
-  const vals = history.map(r => r[2]);
-  const max = Math.max(1, ...vals);
-  ctx.beginPath();
-  history.forEach((r, i) => {
-    const x = (i / (history.length - 1)) * (w - 2) + 1;
-    const y = h - 2 - (vals[i] / max) * (h - 6);
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  });
-  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.5; ctx.stroke();
+  DATA = data;
+  try { update(data); }
+  catch (err) { console.error("render failed", err); }
 }
 tick();
 setInterval(tick, 1000);
