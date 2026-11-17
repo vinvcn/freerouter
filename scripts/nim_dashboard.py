@@ -718,12 +718,12 @@ PAGE = """
   [hidden] { display: none !important; }
   body { margin: 0; background: #0d1117; color: #c9d1d9;
          font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
-  header { max-width: 1400px; margin: auto; padding: 24px 20px 14px;
+  header { max-width: 1440px; margin: auto; padding: 28px 24px 20px;
            display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-  h1 { font-size: 24px; margin: 0; color: #e6edf3; }
+  h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
   h2 { font-size: 19px; margin: 0; color: #e6edf3; }
-  .totals { color: #8b949e; align-self: center; }
-  main { max-width: 1400px; margin: auto; padding: 0 20px 30px; }
+  .totals { color: #8b949e; align-self: center; font-size: 14px; }
+  main { max-width: 1440px; margin: auto; padding: 0 24px 36px; }
   .hint { color: #8b949e; font-size: 14px; margin: 14px 0 0; }
   .sub { color: #8b949e; font-size: 13px; }
   .expand { background: #161b22; border: 1px solid #30363d; border-radius: 5px;
@@ -745,28 +745,32 @@ PAGE = """
   .aggregate-table .num { text-align: right; font-variant-numeric: tabular-nums; }
   .aggregate-table .num strong { color: #58a6ff; font-size: 22px; font-weight: 600; }
   .aggregate-trends { border-top: 1px solid #21262d; padding: 14px 18px 18px; }
-  /* metric cell grids (aggregate trends, model and account metrics) */
-  .metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
-             gap: 12px; padding: 0 18px 18px; }
+  /* Compact numbers stay in a single strip. Expanded charts get room to breathe. */
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+             gap: 16px; padding: 8px 18px 20px; }
   .metrics > div { background: #0d1117; border: 1px solid #21262d;
-                   border-radius: 6px; padding: 14px; min-width: 0; }
+                   border-radius: 8px; padding: 16px; min-width: 0; }
   .metrics .label { display: block; color: #8b949e; font-size: 12px; }
-  .metrics strong { display: block; color: #58a6ff; font-size: 29px; font-weight: 600;
-                    line-height: 1.25; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .metrics strong { display: block; color: #58a6ff; font-size: 25px; font-weight: 600;
+                    line-height: 1.3; margin: 5px 0; font-variant-numeric: tabular-nums; }
   .metrics > div > span:not(.label):not(.chart-label):not(.chart-legend) {
     display: block; color: #8b949e; font-size: 12px; }
-  .metrics .trend { display: block; width: 100%; height: 64px; margin-top: 10px; }
-  .metrics .chart-label { display: block; color: #8b949e; font-size: 11px; margin-top: 3px; }
-  .metrics.is-collapsed { grid-template-columns: repeat(6, 150px); overflow-x: auto;
-                          padding-bottom: 12px; }
-  .metrics.is-collapsed > div { border: 0; background: none; padding: 4px 2px; }
-  .metrics.is-collapsed strong { font-size: 25px; }
+  .metrics .trend { display: block; width: 100%; height: 140px; margin-top: 14px; }
+  .metrics .chart-label { display: block; color: #8b949e; font-size: 11px; margin-top: 6px; }
+  .aggregate-trends { border-top: 1px solid #21262d; padding: 12px 18px 4px; }
+  .aggregate-trends .metrics { grid-template-columns: repeat(2, minmax(0, 1fr));
+                               padding: 8px 0 16px; }
+  .aggregate-trends .metrics .trend { height: 190px; }
+  .metrics.is-collapsed { grid-template-columns: repeat(6, minmax(115px, 1fr));
+                          gap: 12px; overflow-x: auto; padding: 0 18px 16px; }
+  .metrics.is-collapsed > div { border: 0; background: none; padding: 4px 0; }
+  .metrics.is-collapsed strong { font-size: 22px; margin: 3px 0; }
   .metrics.is-collapsed .trend, .metrics.is-collapsed .chart-label,
   .metrics.is-collapsed > div > span:not(.label):not(.chart-legend) { display: none; }
   .chart-legend { display: flex; gap: 4px 12px; flex-wrap: wrap; color: #8b949e;
                   font-size: 12px; }
   .legend-line { display: inline-block; width: 16px; height: 3px; vertical-align: middle;
-                 margin-right: 5px; }
+                 margin-right: 5px; border-radius: 3px; }
   /* providers → models → accounts/nodes */
   .provider { margin-top: 28px; }
   .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
@@ -816,18 +820,27 @@ PAGE = """
   footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px;
            padding: 0 20px 20px; }
   @media (max-width: 1000px) {
-    .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .metrics.is-collapsed { grid-template-columns: repeat(3, 150px); }
   }
   @media (max-width: 650px) {
     th, td { padding: 8px 6px; font-size: 12px; }
-    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0 12px 12px; }
-    .metrics > div { padding: 10px; }
-    .metrics strong { font-size: 24px; }
+    .metrics, .aggregate-trends .metrics { grid-template-columns: 1fr; }
+    .metrics { gap: 12px; padding: 0 12px 14px; }
+    .metrics > div { padding: 12px; }
+    .metrics .trend { height: 120px; }
+    .aggregate-trends { padding: 8px 12px 4px; }
+    .aggregate-trends .metrics { padding: 8px 0 12px; }
+    .aggregate-trends .metrics .trend { height: 150px; }
+    .metrics.is-collapsed { grid-template-columns: repeat(3, 150px); gap: 10px;
+                            padding: 0 12px 12px; }
+    .metrics strong { font-size: 22px; }
     .model-header, .aggregate-table th, .aggregate-table td { padding-left: 12px;
                                                               padding-right: 12px; }
     .provider-heading { flex-direction: column; }
   }
+  /* Charts without data shrink to a compact strip instead of a tall blank box. */
+  .metrics .trend.is-empty, .aggregate-trends .metrics .trend.is-empty { height: 64px; }
 </style>
 </head>
 <body>
@@ -918,14 +931,17 @@ function drawEmpty(canvas, text) {
   const {ctx} = prepare(canvas);
   ctx.fillText(text || "暂无趋势数据", 4, 18);
 }
-function strokePoints(ctx, pts, t0, t1, max, w, h, color, width) {
-  ctx.beginPath();
-  pts.forEach((p, i) => {
-    const x = 2 + (p[0] - t0) / Math.max(1e-9, t1 - t0) * (w - 4);
-    const y = h - 5 - (p[1] / max) * (h - 25);
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  });
-  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
+function shortTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
+}
+function shortDateTime(ts) {
+  return new Date(ts * 1000).toLocaleString("zh-CN", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+}
+function chartPoint(canvas, event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width);
+  const y = (event.clientY - rect.top) * canvas.height / Math.max(1, rect.height);
+  return {x, y};
 }
 function drawLines(canvas, lines, opts = {}) {
   const {ctx, w, h} = prepare(canvas);
@@ -940,19 +956,47 @@ function drawLines(canvas, lines, opts = {}) {
     if (!opts.fixedMax) for (const p of l.pts) max = Math.max(max, p[1]);
   }
   max = opts.fixedMax || Math.max(1e-9, max);
-  ctx.fillText(String(Number(max.toFixed(opts.fixedMax === 100 ? 0 : 2))), 3, 11);
-  const first = clean[0].pts;
-  const latest = first[first.length - 1][1];
-  ctx.textAlign = "right";
-  ctx.fillText("当前 " + (opts.currentFmt ? opts.currentFmt(latest) : Number(latest).toFixed(2)), w - 3, 11);
+  const left = 48, right = 18, top = 18, bottom = 28;
+  const plotW = Math.max(20, w - left - right), plotH = Math.max(20, h - top - bottom);
+  const x = ts => left + (ts - t0) / Math.max(1e-9, t1 - t0) * plotW;
+  const y = v => top + plotH - (v / max) * plotH;
+  const ticks = 4;
+  ctx.lineWidth = 1; ctx.strokeStyle = "#21262d"; ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
+  for (let i = 0; i <= ticks; i++) {
+    const value = max * i / ticks, yy = y(value);
+    ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(w - right, yy); ctx.stroke();
+    ctx.fillText(opts.currentFmt ? opts.currentFmt(value) : Number(value.toFixed(2)), 4, yy + 4);
+  }
+  ctx.textAlign = "center";
+  for (let i = 0; i <= 3; i++) {
+    const ts = t0 + (t1 - t0) * i / 3;
+    ctx.fillText(shortTime(ts), x(ts), h - 7);
+  }
   ctx.textAlign = "left";
   for (const l of clean) {
-    strokePoints(ctx, l.pts, t0, t1, max, w, h, l.color,
-                 l.color === GLOBAL_COLOR ? 2.5 : 2);
+    ctx.beginPath();
+    l.pts.forEach((p, i) => i ? ctx.lineTo(x(p[0]), y(p[1])) : ctx.moveTo(x(p[0]), y(p[1])));
+    ctx.strokeStyle = l.color; ctx.lineWidth = l.color === GLOBAL_COLOR ? 2.5 : 2;
+    ctx.stroke();
   }
   if (opts.errorLine && opts.errorLine.length > 1) {
-    strokePoints(ctx, opts.errorLine, t0, t1, max, w, h, ERR_COLOR, 1.6);
+    ctx.beginPath();
+    opts.errorLine.forEach((p, i) => i ? ctx.lineTo(x(p[0]), y(p[1])) : ctx.moveTo(x(p[0]), y(p[1])));
+    ctx.strokeStyle = ERR_COLOR; ctx.lineWidth = 1.6; ctx.stroke();
   }
+  canvas.onmousemove = event => {
+    const pos = chartPoint(canvas, event);
+    let nearest = null;
+    for (const l of clean) {
+      for (const p of l.pts) {
+        const d = Math.abs(x(p[0]) - pos.x);
+        if (!nearest || d < nearest.d) nearest = {d, point: p, color: l.color};
+      }
+    }
+    if (!nearest) return;
+    canvas.title = `${shortDateTime(nearest.point[0])} · ${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`;
+  };
+  canvas.onmouseleave = () => { canvas.title = ""; };
 }
 function drawSpark(canvas, values, color) {
   const pts = (values || []).filter(v => v != null);
@@ -1044,14 +1088,27 @@ function overflowHistory() {
     .filter(r => r[3] != null).map(r => [r[0], r[3]]);
 }
 function drawCells(panel, cells) {
-  panel.innerHTML = cells.map(cellHTML).join("");
+  if (panel.dataset.cellKey !== "expanded") {
+    panel.innerHTML = cells.map(cellHTML).join("");
+    panel.dataset.cellKey = "expanded";
+  }
+  const items = panel.querySelectorAll(":scope > div");
+  cells.forEach((c, i) => {
+    const item = items[i];
+    if (!item) return;
+    item.querySelector("strong").textContent = c.value;
+    item.querySelector(":scope > span:not(.label):not(.chart-label):not(.chart-legend)").textContent = c.sub || "";
+  });
   const canvases = panel.querySelectorAll("canvas");
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
     const opts = {fixedMax: c.fixedMax, emptyText: c.empty,
                   errorLine: c.errPoints ? c.errPoints.filter(p => p[1] != null) : null};
-    drawLines(cv, [{values: (c.points || []).filter(p => p[1] != null), color: c.color}], opts);
+    const pts = (c.points || []).filter(p => p[1] != null);
+    const errPts = (c.errPoints || []).filter(p => p[1] != null);
+    cv.classList.toggle("is-empty", pts.length < 2 && errPts.length < 2);
+    drawLines(cv, [{values: pts, color: c.color}], opts);
   });
 }
 
@@ -1157,21 +1214,27 @@ function renderAggregate(data) {
   if (!state.openTrends) return;
   const cells = [
     {label: "TPS 10s", value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: (g.series || {}).tps,
      legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
      chartLabel: "最近 3 分钟 · tokens / 秒"},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: (g.series || {}).active,
      legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
      chartLabel: "最近 3 分钟 · 并发请求数"},
     {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
+     points: (g.series || {}).cache,
      legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
      chartLabel: "最近 3 分钟 · 0–100%"},
     {label: "满载转移", value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
+     points: overflowHistory(),
      legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
      chartLabel: "最近 3 分钟 · 每秒新增次数"},
     {label: "24h Tokens", value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: tokPoints(g),
      legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
      chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
     {label: "24h 请求 / 错误", value: cellHeadline("requests", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: reqPoints(g), errPoints: errPoints(g),
      legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"], [ERR_COLOR, "全局错误"]]),
      chartLabel: "最近 24 小时 · 每小时请求与错误"},
   ];
@@ -1223,7 +1286,7 @@ function fillProviderSummary(p) {
   set("reqs", `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`);
 }
 function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
-function leafRow(leaf, isNode) {
+function rowCellsHTML(leaf, isNode) {
   const live = leaf.metrics || {};
   const inflight = live.inflight == null ? 0 : live.inflight;
   let nameCell, statusCell, errText;
@@ -1246,10 +1309,7 @@ function leafRow(leaf, isNode) {
     errText = st.last_error || "";
   }
   const t = live.tokens_24h || {input: 0, output: 0};
-  const open = state.openLeaf.has(leaf.scope);
-  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
-      data-leaf-scope="${leaf.scope}">
-    <td>${nameCell}</td>
+  return `<td>${nameCell}</td>
     <td>${statusCell}</td>
     <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
     <td>${fmt(live.tps_1s)}</td>
@@ -1259,7 +1319,13 @@ function leafRow(leaf, isNode) {
     <td class="${live.err_60s ? "err" : ""}">${fmtInt(live.err_60s)}</td>
     <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
     <td><canvas class="spark" width="140" height="34"></canvas></td>
-    <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>
+    <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>`;
+}
+function leafRow(leaf, isNode) {
+  const open = state.openLeaf.has(leaf.scope);
+  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
+      data-leaf-scope="${leaf.scope}">
+    ${rowCellsHTML(leaf, isNode)}
   </tr>`;
 }
 function accountCells(leaf) {
@@ -1276,15 +1342,29 @@ function fillAccountsTable(m) {
   const body = document.querySelector(`[data-accounts-body="${m.scope}"] tbody`);
   if (!body) return;
   const openLeaves = m.leaves.filter(l => state.openLeaf.has(l.scope));
-  body.innerHTML =
-    m.leaves.map(leaf => leafRow(leaf, isNode)).join("") +
-    openLeaves.map(leaf =>
-      `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="11"><div class="metrics"></div></td></tr>`
-    ).join("");
+  const rowsKey = JSON.stringify([m.scope, m.leaves.map(l => l.id), openLeaves.map(l => l.id), isNode]);
+  if (body.dataset.rowsKey !== rowsKey) {
+    // Detail rows sit directly below their account row.
+    body.innerHTML =
+      m.leaves.map(leaf => leafRow(leaf, isNode) +
+        (openLeaves.includes(leaf) ?
+          `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="11"><div class="metrics"></div></td></tr>`
+          : "")).join("");
+    body.dataset.rowsKey = rowsKey;
+  }
   body.querySelectorAll("tr[data-leaf-scope]").forEach(tr => {
     const leaf = m.leaves.find(l => l.scope === tr.dataset.leafScope);
+    if (!leaf) return;
+    // Refresh the cells in place: the <tr> node (and any open detail row
+    // after it) survives, so hover/focus and detail panels stay stable.
+    tr.innerHTML = rowCellsHTML(leaf, isNode);
+    if (!isNode) {
+      const open = state.openLeaf.has(leaf.scope);
+      tr.setAttribute("aria-expanded", String(open));
+      tr.setAttribute("aria-controls", detailId(leaf.scope));
+    }
     const cv = tr.querySelector("canvas.spark");
-    if (leaf && cv) drawSpark(cv, ((leaf.series || {}).tps || []).map(p => p[1]));
+    if (cv) drawSpark(cv, ((leaf.series || {}).tps || []).map(p => p[1]));
   });
   for (const leaf of openLeaves) {
     const panel = document.getElementById(detailId(leaf.scope));
@@ -1307,7 +1387,17 @@ function update(data) {
                                      : pgCells(m.metrics || {}, "model");
         lastCells[m.scope] = cells;
         if (panel.classList.contains("is-collapsed")) {
-          panel.innerHTML = cells.map(cellHTML).join("");
+          if (panel.dataset.cellKey !== "collapsed") {
+            panel.innerHTML = cells.map(cellHTML).join("");
+            panel.dataset.cellKey = "collapsed";
+          }
+          const items = panel.querySelectorAll(":scope > div");
+          cells.forEach((c, i) => {
+            const item = items[i];
+            if (!item) return;
+            item.querySelector("strong").textContent = c.value;
+            item.querySelector(":scope > span:not(.label):not(.chart-label):not(.chart-legend)").textContent = c.sub || "";
+          });
         } else {
           drawCells(panel, cells);
         }
@@ -1345,7 +1435,10 @@ function toggleModelMetrics(scope) {
   else state.openModelMetrics.delete(scope);
   btn.setAttribute("aria-expanded", String(open));
   btn.textContent = open ? "收起指标 ▴" : "展开指标 ▾";
-  if (open && lastCells[scope]) drawCells(panel, lastCells[scope]);
+  if (open) {
+    panel.dataset.cellKey = "";
+    if (lastCells[scope]) drawCells(panel, lastCells[scope]);
+  }
 }
 function toggleAccounts(scope) {
   const body = document.querySelector(`[data-accounts-body="${scope}"]`);

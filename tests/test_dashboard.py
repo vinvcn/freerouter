@@ -351,6 +351,10 @@ def test_http_routes(dash) -> None:
             assert "aggregate-table" in html
             assert "z-ai/glm-5.3-flash" in html
             assert "@account-2" in html
+            assert ".aggregate-trends .metrics { grid-template-columns: repeat(2" in html
+            assert ".metrics .trend { display: block; width: 100%; height: 140px;" in html
+            assert "shortDateTime" in html
+            assert ".metrics .trend.is-empty" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:
