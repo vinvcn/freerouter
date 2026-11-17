@@ -1302,7 +1302,9 @@ function update(data) {
     for (const m of p.models) {
       const panel = document.querySelector(`[data-metrics="${m.scope}"]`);
       if (panel) {
-        const cells = p.id === "nim" ? nimCells(m, "model") : pgCells(m, "model");
+        // Model objects nest their numbers under .metrics; leaf rows are flat.
+        const cells = p.id === "nim" ? nimCells(m.metrics || {}, "model")
+                                     : pgCells(m.metrics || {}, "model");
         lastCells[m.scope] = cells;
         if (panel.classList.contains("is-collapsed")) {
           panel.innerHTML = cells.map(cellHTML).join("");
