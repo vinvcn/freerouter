@@ -19,6 +19,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
+from .nim_pool import NimKeyPool, load_api_keys
 
 
 def discover_instances(directory: str) -> dict[str, dict[str, str]]:
@@ -98,6 +99,15 @@ class RouterBackend:
         self._overflow_routes = 0
         self._prompt_tokens_total = 0
         self._cached_tokens_total = 0
+        keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
+        self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
+        if self.nim_pool.keys:
+            # Count only: key values never reach the logs.
+            log.info(
+                "NIM API pool: %d accounts from %s",
+                len(self.nim_pool.keys),
+                keys_file,
+            )
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -204,6 +214,7 @@ class RouterBackend:
                 self._cached_tokens_total / self._prompt_tokens_total, 4
             ) if self._prompt_tokens_total else 0.0,
             "inflight": dict(self._inflight),
+            "nim": self.nim_pool.snapshot(),
         }
 
     async def models(self) -> list[dict[str, Any]]:
@@ -224,6 +235,7 @@ class RouterBackend:
                 "created": 0,
                 "owned_by": "auto",
             })
+        models.extend(self.nim_pool.model_entries())
         return models
 
     async def health(self) -> dict[str, Any]:
@@ -241,6 +253,9 @@ class RouterBackend:
             "router": self.cfg.router_default,
             "instances": statuses,
             "instance_count": len(statuses),
+            # API accounts are never probed; this only reports what real
+            # traffic has observed.
+            "nim": self.nim_pool.health(),
         }
 
     async def refresh(self) -> None:
@@ -259,6 +274,10 @@ class RouterBackend:
         """Forward one validated chat-completions body to its wrapper."""
         await self.refresh()
         model = str(body.get("model") or "")
+        nim_target = self.nim_pool.resolve(model)
+        if nim_target is not None:
+            base, pinned = nim_target
+            return await self.nim_pool.forward(body, base, pinned)
         name, inst = await self._select(body)
         url = inst["url"] + "/v1/chat/completions"
         client = self._get_client()
@@ -312,6 +331,7 @@ class RouterBackend:
         return JSONResponse(payload, status_code=status)
 
     async def close(self) -> None:
+        await self.nim_pool.close()
         if self._client is not None:
             await self._client.aclose()
             self._client = None

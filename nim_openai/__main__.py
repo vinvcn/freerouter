@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=float(os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")),
     )
+    r.add_argument(
+        "--router-api-keys-file",
+        default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
+        help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
+    )
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -128,6 +133,7 @@ def main() -> None:
         router_instances_dir=args.router_instances_dir,
         router_default=args.router_default,
         router_affinity_ttl_s=args.router_affinity_ttl_s,
+        router_api_keys_file=args.router_api_keys_file,
     )
 
     app = create_app(cfg)

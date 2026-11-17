@@ -66,6 +66,8 @@ class Config:
     router_affinity_ttl_s: float = float(
         os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")
     )
+    # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
+    router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False
