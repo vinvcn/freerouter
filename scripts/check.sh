@@ -13,7 +13,6 @@ python3 -m pytest -q
 # systemd user units: validate syntax and check for drift.
 if command -v systemd-analyze >/dev/null 2>&1; then
   systemd-analyze --user verify systemd/nim-ph-chrome@.service \
-      systemd-analyze --user verify systemd/nim-ph-chrome@.service \
     systemd/nim-openai@.service systemd/nim-dashboard.service systemd/nim-router.service 2>/dev/null || true
   for unit_file in systemd/nim-ph-chrome@.service systemd/nim-openai@.service \
     systemd/nim-dashboard.service systemd/nim-router.service; do
