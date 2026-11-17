@@ -271,6 +271,24 @@ async def test_pool_auto_select_least_loaded_then_sticky(tmp_path, monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_pool_sticky_expires_after_affinity_ttl(monkeypatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(nim_pool.time, "monotonic", lambda: clock[0])
+    pool = NimKeyPool(Config(router_affinity_ttl_s=300), ["k1", "k2"])
+    assert await pool._auto_select("z-ai/glm-5.3-flash", "sess-1") == 0
+    clock[0] = 399.0
+    assert await pool._auto_select("z-ai/glm-5.3-flash", "sess-1") == 0
+    pool._leaf("z-ai/glm-5.3-flash", 0).inflight = 2
+    pool._leaf("z-ai/glm-5.3-flash", 1).inflight = 1
+    clock[0] = 401.0
+    assert await pool._auto_select("z-ai/glm-5.3-flash", "sess-1") == 1
+    assert pool._leaf("z-ai/glm-5.3-flash", 0).routes == 1
+    assert pool._leaf("z-ai/glm-5.3-flash", 0).sticky == 1
+    assert pool._leaf("z-ai/glm-5.3-flash", 1).routes == 1
+    await pool.close()
+
+
+@pytest.mark.asyncio
 async def test_router_forwards_to_nim_api_with_key(tmp_path, monkeypatch) -> None:
     ok = FakeHTTPResponse(200, {
         "id": "1", "object": "chat.completion",
@@ -364,6 +382,28 @@ async def test_nim_non_stream_error_forwarded(tmp_path, monkeypatch) -> None:
     assert r.json()["error"]["message"] == "insufficient credits"
     leaf = backend.nim_pool._leaf("z-ai/glm-5.3-flash", 0)
     assert leaf.errors == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_pinned_error_never_tries_another_account(tmp_path, monkeypatch) -> None:
+    err = FakeHTTPResponse(500, {"error": {"message": "upstream unavailable"}})
+    backend, client, fake = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1,k2"
+    )
+    r = await client.post("/v1/chat/completions", json={
+        "model": "z-ai/glm-5.3-flash@account-2",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert r.status_code == 500
+    assert r.json()["error"]["message"] == "upstream unavailable"
+    assert len(fake.post_calls) == 1
+    assert fake.post_calls[0][2]["authorization"] == "Bearer k2"
+    state = backend.nim_pool.snapshot()["models_state"]["z-ai/glm-5.3-flash"]["accounts"]
+    assert state["account-2"]["requests_total"] == 1
+    assert state["account-2"]["errors_total"] == 1
+    assert state["account-1"]["requests_total"] == 0
     await client.aclose()
     await backend.close()
 

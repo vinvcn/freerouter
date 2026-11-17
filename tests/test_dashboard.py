@@ -257,6 +257,26 @@ def test_scope_24h_hours_and_aggregation(dash) -> None:
     assert series["active"][-1][1] == 2  # gauge: newest per scope, summed
 
 
+def test_scope_windows_expire_old_samples_at_boundaries(dash) -> None:
+    hour = int(time.time() // 3600) * 3600
+    now = hour + 86400.5
+    baseline = {"prompt_tokens": 0, "completion_tokens": 0,
+                "cached_tokens": 0, "requests": 0, "errors": 0}
+    dash.record_scope_sample("windowed", hour, baseline, 0)
+    dash.record_scope_sample("windowed", hour + 1, {
+        "prompt_tokens": 100, "completion_tokens": 50,
+        "cached_tokens": 0, "requests": 1, "errors": 0}, 0)
+    dash.record_scope_sample("windowed", now, {
+        "prompt_tokens": 100, "completion_tokens": 50,
+        "cached_tokens": 0, "requests": 1, "errors": 0}, 0)
+
+    # A bucket remains relevant until its final second leaves the 24h window.
+    assert dash.scope_24h(["windowed"], now)["requests_24h"] == 1
+    # The recent chart must not retain a 24-hour-old point as current activity.
+    assert all(ts >= now - dash.HISTORY_LEN
+               for ts, _ in dash.scope_series(["windowed"], now)["tps"])
+
+
 def test_api_stats_builds_provider_hierarchy(dash) -> None:
     now = time.time()
     dash.state["alpha"] = fake_entry("alpha")
@@ -355,6 +375,22 @@ def test_http_routes(dash) -> None:
             assert ".metrics .trend { display: block; width: 100%; height: 140px;" in html
             assert "shortDateTime" in html
             assert ".metrics .trend.is-empty" in html
+            assert ".aggregate-panel.is-charts-only > .table-wrap { display: none; }" in html
+            assert 'classList.toggle("is-charts-only", state.openTrends)' in html
+            # Model metrics are nested but their chart series are top-level.
+            assert 'nimCells({...(m.metrics || {}), series: m.series}, "model")' in html
+            assert 'pgCells({...(m.metrics || {}), series: m.series}, "model")' in html
+            # Single hourly buckets must survive the drawing normalization.
+            assert "alwaysVisible: l.alwaysVisible" in html
+            assert "const {ctx} = prepare(canvas);" in html
+            assert "t0 === t1 ? left + plotW / 2" in html
+            assert "shortTime(ts, t1 - t0 <= 180)" in html
+            assert "hourly: c.hourly" in html
+            assert "const ticks = roundedTicks ? Math.min(4, max) : 4;" in html
+            assert "ctx.measureText(label).width" in html
+            assert "nearest = {d, point: p, label: l.name}" in html
+            assert "nearest.label ? `${nearest.label} · ` " in html
+            assert "nearest.color.label" not in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:

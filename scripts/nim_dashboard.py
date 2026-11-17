@@ -224,7 +224,9 @@ def scope_24h(scopes: list[str], now: float) -> dict:
     for scope in scopes:
         for slot in _scope_hours.get(scope) or ():
             hour, ptok, ctok, cached, reqs, errs = slot
-            if hour < cut:
+            # The bucket covers [hour, hour + 1h): keep it until its final
+            # second leaves the sliding window, not at its starting tick.
+            if hour + HOUR_S <= cut:
                 continue
             total[0] += ptok
             total[1] += ctok
@@ -253,19 +255,11 @@ def scope_series(scopes: list[str], now: float, cache_from: list[str] | None = N
     cache_scopes = cache_from if cache_from is not None else scopes
     step = 3.0
     slots: dict[int, dict[str, list]] = {}
-    cache_slots: dict[int, dict[str, list]] = {}
     for scope in scopes:
         for row in _scope_rows.get(scope) or ():
-            if row[1] is None:
+            if row[1] is None or row[0] < now - HISTORY_LEN:
                 continue
             slots.setdefault(int(row[0] // step), {}).setdefault(
-                scope, []
-            ).append(row)
-    for scope in cache_scopes:
-        for row in _scope_rows.get(scope) or ():
-            if row[1] is None:
-                continue
-            cache_slots.setdefault(int(row[0] // step), {}).setdefault(
                 scope, []
             ).append(row)
     tps: list[list] = []
@@ -286,12 +280,22 @@ def scope_series(scopes: list[str], now: float, cache_from: list[str] | None = N
             if group[-1][6] is not None:
                 inflight += group[-1][6]
         active.append([ts, inflight])
-    for slot in sorted(cache_slots):
-        rows = [r for group in cache_slots[slot].values() for r in group]
-        ts = max(r[0] for r in rows)
-        ptok = sum(r[2] for r in rows)
-        cached = sum(r[3] for r in rows)
-        cache.append([ts, round(cached / ptok * 100, 2) if ptok > 0 else None])
+    # Cache rate: a request's usage can arrive between polling ticks, so an
+    # instantaneous 3s bucket is often empty. Use the same 60s sliding
+    # window as the headline cache rate, anchored at each sample's ts.
+    cache_rows = [
+        r
+        for scope in cache_scopes
+        for r in (_scope_rows.get(scope) or ())
+        if r[1] is not None and r[0] >= now - 60.0
+    ]
+    for row in sorted(cache_rows, key=lambda r: r[0]):
+        ts = row[0]
+        window = [r for r in cache_rows if ts - 60.0 <= r[0] <= ts]
+        ptok = sum(r[2] for r in window)
+        cached = sum(r[3] for r in window)
+        if ptok > 0:
+            cache.append([ts, round(cached / ptok * 100, 2)])
     return {"tps": tps, "active": active, "cache": cache}
 
 
@@ -744,7 +748,8 @@ PAGE = """
   .aggregate-table .name { font-weight: 600; color: #e6edf3; }
   .aggregate-table .num { text-align: right; font-variant-numeric: tabular-nums; }
   .aggregate-table .num strong { color: #58a6ff; font-size: 22px; font-weight: 600; }
-  .aggregate-trends { border-top: 1px solid #21262d; padding: 14px 18px 18px; }
+  .aggregate-panel.is-charts-only > .table-wrap { display: none; }
+  .aggregate-trends { padding: 14px 18px 18px; }
   /* Compact numbers stay in a single strip. Expanded charts get room to breathe. */
   .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
              gap: 16px; padding: 8px 18px 20px; }
@@ -757,7 +762,7 @@ PAGE = """
     display: block; color: #8b949e; font-size: 12px; }
   .metrics .trend { display: block; width: 100%; height: 140px; margin-top: 14px; }
   .metrics .chart-label { display: block; color: #8b949e; font-size: 11px; margin-top: 6px; }
-  .aggregate-trends { border-top: 1px solid #21262d; padding: 12px 18px 4px; }
+  .aggregate-trends { padding: 12px 18px 4px; }
   .aggregate-trends .metrics { grid-template-columns: repeat(2, minmax(0, 1fr));
                                padding: 8px 0 16px; }
   .aggregate-trends .metrics .trend { height: 190px; }
@@ -921,7 +926,7 @@ const lastCells = {};   // scope -> cell descriptors (for late expansion draws)
 // -- chart primitives ----------------------------------------------------
 function prepare(canvas) {
   const w = canvas.width = canvas.clientWidth || canvas.width || 300;
-  const h = canvas.height = canvas.clientHeight || 70;
+  const h = canvas.height = parseInt(getComputedStyle(canvas).height) || canvas.height || 70;
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
@@ -931,11 +936,16 @@ function drawEmpty(canvas, text) {
   const {ctx} = prepare(canvas);
   ctx.fillText(text || "暂无趋势数据", 4, 18);
 }
-function shortTime(ts) {
-  return new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
+function shortTime(ts, withSeconds = false) {
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", {
+    hour: "2-digit", minute: "2-digit", ...(withSeconds ? {second: "2-digit"} : {}),
+    hour12: false,
+  });
 }
 function shortDateTime(ts) {
-  return new Date(ts * 1000).toLocaleString("zh-CN", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  return new Date(ts * 1000).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
 }
 function chartPoint(canvas, event) {
   const rect = canvas.getBoundingClientRect();
@@ -944,33 +954,50 @@ function chartPoint(canvas, event) {
   return {x, y};
 }
 function drawLines(canvas, lines, opts = {}) {
-  const {ctx, w, h} = prepare(canvas);
   const clean = (lines || [])
-    .map(l => ({color: l.color, pts: (l.values || []).filter(p => p[1] != null)}))
-    .filter(l => l.pts.length > 1);
+    .map(l => ({name: l.name, color: l.color, label: l.name,
+                alwaysVisible: l.alwaysVisible,
+                pts: (l.values || []).filter(p => p[1] != null)}))
+    .filter(l => l.pts.length > 1 || (l.alwaysVisible && l.pts.length > 0));
   if (!clean.length) { drawEmpty(canvas, opts.emptyText); return; }
+  const {ctx, w, h} = prepare(canvas);
   let t0 = Infinity, t1 = -Infinity, max = opts.fixedMax || 0;
   for (const l of clean) {
     t0 = Math.min(t0, l.pts[0][0]);
     t1 = Math.max(t1, l.pts[l.pts.length - 1][0]);
     if (!opts.fixedMax) for (const p of l.pts) max = Math.max(max, p[1]);
   }
+  // Integer and compact-token axes must not repeat labels after rounding.
+  const roundedTicks = opts.currentFmt === fmtInt ||
+    (opts.currentFmt === fmtTokens && max < 1000);
+  if (roundedTicks) max = Math.max(1, Math.ceil(max));
+  else if (!opts.fixedMax && max === 0) max = 1;
   max = opts.fixedMax || Math.max(1e-9, max);
+  const hourly = Boolean(opts.hourly);
   const left = 48, right = 18, top = 18, bottom = 28;
   const plotW = Math.max(20, w - left - right), plotH = Math.max(20, h - top - bottom);
-  const x = ts => left + (ts - t0) / Math.max(1e-9, t1 - t0) * plotW;
+  // A single hourly bucket has no span: put its marker in the plot center.
+  const x = ts => t0 === t1 ? left + plotW / 2
+    : left + (ts - t0) / (t1 - t0) * plotW;
   const y = v => top + plotH - (v / max) * plotH;
-  const ticks = 4;
+  const ticks = roundedTicks ? Math.min(4, max) : 4;
   ctx.lineWidth = 1; ctx.strokeStyle = "#21262d"; ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
   for (let i = 0; i <= ticks; i++) {
     const value = max * i / ticks, yy = y(value);
     ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(w - right, yy); ctx.stroke();
-    ctx.fillText(opts.currentFmt ? opts.currentFmt(value) : Number(value.toFixed(2)), 4, yy + 4);
+    ctx.fillText(opts.currentFmt ? opts.currentFmt(value) : String(Number(value.toFixed(2))), 4, yy + 4);
   }
   ctx.textAlign = "center";
-  for (let i = 0; i <= 3; i++) {
-    const ts = t0 + (t1 - t0) * i / 3;
-    ctx.fillText(shortTime(ts), x(ts), h - 7);
+  if (t0 === t1) {
+    ctx.fillText(shortDateTime(t0), left + plotW / 2, h - 7);
+  } else {
+    for (let i = 0; i <= 3; i++) {
+      const ts = t0 + (t1 - t0) * i / 3;
+      const label = hourly ? shortDateTime(ts) : shortTime(ts, t1 - t0 <= 180);
+      const labelX = Math.min(w - ctx.measureText(label).width / 2 - 3,
+                              Math.max(left + ctx.measureText(label).width / 2, x(ts)));
+      ctx.fillText(label, labelX, h - 7);
+    }
   }
   ctx.textAlign = "left";
   for (const l of clean) {
@@ -978,6 +1005,10 @@ function drawLines(canvas, lines, opts = {}) {
     l.pts.forEach((p, i) => i ? ctx.lineTo(x(p[0]), y(p[1])) : ctx.moveTo(x(p[0]), y(p[1])));
     ctx.strokeStyle = l.color; ctx.lineWidth = l.color === GLOBAL_COLOR ? 2.5 : 2;
     ctx.stroke();
+    if (l.pts.length === 1) {
+      ctx.fillStyle = l.color;
+      ctx.fillRect(x(l.pts[0][0]) - 3, y(l.pts[0][1]) - 3, 6, 6);
+    }
   }
   if (opts.errorLine && opts.errorLine.length > 1) {
     ctx.beginPath();
@@ -990,11 +1021,12 @@ function drawLines(canvas, lines, opts = {}) {
     for (const l of clean) {
       for (const p of l.pts) {
         const d = Math.abs(x(p[0]) - pos.x);
-        if (!nearest || d < nearest.d) nearest = {d, point: p, color: l.color};
+        if (!nearest || d < nearest.d) nearest = {d, point: p, label: l.name};
       }
     }
     if (!nearest) return;
-    canvas.title = `${shortDateTime(nearest.point[0])} · ${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`;
+    const series = nearest.label ? `${nearest.label} · ` : "";
+    canvas.title = `${shortDateTime(nearest.point[0])} · ${series}${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`;
   };
   canvas.onmouseleave = () => { canvas.title = ""; };
 }
@@ -1049,12 +1081,13 @@ function nimCells(m, level) {
      chartLabel: "不适用 · 账号间不自动转移"},
     {label: "24h Tokens", value: fmtTokens(tokSum(m)),
      sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
-     points: tokPoints(m), color: BLUE,
+     points: tokPoints(m), color: BLUE, allowSingle: true, hourly: true, currentFmt: fmtTokens,
      chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
     {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
      sub: level === "account" ? ((m.requests_24h || 0) > 0 ? "按真实请求统计" : "已配置 · 暂无流量")
           : `成功率 ${successRate(m)}`,
      points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     allowSingle: true, hourly: true, currentFmt: fmtInt,
      chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
   ];
 }
@@ -1075,11 +1108,12 @@ function pgCells(m, level) {
      chartLabel: "最近 3 分钟 · 每秒新增次数"},
     {label: "24h Tokens", value: fmtTokens(tokSum(m)),
      sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
-     points: tokPoints(m), color: BLUE,
+     points: tokPoints(m), color: BLUE, allowSingle: true, hourly: true, currentFmt: fmtTokens,
      chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
     {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
      sub: `成功率 ${successRate(m)}`,
      points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     allowSingle: true, hourly: true, currentFmt: fmtInt,
      chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
   ];
 }
@@ -1103,12 +1137,22 @@ function drawCells(panel, cells) {
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
-    const opts = {fixedMax: c.fixedMax, emptyText: c.empty,
+    const opts = {fixedMax: c.fixedMax, emptyText: c.empty, currentFmt: c.currentFmt,
+                  allowSingle: c.allowSingle, hourly: c.hourly,
                   errorLine: c.errPoints ? c.errPoints.filter(p => p[1] != null) : null};
-    const pts = (c.points || []).filter(p => p[1] != null);
-    const errPts = (c.errPoints || []).filter(p => p[1] != null);
-    cv.classList.toggle("is-empty", pts.length < 2 && errPts.length < 2);
-    drawLines(cv, [{values: pts, color: c.color}], opts);
+    let lines = (c.lines || [{values: c.points || [], color: c.color}])
+      .map(l => ({...l, values: (l.values || []).filter(p => p[1] != null),
+                  alwaysVisible: c.allowSingle}));
+    if (c.errPoints) {
+      lines.push({name: "错误", values: c.errPoints.filter(p => p[1] != null),
+                  color: ERR_COLOR, alwaysVisible: c.allowSingle});
+      opts.errorLine = null;
+    }
+    const enough = c.allowSingle ? 1 : 2;
+    cv.classList.toggle("is-empty", !lines.some(l => l.values.length >= enough));
+    // Empty error-only series must not turn a useful chart into a blank one.
+    lines = lines.filter(l => l.values.length > 0);
+    drawLines(cv, lines, opts);
   });
 }
 
@@ -1207,70 +1251,47 @@ function renderAggregate(data) {
   const nimModels = (byId.nim || {models: []}).models.length;
   const nimAccounts = (byId.nim || {accounts: 0}).accounts;
   const pgModels = (byId.playground || {models: []}).models.length;
-  document.getElementById("aggregate-rows").innerHTML =
-    aggRow("全局", "所有提供者", g, true) +
-    aggRow("NIM API", `${nimModels} 个模型 · ${nimAccounts} 个账号`, nim, false) +
-    aggRow("Playground", `${pgModels} 个模型 · ${(data.totals || {}).instances || 0} 个节点`, pg, true);
-  if (!state.openTrends) return;
+  if (!state.openTrends) {
+    document.getElementById("aggregate-rows").innerHTML =
+      aggRow("全局", "所有提供者", g, true) +
+      aggRow("NIM API", `${nimModels} 个模型 · ${nimAccounts} 个账号`, nim, false) +
+      aggRow("Playground", `${pgModels} 个模型 · ${(data.totals || {}).instances || 0} 个节点`, pg, true);
+    return;
+  }
+  const legend = legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]);
+  const lines = key => [
+    {name: "全局", values: (g.series || {})[key], color: GLOBAL_COLOR},
+    {name: "NIM API", values: (nim.series || {})[key], color: NIM_COLOR},
+    {name: "Playground", values: (pg.series || {})[key], color: PG_COLOR},
+  ];
+  const hourlyLines = points => [
+    {name: "全局", values: points(g), color: GLOBAL_COLOR},
+    {name: "NIM API", values: points(nim), color: NIM_COLOR},
+    {name: "Playground", values: points(pg), color: PG_COLOR},
+  ];
   const cells = [
     {label: "TPS 10s", value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
-     points: (g.series || {}).tps,
-     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     lines: lines("tps"), legend,
      chartLabel: "最近 3 分钟 · tokens / 秒"},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
-     points: (g.series || {}).active,
-     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     lines: lines("active"), legend,
      chartLabel: "最近 3 分钟 · 并发请求数"},
     {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
-     points: (g.series || {}).cache,
-     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     lines: lines("cache"), legend, fixedMax: 100,
      chartLabel: "最近 3 分钟 · 0–100%"},
     {label: "满载转移", value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
-     points: overflowHistory(),
+     lines: [{name: "Playground", values: overflowHistory(), color: OVERFLOW_COLOR}],
      legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
+     fixedMax: 1, currentFmt: fmtInt,
      chartLabel: "最近 3 分钟 · 每秒新增次数"},
     {label: "24h Tokens", value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
-     points: tokPoints(g),
-     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     lines: hourlyLines(tokPoints), legend, allowSingle: true, hourly: true, currentFmt: fmtTokens,
      chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
     {label: "24h 请求 / 错误", value: cellHeadline("requests", g, nim, pg), sub: "全局 / NIM API / Playground",
-     points: reqPoints(g), errPoints: errPoints(g),
-     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"], [ERR_COLOR, "全局错误"]]),
-     chartLabel: "最近 24 小时 · 每小时请求与错误"},
+     lines: hourlyLines(reqPoints), legend, allowSingle: true, hourly: true, currentFmt: fmtInt,
+     chartLabel: "最近 24 小时 · 每小时请求"},
   ];
-  const panel = document.getElementById("aggregate-cells");
-  drawCells(panel, cells);
-  const canvases = panel.querySelectorAll("canvas");
-  const lineSets = [
-    [{values: (g.series || {}).tps, color: GLOBAL_COLOR},
-     {values: (nim.series || {}).tps, color: NIM_COLOR},
-     {values: (pg.series || {}).tps, color: PG_COLOR}],
-    [{values: (g.series || {}).active, color: GLOBAL_COLOR},
-     {values: (nim.series || {}).active, color: NIM_COLOR},
-     {values: (pg.series || {}).active, color: PG_COLOR}],
-    [{values: (g.series || {}).cache, color: GLOBAL_COLOR},
-     {values: (nim.series || {}).cache, color: NIM_COLOR},
-     {values: (pg.series || {}).cache, color: PG_COLOR}],
-    [{values: overflowHistory(), color: OVERFLOW_COLOR}],
-    [{values: tokPoints(g), color: GLOBAL_COLOR},
-     {values: tokPoints(nim), color: NIM_COLOR},
-     {values: tokPoints(pg), color: PG_COLOR}],
-  ];
-  const opts = [
-    {}, {}, {fixedMax: 100},
-    {fixedMax: 1, currentFmt: v => String(Math.round(v))},
-    {currentFmt: fmtTokens},
-  ];
-  lineSets.forEach((lines, i) => {
-    if (canvases[i]) drawLines(canvases[i], lines, opts[i]);
-  });
-  if (canvases[5]) {
-    drawLines(canvases[5], [
-      {values: reqPoints(g), color: GLOBAL_COLOR},
-      {values: reqPoints(nim), color: NIM_COLOR},
-      {values: reqPoints(pg), color: PG_COLOR},
-    ], {currentFmt: fmtInt, errorLine: errPoints(g).filter(p => p[1] != null)});
-  }
+  drawCells(document.getElementById("aggregate-cells"), cells);
 }
 function fillProviderSummary(p) {
   const root = document.querySelector(`[data-provider="${p.id}"]`);
@@ -1286,6 +1307,51 @@ function fillProviderSummary(p) {
   set("reqs", `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`);
 }
 function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
+function updateRowCells(tr, leaf, isNode) {
+  const live = leaf.metrics || {};
+  const inflight = live.inflight == null ? 0 : live.inflight;
+  const st = leaf.state || {};
+  const t = live.tokens_24h || {input: 0, output: 0};
+  let nameCell, statusCell, errText;
+  if (isNode) {
+    nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
+      <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
+    statusCell = `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
+      <span class="sub">${inflight >= (leaf.active_cap || 2) ? "已满" : "可接收"}</span>`;
+    errText = leaf.last_error || leaf.error || "";
+  } else {
+    const note = st.last_error ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
+      : ((live.requests_24h || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量");
+    nameCell = `<span class="name"><span class="dot ${inflight > 0 ? "ok" : ""}"></span>${leaf.id}
+        <span class="caret">▾</span></span><br><span class="sub">自动 / 固定路由（@account-N）</span>`;
+    statusCell = `<span class="dot ${inflight > 0 ? "ok" : ""}"></span>${inflight > 0 ? "可接收" : "空闲"}<br>
+      <span class="sub">${note}</span>`;
+    errText = st.last_error || "";
+  }
+  const values = [nameCell, statusCell,
+    `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}`,
+    fmt(live.tps_1s), fmt(live.tps_10s), fmt(live.tps_60s),
+    fmtInt(live.req_60s), fmtInt(live.err_60s),
+    `${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）`,
+    null, errText || "–"];
+  const cells = tr.children;
+  // Only rebuild a cell whose markup actually changed. Unchanged cells and
+  // their text selections survive the one-second polling refresh.
+  if (cells[0].innerHTML !== values[0]) cells[0].innerHTML = values[0];
+  if (cells[1].innerHTML !== values[1]) cells[1].innerHTML = values[1];
+  for (let i = 2; i < 9; i++) {
+    if (cells[i].textContent !== values[i]) cells[i].textContent = values[i];
+  }
+  cells[7].classList.toggle("err", Boolean(live.err_60s));
+  if (cells[10].textContent !== values[10]) cells[10].textContent = values[10];
+  cells[10].className = errText ? "err" : "sub";
+  if (!isNode) {
+    const open = state.openLeaf.has(leaf.scope);
+    tr.setAttribute("aria-expanded", String(open));
+    tr.setAttribute("aria-controls", detailId(leaf.scope));
+  }
+  drawSpark(cells[9].querySelector("canvas.spark"), ((leaf.series || {}).tps || []).map(p => p[1]));
+}
 function rowCellsHTML(leaf, isNode) {
   const live = leaf.metrics || {};
   const inflight = live.inflight == null ? 0 : live.inflight;
@@ -1355,16 +1421,8 @@ function fillAccountsTable(m) {
   body.querySelectorAll("tr[data-leaf-scope]").forEach(tr => {
     const leaf = m.leaves.find(l => l.scope === tr.dataset.leafScope);
     if (!leaf) return;
-    // Refresh the cells in place: the <tr> node (and any open detail row
-    // after it) survives, so hover/focus and detail panels stay stable.
-    tr.innerHTML = rowCellsHTML(leaf, isNode);
-    if (!isNode) {
-      const open = state.openLeaf.has(leaf.scope);
-      tr.setAttribute("aria-expanded", String(open));
-      tr.setAttribute("aria-controls", detailId(leaf.scope));
-    }
-    const cv = tr.querySelector("canvas.spark");
-    if (cv) drawSpark(cv, ((leaf.series || {}).tps || []).map(p => p[1]));
+    // Keep the row, cells and spark canvas stable across polling ticks.
+    updateRowCells(tr, leaf, isNode);
   });
   for (const leaf of openLeaves) {
     const panel = document.getElementById(detailId(leaf.scope));
@@ -1383,8 +1441,10 @@ function update(data) {
       const panel = document.querySelector(`[data-metrics="${m.scope}"]`);
       if (panel) {
         // Model objects nest their numbers under .metrics; leaf rows are flat.
-        const cells = p.id === "nim" ? nimCells(m.metrics || {}, "model")
-                                     : pgCells(m.metrics || {}, "model");
+        // Models keep headline values under .metrics but chart points under
+        // .series. Merge them so the existing cell builders receive both.
+        const cells = p.id === "nim" ? nimCells({...(m.metrics || {}), series: m.series}, "model")
+                                     : pgCells({...(m.metrics || {}), series: m.series}, "model");
         lastCells[m.scope] = cells;
         if (panel.classList.contains("is-collapsed")) {
           if (panel.dataset.cellKey !== "collapsed") {
@@ -1413,6 +1473,7 @@ function toggleAggregate() {
   const btn = document.getElementById("aggregate-toggle");
   const panel = document.getElementById("aggregate-trends");
   panel.hidden = !state.openTrends;
+  document.querySelector(".aggregate-panel").classList.toggle("is-charts-only", state.openTrends);
   btn.setAttribute("aria-expanded", String(state.openTrends));
   btn.textContent = state.openTrends ? "收起指标 ▴" : "展开指标 ▾";
   if (state.openTrends && DATA) renderAggregate(DATA);
