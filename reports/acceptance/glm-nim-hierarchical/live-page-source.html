@@ -1,0 +1,786 @@
+
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NIM instances — live TPS</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #0d1117; color: #c9d1d9;
+         font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  header { max-width: 1440px; margin: auto; padding: 28px 24px 20px;
+           display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
+  h2 { font-size: 19px; margin: 0; color: #e6edf3; }
+  .totals { color: #8b949e; align-self: center; font-size: 14px; }
+  main { max-width: 1440px; margin: auto; padding: 0 24px 36px; }
+  .hint { color: #8b949e; font-size: 14px; margin: 14px 0 0; }
+  .sub { color: #8b949e; font-size: 13px; }
+  .expand { background: #161b22; border: 1px solid #30363d; border-radius: 5px;
+            color: #79c0ff; font-size: 12px; padding: 3px 10px; cursor: pointer; }
+  .expand:hover { border-color: #58a6ff; color: #58a6ff; }
+  /* aggregate panel (global vs providers) */
+  .aggregate-panel { background: #10161f; border: 1px solid #30363d;
+                     border-radius: 8px; overflow: hidden; margin-top: 6px; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #21262d; text-align: left;
+           vertical-align: middle; }
+  th { color: #8b949e; font-size: 12px; white-space: nowrap; }
+  .aggregate-table { min-width: 950px; }
+  .aggregate-table th, .aggregate-table td { padding: 12px 18px; }
+  .aggregate-table tbody tr + tr { border-top: 1px solid #21262d; }
+  .aggregate-table tbody tr:last-child td { border-bottom: 0; }
+  .aggregate-table .name { font-weight: 600; color: #e6edf3; }
+  .aggregate-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .aggregate-table .num strong { color: #58a6ff; font-size: 22px; font-weight: 600; }
+  .aggregate-trends { border-top: 1px solid #21262d; padding: 14px 18px 18px; }
+  /* Compact numbers stay in a single strip. Expanded charts get room to breathe. */
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+             gap: 16px; padding: 8px 18px 20px; }
+  .metrics > div { background: #0d1117; border: 1px solid #21262d;
+                   border-radius: 8px; padding: 16px; min-width: 0; }
+  .metrics .label { display: block; color: #8b949e; font-size: 12px; }
+  .metrics strong { display: block; color: #58a6ff; font-size: 25px; font-weight: 600;
+                    line-height: 1.3; margin: 5px 0; font-variant-numeric: tabular-nums; }
+  .metrics > div > span:not(.label):not(.chart-label):not(.chart-legend) {
+    display: block; color: #8b949e; font-size: 12px; }
+  .metrics .trend { display: block; width: 100%; height: 140px; margin-top: 14px; }
+  .metrics .chart-label { display: block; color: #8b949e; font-size: 11px; margin-top: 6px; }
+  .aggregate-trends { border-top: 1px solid #21262d; padding: 12px 18px 4px; }
+  .aggregate-trends .metrics { grid-template-columns: repeat(2, minmax(0, 1fr));
+                               padding: 8px 0 16px; }
+  .aggregate-trends .metrics .trend { height: 190px; }
+  .metrics.is-collapsed { grid-template-columns: repeat(6, minmax(115px, 1fr));
+                          gap: 12px; overflow-x: auto; padding: 0 18px 16px; }
+  .metrics.is-collapsed > div { border: 0; background: none; padding: 4px 0; }
+  .metrics.is-collapsed strong { font-size: 22px; margin: 3px 0; }
+  .metrics.is-collapsed .trend, .metrics.is-collapsed .chart-label,
+  .metrics.is-collapsed > div > span:not(.label):not(.chart-legend) { display: none; }
+  .chart-legend { display: flex; gap: 4px 12px; flex-wrap: wrap; color: #8b949e;
+                  font-size: 12px; }
+  .legend-line { display: inline-block; width: 16px; height: 3px; vertical-align: middle;
+                 margin-right: 5px; border-radius: 3px; }
+  /* providers → models → accounts/nodes */
+  .provider { margin-top: 28px; }
+  .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
+                      gap: 16px; flex-wrap: wrap; }
+  .provider-heading > div:first-child p { margin: 2px 0 0; }
+  .provider-summary { display: flex; gap: 6px 18px; flex-wrap: wrap; color: #8b949e;
+                      font-size: 13px; align-items: baseline; }
+  .provider-summary strong { color: #58a6ff; font-weight: 600; margin-left: 4px;
+                             font-variant-numeric: tabular-nums; }
+  .provider-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .provider.is-collapsed .provider-body { display: none; }
+  .provider-body { margin-top: 12px; }
+  .model-card { background: #10161f; border: 1px solid #30363d; border-radius: 8px;
+                margin-top: 14px; overflow: hidden; }
+  .model-header { display: flex; align-items: flex-start; justify-content: space-between;
+                  gap: 16px; padding: 16px 18px 12px; flex-wrap: wrap; }
+  .model-header h3 { color: #e6edf3; font-size: 17px; font-weight: 600; margin: 0; }
+  .model-header p { margin: 2px 0 0; }
+  .model-header > div:last-child { display: flex; align-items: center; gap: 8px; }
+  .model-card .metrics { margin-top: 4px; }
+  .accounts { padding: 0 0 6px; }
+  .accounts thead th { border-top: 1px solid #21262d; padding: 8px 18px; }
+  .accounts td { padding: 8px 12px; }
+  .accounts td:first-child, .accounts th:first-child { padding-left: 18px; }
+  .accounts td:last-child, .accounts th:last-child { padding-right: 18px; }
+  .account-table { min-width: 1080px; }
+  .account-row[role="button"] { cursor: pointer; }
+  .account-row[role="button"]:hover, .account-row[aria-expanded="true"] { background: #161b22; }
+  .account-detail td { padding: 14px 18px 16px; background: #0d1117;
+                       border-bottom: 1px solid #21262d; }
+  .account-detail .metrics { padding: 0; }
+  .name { color: #e6edf3; text-decoration: none; background: none; border: 0; padding: 0;
+          font: inherit; text-align: left; }
+  a.name:hover { color: #58a6ff; text-decoration: underline; }
+  .caret { color: #8b949e; font-size: 11px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+         margin-right: 8px; background: #484f58; }
+  .dot.ok { background: #3fb950; }
+  .dot.down { background: #f85149; }
+  .tps { color: #58a6ff; font-weight: 700; }
+  .err { color: #f85149; font-size: 12px; max-width: 220px; overflow: hidden;
+         text-overflow: ellipsis; white-space: nowrap; }
+  .active { font-size: 17px; font-weight: 600; }
+  .num { font-variant-numeric: tabular-nums; }
+  .api { margin-top: 26px; color: #8b949e; font-size: 14px; line-height: 2; }
+  code { background: #161b22; color: #79c0ff; padding: 2px 6px; border-radius: 4px; }
+  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px;
+           padding: 0 20px 20px; }
+  @media (max-width: 1000px) {
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metrics.is-collapsed { grid-template-columns: repeat(3, 150px); }
+  }
+  @media (max-width: 650px) {
+    th, td { padding: 8px 6px; font-size: 12px; }
+    .metrics, .aggregate-trends .metrics { grid-template-columns: 1fr; }
+    .metrics { gap: 12px; padding: 0 12px 14px; }
+    .metrics > div { padding: 12px; }
+    .metrics .trend { height: 120px; }
+    .aggregate-trends { padding: 8px 12px 4px; }
+    .aggregate-trends .metrics { padding: 8px 0 12px; }
+    .aggregate-trends .metrics .trend { height: 150px; }
+    .metrics.is-collapsed { grid-template-columns: repeat(3, 150px); gap: 10px;
+                            padding: 0 12px 12px; }
+    .metrics strong { font-size: 22px; }
+    .model-header, .aggregate-table th, .aggregate-table td { padding-left: 12px;
+                                                              padding-right: 12px; }
+    .provider-heading { flex-direction: column; }
+  }
+  /* Charts without data shrink to a compact strip instead of a tall blank box. */
+  .metrics .trend.is-empty, .aggregate-trends .metrics .trend.is-empty { height: 64px; }
+</style>
+</head>
+<body>
+<header><h1>NIM 自动路由</h1><span class="totals" id="totals">读取中…</span></header>
+<main>
+  <div style="display:flex; justify-content:flex-end; margin-bottom:8px;">
+    <button class="expand" id="aggregate-toggle" type="button" aria-expanded="false"
+            aria-controls="aggregate-trends">展开指标 ▾</button>
+  </div>
+  <section class="aggregate-panel" aria-label="全局与提供者聚合">
+    <div class="table-wrap"><table class="aggregate-table">
+      <thead><tr>
+        <th>聚合</th><th class="num">TPS 10s</th><th class="num">正在处理</th>
+        <th class="num">缓存命中率</th><th class="num">满载转移</th>
+        <th class="num">24h Tokens<br><span class="sub">输入 / 输出</span></th>
+        <th class="num">24h 请求 / 错误</th>
+      </tr></thead>
+      <tbody id="aggregate-rows"></tbody>
+    </table></div>
+    <div class="aggregate-trends" id="aggregate-trends" hidden>
+      <div class="metrics" id="aggregate-cells"></div>
+    </div>
+  </section>
+  <p class="hint">同一会话尽量走同一节点 / 账号；节点满 2 条转空闲节点；API 账号按最少占用分配并粘连
+    5 分钟；上游错误原样返回，账号与节点之间都不自动转移。</p>
+  <div id="providers"></div>
+  <div class="api">
+    <h2>如何连接和使用？</h2>
+    <p>所有请求都发送到同一个地址：<code>http://127.0.0.1:8011/v1/chat/completions</code></p>
+    <p>
+      <a href="http://127.0.0.1:8011/v1/models" target="_blank">查看模型列表</a> ·
+      <a href="http://127.0.0.1:8011/health" target="_blank">健康检查</a> ·
+      <a href="/how-to-connect.html" target="_blank">连接与使用说明（curl / Python / OpenCode）</a>
+    </p>
+    <p class="sub">Base URL：<code>http://127.0.0.1:8011/v1</code> · API Key 填 <code>dummy</code> ·
+      默认模型 <code>kimi-k3.1-pro</code> 自动选节点；NIM API 模型
+      <code>z-ai/glm-5.3-flash</code>
+      自动选 API 账号（最少占用 + 会话粘连）；模型名加 <code>@account-N</code>（如
+      <code>z-ai/glm-5.3-flash@account-2</code>）固定账号；完整节点名（如
+      <code>kimi-k3.1-pro-ph01</code>）固定节点；未知名称返回 <code>model_not_found</code>。</p>
+  </div>
+</main>
+<footer>每秒自动刷新 · 点击账号行可展开该账号的完整指标 · 点击节点名称查看技术详情</footer>
+<script>
+const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
+      ERR_COLOR = "#ff5c7a", BLUE = "#58a6ff", CACHE_COLOR = "#a3e635",
+      OVERFLOW_COLOR = "#d29922";
+const fmt = v => v == null ? "–" : Number(v).toFixed(2);
+const fmtInt = v => v == null ? "–" : String(Math.round(v));
+const fmtPct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
+function fmtTokens(n) {
+  if (n == null) return "–";
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+function fmtAge(s) { return s == null ? "" : `${Math.round(s)}s 前`; }
+function successRate(m) {
+  if (!m || !m.requests_24h) return "–";
+  return ((1 - (m.errors_24h || 0) / m.requests_24h) * 100).toFixed(1) + "%";
+}
+const tokSum = m => m && m.tokens_24h ? (m.tokens_24h.input || 0) + (m.tokens_24h.output || 0) : null;
+const tokPoints = m => ((m && m.tokens_hourly) || []).map(r => [r[0], r[1] + r[2]]);
+const reqPoints = m => ((m && m.requests_hourly) || []).map(r => [r[0], r[1]]);
+const errPoints = m => ((m && m.requests_hourly) || []).map(r => [r[0], r[2]]);
+
+const state = {
+  topology: "",
+  openTrends: false,
+  collapsedProviders: new Set(),
+  openModelMetrics: new Set(),
+  collapsedAccounts: new Set(),
+  openLeaf: new Set(),
+};
+let DATA = null;
+const lastCells = {};   // scope -> cell descriptors (for late expansion draws)
+
+// -- chart primitives ----------------------------------------------------
+function prepare(canvas) {
+  const w = canvas.width = canvas.clientWidth || canvas.width || 300;
+  const h = canvas.height = canvas.clientHeight || 70;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
+  return {ctx, w, h};
+}
+function drawEmpty(canvas, text) {
+  const {ctx} = prepare(canvas);
+  ctx.fillText(text || "暂无趋势数据", 4, 18);
+}
+function shortTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
+}
+function shortDateTime(ts) {
+  return new Date(ts * 1000).toLocaleString("zh-CN", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+}
+function chartPoint(canvas, event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width);
+  const y = (event.clientY - rect.top) * canvas.height / Math.max(1, rect.height);
+  return {x, y};
+}
+function drawLines(canvas, lines, opts = {}) {
+  const {ctx, w, h} = prepare(canvas);
+  const clean = (lines || [])
+    .map(l => ({color: l.color, pts: (l.values || []).filter(p => p[1] != null)}))
+    .filter(l => l.pts.length > 1);
+  if (!clean.length) { drawEmpty(canvas, opts.emptyText); return; }
+  let t0 = Infinity, t1 = -Infinity, max = opts.fixedMax || 0;
+  for (const l of clean) {
+    t0 = Math.min(t0, l.pts[0][0]);
+    t1 = Math.max(t1, l.pts[l.pts.length - 1][0]);
+    if (!opts.fixedMax) for (const p of l.pts) max = Math.max(max, p[1]);
+  }
+  max = opts.fixedMax || Math.max(1e-9, max);
+  const left = 48, right = 18, top = 18, bottom = 28;
+  const plotW = Math.max(20, w - left - right), plotH = Math.max(20, h - top - bottom);
+  const x = ts => left + (ts - t0) / Math.max(1e-9, t1 - t0) * plotW;
+  const y = v => top + plotH - (v / max) * plotH;
+  const ticks = 4;
+  ctx.lineWidth = 1; ctx.strokeStyle = "#21262d"; ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif";
+  for (let i = 0; i <= ticks; i++) {
+    const value = max * i / ticks, yy = y(value);
+    ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(w - right, yy); ctx.stroke();
+    ctx.fillText(opts.currentFmt ? opts.currentFmt(value) : Number(value.toFixed(2)), 4, yy + 4);
+  }
+  ctx.textAlign = "center";
+  for (let i = 0; i <= 3; i++) {
+    const ts = t0 + (t1 - t0) * i / 3;
+    ctx.fillText(shortTime(ts), x(ts), h - 7);
+  }
+  ctx.textAlign = "left";
+  for (const l of clean) {
+    ctx.beginPath();
+    l.pts.forEach((p, i) => i ? ctx.lineTo(x(p[0]), y(p[1])) : ctx.moveTo(x(p[0]), y(p[1])));
+    ctx.strokeStyle = l.color; ctx.lineWidth = l.color === GLOBAL_COLOR ? 2.5 : 2;
+    ctx.stroke();
+  }
+  if (opts.errorLine && opts.errorLine.length > 1) {
+    ctx.beginPath();
+    opts.errorLine.forEach((p, i) => i ? ctx.lineTo(x(p[0]), y(p[1])) : ctx.moveTo(x(p[0]), y(p[1])));
+    ctx.strokeStyle = ERR_COLOR; ctx.lineWidth = 1.6; ctx.stroke();
+  }
+  canvas.onmousemove = event => {
+    const pos = chartPoint(canvas, event);
+    let nearest = null;
+    for (const l of clean) {
+      for (const p of l.pts) {
+        const d = Math.abs(x(p[0]) - pos.x);
+        if (!nearest || d < nearest.d) nearest = {d, point: p, color: l.color};
+      }
+    }
+    if (!nearest) return;
+    canvas.title = `${shortDateTime(nearest.point[0])} · ${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`;
+  };
+  canvas.onmouseleave = () => { canvas.title = ""; };
+}
+function drawSpark(canvas, values, color) {
+  const pts = (values || []).filter(v => v != null);
+  if (pts.length < 2) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const max = Math.max(1e-9, ...pts);
+  ctx.beginPath();
+  pts.forEach((v, i) => {
+    const x = (i / (pts.length - 1)) * (w - 2) + 1;
+    const y = h - 2 - (v / max) * (h - 6);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.strokeStyle = color || BLUE; ctx.lineWidth = 1.5; ctx.stroke();
+}
+
+// -- cell builders --------------------------------------------------------
+function legendHTML(items) {
+  return items.map(([color, text]) =>
+    `<span><i class="legend-line" style="background:${color}"></i>${text}</span>`
+  ).join("");
+}
+function cellHTML(c) {
+  return `<div>
+    <span class="label">${c.label}</span>
+    ${c.legend ? `<span class="chart-legend">${c.legend}</span>` : ""}
+    <strong>${c.value}</strong>
+    <span>${c.sub || ""}</span>
+    <canvas class="trend"></canvas>
+    <span class="chart-label">${c.chartLabel || ""}</span>
+  </div>`;
+}
+function nimCells(m, level) {
+  const who = level === "account" ? "账号" : level === "model" ? "模型" : "提供者";
+  const cacheSub = level === "account" ? "本账号缓存输入 / 总输入"
+    : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
+  return [
+    {label: `${who} TPS`, value: fmt(m.tps_10s), sub: "tokens / 秒（10 秒平均）",
+     points: (m.series || {}).tps, color: BLUE,
+     chartLabel: "最近 3 分钟 · 输出速度"},
+    {label: "正在处理", value: fmtInt(m.inflight), sub: "条请求",
+     points: (m.series || {}).active, color: BLUE,
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
+     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100,
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: "–", sub: "NIM API 不提供此指标",
+     points: [], color: OVERFLOW_COLOR, empty: "不适用",
+     chartLabel: "不适用 · 账号间不自动转移"},
+    {label: "24h Tokens", value: fmtTokens(tokSum(m)),
+     sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
+     points: tokPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
+     sub: level === "account" ? ((m.requests_24h || 0) > 0 ? "按真实请求统计" : "已配置 · 暂无流量")
+          : `成功率 ${successRate(m)}`,
+     points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
+  ];
+}
+function pgCells(m, level) {
+  const who = level === "model" ? "模型" : "提供者";
+  return [
+    {label: `${who} TPS`, value: fmt(m.tps_10s), sub: "tokens / 秒（10 秒平均）",
+     points: (m.series || {}).tps, color: BLUE,
+     chartLabel: "最近 3 分钟 · 输出速度"},
+    {label: "正在处理", value: fmtInt(m.inflight), sub: "条请求",
+     points: (m.series || {}).active, color: BLUE,
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
+     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100,
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: fmtInt(m.overflow_routes), sub: "次（累计）",
+     points: overflowHistory(), color: OVERFLOW_COLOR, fixedMax: 1,
+     chartLabel: "最近 3 分钟 · 每秒新增次数"},
+    {label: "24h Tokens", value: fmtTokens(tokSum(m)),
+     sub: `输入 ${fmtTokens(m.tokens_24h && m.tokens_24h.input)} · 输出 ${fmtTokens(m.tokens_24h && m.tokens_24h.output)}`,
+     points: tokPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`,
+     sub: `成功率 ${successRate(m)}`,
+     points: reqPoints(m), errPoints: errPoints(m), color: BLUE,
+     chartLabel: "最近 24 小时 · 每小时请求（蓝）与错误（红）"},
+  ];
+}
+function overflowHistory() {
+  return (DATA && DATA.router_history || [])
+    .filter(r => r[3] != null).map(r => [r[0], r[3]]);
+}
+function drawCells(panel, cells) {
+  if (panel.dataset.cellKey !== "expanded") {
+    panel.innerHTML = cells.map(cellHTML).join("");
+    panel.dataset.cellKey = "expanded";
+  }
+  const items = panel.querySelectorAll(":scope > div");
+  cells.forEach((c, i) => {
+    const item = items[i];
+    if (!item) return;
+    item.querySelector("strong").textContent = c.value;
+    item.querySelector(":scope > span:not(.label):not(.chart-label):not(.chart-legend)").textContent = c.sub || "";
+  });
+  const canvases = panel.querySelectorAll("canvas");
+  cells.forEach((c, i) => {
+    const cv = canvases[i];
+    if (!cv) return;
+    const opts = {fixedMax: c.fixedMax, emptyText: c.empty,
+                  errorLine: c.errPoints ? c.errPoints.filter(p => p[1] != null) : null};
+    const pts = (c.points || []).filter(p => p[1] != null);
+    const errPts = (c.errPoints || []).filter(p => p[1] != null);
+    cv.classList.toggle("is-empty", pts.length < 2 && errPts.length < 2);
+    drawLines(cv, [{values: pts, color: c.color}], opts);
+  });
+}
+
+// -- topology -------------------------------------------------------------
+function providerHTML(p) {
+  const collapsed = state.collapsedProviders.has(p.id);
+  const isNode = p.models.length && p.models[0].leaves.length &&
+                 p.models[0].leaves[0].kind === "node";
+  const count = p.models.reduce((a, m) => a + m.leaves.length, 0);
+  const sub = p.id === "nim"
+    ? `${p.models.length} 个模型 · ${p.accounts} 个 API 账号`
+    : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
+  return `<article class="provider ${collapsed ? "is-collapsed" : ""}" data-provider="${p.id}">
+    <div class="provider-heading">
+      <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
+      <div class="provider-summary">
+        <span>TPS 10s<strong data-ps="tps">–</strong></span>
+        <span>正在处理<strong data-ps="active">–</strong></span>
+        <span>24h Tokens<strong data-ps="tokens">–</strong></span>
+        <span>24h 请求 / 错误<strong data-ps="reqs">–</strong></span>
+      </div>
+      <div class="provider-actions">
+        <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
+                data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
+      </div>
+    </div>
+    <div class="provider-body">${p.models.map(modelHTML).join("")}</div>
+  </article>`;
+}
+function modelHTML(m) {
+  const isNode = m.leaves.length && m.leaves[0].kind === "node";
+  const metricsOpen = state.openModelMetrics.has(m.scope);
+  const accountsCollapsed = state.collapsedAccounts.has(m.scope);
+  return `<article class="model-card" data-model="${m.scope}">
+    <div class="model-header">
+      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${m.leaves.length} ${isNode ? "个节点" : "个账号"}</p></div>
+      <div>
+        <button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
+                data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
+        <button class="expand accounts-toggle" type="button" aria-expanded="${!accountsCollapsed}"
+                data-accounts-toggle="${m.scope}">${accountsCollapsed ? "展开列表 ▸" : "收起列表 ▾"}</button>
+      </div>
+    </div>
+    <div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
+    <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
+      <table class="account-table">
+        <thead><tr>
+          <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理</th>
+          <th>TPS 1s</th><th>TPS 10s</th><th>TPS 60s</th>
+          <th>请求 60s</th><th>错误 60s</th>
+          <th>Tokens 24h（输入/输出）</th><th>TPS 10s · 最近 3 分钟</th><th>最近错误</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </article>`;
+}
+function renderTopology(data) {
+  const sig = JSON.stringify(data.providers.map(p => [
+    p.id, p.accounts, p.models.map(m => [m.id, m.leaves.map(l => l.id)]),
+  ]));
+  const root = document.getElementById("providers");
+  if (sig === state.topology) return;
+  state.topology = sig;
+  root.innerHTML = data.providers.map(providerHTML).join("");
+}
+
+// -- per-tick updates ------------------------------------------------------
+function aggRow(name, sub, m, showOverflow) {
+  const t = m.tokens_24h || {input: 0, output: 0};
+  return `<tr>
+    <td><span class="name">${name}</span><br><span class="sub">${sub}</span></td>
+    <td class="num"><strong>${fmt(m.tps_10s)}</strong></td>
+    <td class="num">${fmtInt(m.inflight)}</td>
+    <td class="num">${fmtPct(m.cache_rate)}</td>
+    <td class="num">${showOverflow ? fmtInt(m.overflow_routes) : "–"}</td>
+    <td class="num"><strong>${fmtTokens(tokSum(m))}</strong><br>
+        <span class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}</span></td>
+    <td class="num">${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}</td>
+  </tr>`;
+}
+function cellHeadline(key, g, nim, pg) {
+  if (key === "tps") return `${fmt(g.tps_10s)} / ${fmt(nim.tps_10s)} / ${fmt(pg.tps_10s)}`;
+  if (key === "active") return `${fmtInt(g.inflight)} / ${fmtInt(nim.inflight)} / ${fmtInt(pg.inflight)}`;
+  if (key === "cache") return `${fmtPct(g.cache_rate)} / ${fmtPct(nim.cache_rate)} / ${fmtPct(pg.cache_rate)}`;
+  if (key === "overflow") return `${fmtInt(g.overflow_routes)}（仅 Playground）`;
+  if (key === "tokens") return `${fmtTokens(tokSum(g))} / ${fmtTokens(tokSum(nim))} / ${fmtTokens(tokSum(pg))}`;
+  return `${fmtInt(g.requests_24h)} / ${fmtInt(nim.requests_24h)} / ${fmtInt(pg.requests_24h)}`;
+}
+function renderAggregate(data) {
+  const byId = {};
+  for (const p of data.providers || []) byId[p.id] = p;
+  const nim = (byId.nim || {}).metrics || {};
+  const pg = (byId.playground || {}).metrics || {};
+  const g = data.metrics || {};
+  const nimModels = (byId.nim || {models: []}).models.length;
+  const nimAccounts = (byId.nim || {accounts: 0}).accounts;
+  const pgModels = (byId.playground || {models: []}).models.length;
+  document.getElementById("aggregate-rows").innerHTML =
+    aggRow("全局", "所有提供者", g, true) +
+    aggRow("NIM API", `${nimModels} 个模型 · ${nimAccounts} 个账号`, nim, false) +
+    aggRow("Playground", `${pgModels} 个模型 · ${(data.totals || {}).instances || 0} 个节点`, pg, true);
+  if (!state.openTrends) return;
+  const cells = [
+    {label: "TPS 10s", value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: (g.series || {}).tps,
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · tokens / 秒"},
+    {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: (g.series || {}).active,
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · 并发请求数"},
+    {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
+     points: (g.series || {}).cache,
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 3 分钟 · 0–100%"},
+    {label: "满载转移", value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
+     points: overflowHistory(),
+     legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
+     chartLabel: "最近 3 分钟 · 每秒新增次数"},
+    {label: "24h Tokens", value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: tokPoints(g),
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]),
+     chartLabel: "最近 24 小时 · 每小时输入 + 输出 Tokens"},
+    {label: "24h 请求 / 错误", value: cellHeadline("requests", g, nim, pg), sub: "全局 / NIM API / Playground",
+     points: reqPoints(g), errPoints: errPoints(g),
+     legend: legendHTML([[GLOBAL_COLOR, "全局"], [NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"], [ERR_COLOR, "全局错误"]]),
+     chartLabel: "最近 24 小时 · 每小时请求与错误"},
+  ];
+  const panel = document.getElementById("aggregate-cells");
+  drawCells(panel, cells);
+  const canvases = panel.querySelectorAll("canvas");
+  const lineSets = [
+    [{values: (g.series || {}).tps, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).tps, color: NIM_COLOR},
+     {values: (pg.series || {}).tps, color: PG_COLOR}],
+    [{values: (g.series || {}).active, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).active, color: NIM_COLOR},
+     {values: (pg.series || {}).active, color: PG_COLOR}],
+    [{values: (g.series || {}).cache, color: GLOBAL_COLOR},
+     {values: (nim.series || {}).cache, color: NIM_COLOR},
+     {values: (pg.series || {}).cache, color: PG_COLOR}],
+    [{values: overflowHistory(), color: OVERFLOW_COLOR}],
+    [{values: tokPoints(g), color: GLOBAL_COLOR},
+     {values: tokPoints(nim), color: NIM_COLOR},
+     {values: tokPoints(pg), color: PG_COLOR}],
+  ];
+  const opts = [
+    {}, {}, {fixedMax: 100},
+    {fixedMax: 1, currentFmt: v => String(Math.round(v))},
+    {currentFmt: fmtTokens},
+  ];
+  lineSets.forEach((lines, i) => {
+    if (canvases[i]) drawLines(canvases[i], lines, opts[i]);
+  });
+  if (canvases[5]) {
+    drawLines(canvases[5], [
+      {values: reqPoints(g), color: GLOBAL_COLOR},
+      {values: reqPoints(nim), color: NIM_COLOR},
+      {values: reqPoints(pg), color: PG_COLOR},
+    ], {currentFmt: fmtInt, errorLine: errPoints(g).filter(p => p[1] != null)});
+  }
+}
+function fillProviderSummary(p) {
+  const root = document.querySelector(`[data-provider="${p.id}"]`);
+  if (!root) return;
+  const m = p.metrics || {};
+  const set = (key, v) => {
+    const el = root.querySelector(`[data-ps="${key}"]`);
+    if (el) el.textContent = v;
+  };
+  set("tps", fmt(m.tps_10s));
+  set("active", fmtInt(m.inflight));
+  set("tokens", fmtTokens(tokSum(m)));
+  set("reqs", `${fmtInt(m.requests_24h)} / ${fmtInt(m.errors_24h)}`);
+}
+function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
+function rowCellsHTML(leaf, isNode) {
+  const live = leaf.metrics || {};
+  const inflight = live.inflight == null ? 0 : live.inflight;
+  let nameCell, statusCell, errText;
+  if (isNode) {
+    nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
+      <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
+    statusCell = `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
+      <span class="sub">${inflight >= (leaf.active_cap || 2) ? "已满" : "可接收"}</span>`;
+    errText = leaf.last_error || leaf.error || "";
+  } else {
+    const st = leaf.state || {};
+    const note = st.last_error
+      ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
+      : ((live.requests_24h || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量");
+    nameCell = `<span class="name"><span class="dot ${inflight > 0 ? "ok" : ""}"></span>${leaf.id}
+        <span class="caret">▾</span></span><br>
+      <span class="sub">自动 / 固定路由（@account-N）</span>`;
+    statusCell = `<span class="dot ${inflight > 0 ? "ok" : ""}"></span>${inflight > 0 ? "可接收" : "空闲"}<br>
+      <span class="sub">${note}</span>`;
+    errText = st.last_error || "";
+  }
+  const t = live.tokens_24h || {input: 0, output: 0};
+  return `<td>${nameCell}</td>
+    <td>${statusCell}</td>
+    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
+    <td>${fmt(live.tps_1s)}</td>
+    <td class="tps">${fmt(live.tps_10s)}</td>
+    <td>${fmt(live.tps_60s)}</td>
+    <td>${fmtInt(live.req_60s)}</td>
+    <td class="${live.err_60s ? "err" : ""}">${fmtInt(live.err_60s)}</td>
+    <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
+    <td><canvas class="spark" width="140" height="34"></canvas></td>
+    <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>`;
+}
+function leafRow(leaf, isNode) {
+  const open = state.openLeaf.has(leaf.scope);
+  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
+      data-leaf-scope="${leaf.scope}">
+    ${rowCellsHTML(leaf, isNode)}
+  </tr>`;
+}
+function accountCells(leaf) {
+  const m = leaf.metrics || {};
+  const cells = nimCells(m, "account");
+  const st = leaf.state || {};
+  if (st.routes_total != null) {
+    cells[0].sub = `tokens / 秒（10 秒平均）· 路由 ${st.routes_total} 次 · 粘连 ${st.sticky_routes || 0}`;
+  }
+  return cells;
+}
+function fillAccountsTable(m) {
+  const isNode = m.leaves.length && m.leaves[0].kind === "node";
+  const body = document.querySelector(`[data-accounts-body="${m.scope}"] tbody`);
+  if (!body) return;
+  const openLeaves = m.leaves.filter(l => state.openLeaf.has(l.scope));
+  const rowsKey = JSON.stringify([m.scope, m.leaves.map(l => l.id), openLeaves.map(l => l.id), isNode]);
+  if (body.dataset.rowsKey !== rowsKey) {
+    // Detail rows sit directly below their account row.
+    body.innerHTML =
+      m.leaves.map(leaf => leafRow(leaf, isNode) +
+        (openLeaves.includes(leaf) ?
+          `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="11"><div class="metrics"></div></td></tr>`
+          : "")).join("");
+    body.dataset.rowsKey = rowsKey;
+  }
+  body.querySelectorAll("tr[data-leaf-scope]").forEach(tr => {
+    const leaf = m.leaves.find(l => l.scope === tr.dataset.leafScope);
+    if (!leaf) return;
+    // Refresh the cells in place: the <tr> node (and any open detail row
+    // after it) survives, so hover/focus and detail panels stay stable.
+    tr.innerHTML = rowCellsHTML(leaf, isNode);
+    if (!isNode) {
+      const open = state.openLeaf.has(leaf.scope);
+      tr.setAttribute("aria-expanded", String(open));
+      tr.setAttribute("aria-controls", detailId(leaf.scope));
+    }
+    const cv = tr.querySelector("canvas.spark");
+    if (cv) drawSpark(cv, ((leaf.series || {}).tps || []).map(p => p[1]));
+  });
+  for (const leaf of openLeaves) {
+    const panel = document.getElementById(detailId(leaf.scope));
+    if (panel) drawCells(panel.querySelector(".metrics"), accountCells(leaf));
+  }
+}
+function update(data) {
+  const t = data.totals || {};
+  document.getElementById("totals").textContent =
+    `${t.instances_up ?? "–"} / ${t.instances ?? "–"} 个节点正常 · ${t.api_accounts || 0} 个 API 账号`;
+  renderAggregate(data);
+  renderTopology(data);
+  for (const p of data.providers || []) {
+    fillProviderSummary(p);
+    for (const m of p.models) {
+      const panel = document.querySelector(`[data-metrics="${m.scope}"]`);
+      if (panel) {
+        // Model objects nest their numbers under .metrics; leaf rows are flat.
+        const cells = p.id === "nim" ? nimCells(m.metrics || {}, "model")
+                                     : pgCells(m.metrics || {}, "model");
+        lastCells[m.scope] = cells;
+        if (panel.classList.contains("is-collapsed")) {
+          if (panel.dataset.cellKey !== "collapsed") {
+            panel.innerHTML = cells.map(cellHTML).join("");
+            panel.dataset.cellKey = "collapsed";
+          }
+          const items = panel.querySelectorAll(":scope > div");
+          cells.forEach((c, i) => {
+            const item = items[i];
+            if (!item) return;
+            item.querySelector("strong").textContent = c.value;
+            item.querySelector(":scope > span:not(.label):not(.chart-label):not(.chart-legend)").textContent = c.sub || "";
+          });
+        } else {
+          drawCells(panel, cells);
+        }
+      }
+      fillAccountsTable(m);
+    }
+  }
+}
+
+// -- interactions ----------------------------------------------------------
+function toggleAggregate() {
+  state.openTrends = !state.openTrends;
+  const btn = document.getElementById("aggregate-toggle");
+  const panel = document.getElementById("aggregate-trends");
+  panel.hidden = !state.openTrends;
+  btn.setAttribute("aria-expanded", String(state.openTrends));
+  btn.textContent = state.openTrends ? "收起指标 ▴" : "展开指标 ▾";
+  if (state.openTrends && DATA) renderAggregate(DATA);
+}
+function toggleProvider(id) {
+  const article = document.querySelector(`[data-provider="${id}"]`);
+  const btn = article.querySelector("[data-provider-toggle]");
+  const collapsed = article.classList.toggle("is-collapsed");
+  if (collapsed) state.collapsedProviders.add(id);
+  else state.collapsedProviders.delete(id);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.textContent = collapsed ? "展开 provider ▸" : "收起 provider ▴";
+}
+function toggleModelMetrics(scope) {
+  const panel = document.querySelector(`[data-metrics="${scope}"]`);
+  if (!panel) return;
+  const open = !panel.classList.toggle("is-collapsed");
+  const btn = document.querySelector(`[data-metrics-toggle="${scope}"]`);
+  if (open) state.openModelMetrics.add(scope);
+  else state.openModelMetrics.delete(scope);
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = open ? "收起指标 ▴" : "展开指标 ▾";
+  if (open) {
+    panel.dataset.cellKey = "";
+    if (lastCells[scope]) drawCells(panel, lastCells[scope]);
+  }
+}
+function toggleAccounts(scope) {
+  const body = document.querySelector(`[data-accounts-body="${scope}"]`);
+  if (!body) return;
+  const collapsed = body.hidden = !body.hidden;
+  if (collapsed) state.collapsedAccounts.add(scope);
+  else state.collapsedAccounts.delete(scope);
+  const btn = document.querySelector(`[data-accounts-toggle="${scope}"]`);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.textContent = collapsed ? "展开列表 ▸" : "收起列表 ▾";
+}
+function toggleLeaf(scope) {
+  if (state.openLeaf.has(scope)) state.openLeaf.delete(scope);
+  else state.openLeaf.add(scope);
+  if (DATA) update(DATA);
+}
+document.addEventListener("click", event => {
+  const el = event.target;
+  if (!(el instanceof Element)) return;
+  if (el.closest("#aggregate-toggle")) return toggleAggregate();
+  const pt = el.closest("[data-provider-toggle]");
+  if (pt) return toggleProvider(pt.dataset.providerToggle);
+  const mt = el.closest("[data-metrics-toggle]");
+  if (mt) return toggleModelMetrics(mt.dataset.metricsToggle);
+  const at = el.closest("[data-accounts-toggle]");
+  if (at) return toggleAccounts(at.dataset.accountsToggle);
+  const row = el.closest("tr.account-row[data-leaf-scope]");
+  if (row && !el.closest("a")) return toggleLeaf(row.dataset.leafScope);
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("tr.account-row[data-leaf-scope]");
+  if (row) { event.preventDefault(); toggleLeaf(row.dataset.leafScope); }
+});
+
+// -- main loop -------------------------------------------------------------
+async function tick() {
+  let data;
+  try { data = await (await fetch("/api/stats")).json(); }
+  catch {
+    document.getElementById("totals").textContent = "读取失败，请检查看板服务";
+    return;
+  }
+  DATA = data;
+  try { update(data); }
+  catch (err) { console.error("render failed", err); }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

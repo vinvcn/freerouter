@@ -1,0 +1,239 @@
+{
+  "commit": "2a2dcf7",
+  "models": [
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-malaysia01",
+    "kimi-k3.1-pro-ph01",
+    "kimi-k3.1-pro-thailand01",
+    "kimi-k3.1-pro-vietnam01",
+    "z-ai/glm-5.3-flash",
+    "z-ai/glm-5.3-flash@account-1",
+    "z-ai/glm-5.3-flash@account-2",
+    "z-ai/glm-5.3-flash@account-3",
+    "z-ai/glm-5.3-flash@account-4",
+    "z-ai/glm-5.3-flash@account-5",
+    "z-ai/glm-5.3-flash@account-6",
+    "z-ai/glm-5.3-flash@account-7"
+  ],
+  "glm_auto": {
+    "status": 200,
+    "stream": false,
+    "content": "验收成功",
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 17,
+      "completion_tokens": 98,
+      "total_tokens": 115,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 95
+      }
+    },
+    "error": null,
+    "seconds": 129.32
+  },
+  "auto_account_deltas": {
+    "account-1": {
+      "requests": 1,
+      "routes": 1,
+      "sticky": 0
+    }
+  },
+  "glm_same_session": {
+    "status": 200,
+    "stream": false,
+    "content": "验收成功",
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 17,
+      "completion_tokens": 129,
+      "total_tokens": 146,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 125
+      }
+    },
+    "error": null,
+    "seconds": 99.43
+  },
+  "same_session_deltas": {
+    "account-1": {
+      "requests": 1,
+      "routes": 0,
+      "sticky": 1
+    }
+  },
+  "glm_pinned_account_2": {
+    "status": 200,
+    "stream": false,
+    "content": "验收成功",
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 17,
+      "completion_tokens": 93,
+      "total_tokens": 110,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 90
+      }
+    },
+    "error": null,
+    "seconds": 89.94
+  },
+  "pinned_account_deltas": {
+    "account-2": {
+      "requests": 1,
+      "routes": 0,
+      "sticky": 0
+    }
+  },
+  "unknown_model": {
+    "status": 404,
+    "stream": false,
+    "content": null,
+    "finish_reason": null,
+    "usage": null,
+    "error": {
+      "message": "The model `z-ai/not-a-real-model` does not exist.",
+      "type": "invalid_request_error",
+      "code": "model_not_found"
+    },
+    "seconds": 0.0
+  },
+  "removed_deepseek": {
+    "status": 404,
+    "stream": false,
+    "content": null,
+    "finish_reason": null,
+    "usage": null,
+    "error": {
+      "message": "The model `deepseek-ai/deepseek-v4.1-flash` does not exist.",
+      "type": "invalid_request_error",
+      "code": "model_not_found"
+    },
+    "seconds": 0.0
+  },
+  "stream_account_3": {
+    "status": 200,
+    "stream": true,
+    "content": "验收成功",
+    "usage": null,
+    "event_count": 31,
+    "seconds": 82.67
+  },
+  "final_accounts": {
+    "account-1": {
+      "requests": 4,
+      "errors": 0,
+      "routes": 2,
+      "sticky": 2,
+      "input": 68,
+      "output": 522,
+      "cached": 0
+    },
+    "account-2": {
+      "requests": 2,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 34,
+      "output": 279,
+      "cached": 0
+    },
+    "account-3": {
+      "requests": 2,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 0,
+      "output": 0,
+      "cached": 0
+    },
+    "account-4": {
+      "requests": 0,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 0,
+      "output": 0,
+      "cached": 0
+    },
+    "account-5": {
+      "requests": 0,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 0,
+      "output": 0,
+      "cached": 0
+    },
+    "account-6": {
+      "requests": 0,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 0,
+      "output": 0,
+      "cached": 0
+    },
+    "account-7": {
+      "requests": 0,
+      "errors": 0,
+      "routes": 0,
+      "sticky": 0,
+      "input": 0,
+      "output": 0,
+      "cached": 0
+    }
+  },
+  "health": {
+    "ok": true,
+    "router": "kimi-k3.1-pro-ph01",
+    "instances": [
+      {
+        "name": "kimi-k3.1-pro-malaysia01",
+        "ok": true
+      },
+      {
+        "name": "kimi-k3.1-pro-ph01",
+        "ok": true
+      },
+      {
+        "name": "kimi-k3.1-pro-thailand01",
+        "ok": true
+      },
+      {
+        "name": "kimi-k3.1-pro-vietnam01",
+        "ok": true
+      }
+    ],
+    "instance_count": 4,
+    "nim": {
+      "configured": true,
+      "accounts": 7,
+      "models": [
+        "z-ai/glm-5.3-flash"
+      ],
+      "last_error": null,
+      "last_error_age_s": null
+    },
+    "proxy": "env"
+  },
+  "checks": {
+    "models": true,
+    "glm_auto": true,
+    "least_load_first": true,
+    "same_session_sticky": true,
+    "pinned_no_failover": true,
+    "unknown_model": true,
+    "deepseek_absent": true,
+    "stream": false,
+    "health": true
+  }
+}

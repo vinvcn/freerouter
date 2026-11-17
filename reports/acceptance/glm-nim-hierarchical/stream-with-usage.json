@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "content_type": "text/event-stream; charset=utf-8",
+  "event_count": 38,
+  "has_done": true,
+  "usage": {
+    "prompt_tokens": 17,
+    "completion_tokens": 96,
+    "total_tokens": 113,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 94
+    }
+  },
+  "content": "验收成功",
+  "account_request_deltas": {
+    "account-1": 1
+  }
+}
