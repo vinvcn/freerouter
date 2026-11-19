@@ -47,7 +47,6 @@ class StreamHandle:
         self._expose_reasoning = expose_reasoning
         self._model = model
         self._release = release
-        self._release = release
         self._closed = False
         self.usage: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {}
@@ -66,14 +65,16 @@ class StreamHandle:
                 if not choices:
                     continue
 
-                yield normalize_chunk(
+                normalized = normalize_chunk(
                     chunk,
                     expose_reasoning=self._expose_reasoning,
                 )
+                normalized["model"] = self._model
+                yield normalized
 
             if self._include_usage and self.usage:
                 meta = dict(self.meta)
-                meta.setdefault("model", self._model)
+                meta["model"] = self._model
                 yield make_usage_chunk(meta, self.usage)
         finally:
             await self.close()
@@ -116,13 +117,14 @@ class PlaygroundBackend:
         self.broker = broker
         self.upstream = upstream
         self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
-        self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
         self._freezer: IdleFreezer | None = None
         if cfg.freeze_idle:
             self._freezer = IdleFreezer(
                 broker.cdp,
                 page_url_substr=cfg.page_url_substr,
                 idle_after_s=cfg.idle_freeze_after_s,
+                model=cfg.public_model,
+                keeper_dir=cfg.idle_keeper_dir,
             )
 
     async def models(self) -> list[dict[str, Any]]:
@@ -154,7 +156,10 @@ class PlaygroundBackend:
         include_usage = wants_usage(req)
 
         await self._semaphore.acquire()
+        handle: StreamHandle | None = None
         try:
+            if self._freezer is not None:
+                await self._freezer.begin_request()
             last_error: Exception | None = None
             for attempt in range(4):
                 lease = await self.broker.acquire()
@@ -194,6 +199,9 @@ class PlaygroundBackend:
         except BaseException:
             self._semaphore.release()
             raise
+        finally:
+            if self._freezer is not None and handle is None:
+                await self._freezer.done()
 
     async def complete(self, req: ChatRequest) -> dict[str, Any]:
         handle = await self.open_stream(req)
@@ -208,6 +216,8 @@ class PlaygroundBackend:
         )
 
     async def close(self) -> None:
+        if self._freezer is not None:
+            await self._freezer.close()
         await self.broker.close()
         await self.upstream.close()
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenAI-compatible Playground wrapper for node/model %i
+Requires=nim-ph-chrome@__CHROME_INSTANCE__.service
+After=nim-ph-chrome@__CHROME_INSTANCE__.service
+PartOf=nim-ph-chrome@__CHROME_INSTANCE__.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+EnvironmentFile=/home/pc/.local/share/nim-openai/instances/%i/env
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/bin/sh -c 'timeout 90 sh -c "until [ -s \"$NIM_CDP_WS_FILE\" ]; do sleep 1; done" || { echo "nim-playground@%i: CDP endpoint not written within 90s" >&2; exit 1; }'
+ExecStart=/bin/sh -c 'FREEZE_ARGS=""; if [ "$NIM_FREEZE_IDLE" = "1" ]; then FREEZE_ARGS="--freeze-idle --idle-freeze-after-s $NIM_IDLE_FREEZE_AFTER_S"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port "$NIM_PORT" --max-concurrency 2 --proxy "$NIM_PH_PROXY" --cdp-transport ws --cdp-ws "$(cat "$NIM_CDP_WS_FILE")" --public-model "$NIM_PUBLIC_MODEL" $FREEZE_ARGS'
+StandardOutput=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
+StandardError=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=120
+
+[Install]
+WantedBy=graphical-session.target

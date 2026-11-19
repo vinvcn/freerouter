@@ -79,6 +79,9 @@ async def health_endpoint(request: Request) -> JSONResponse:
         health = dict(await backend.health())
     except Exception as exc:  # noqa: BLE001 - health reports failures
         health = {"ok": False, "error": str(exc)}
+    freezer = getattr(backend, "_freezer", None)
+    if freezer is not None:
+        health["idle_freezer"] = freezer.snapshot()
     health["proxy"] = cfg.proxy or "env"
     status = 200 if health.get("ok") else 503
     return JSONResponse(health, status_code=status)
@@ -144,7 +147,24 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 metrics.record_start(stream=True)
             response = await backend.proxy_chat(body)
             if is_stream:
-                _finish("ok")
+                if isinstance(response, StreamingResponse):
+                    metrics.record_end(stream=False, status="ok", duration_s=time.perf_counter() - started)
+                    original_stream = response.body_iterator
+
+                    async def tracked_stream():
+                        error_text = None
+                        try:
+                            async for chunk in original_stream:
+                                yield chunk
+                        except Exception as exc:
+                            error_text = f"{type(exc).__name__}: {exc}"
+                            raise
+                        finally:
+                            _finish("error" if error_text else "ok", error=error_text)
+
+                    response.body_iterator = tracked_stream()
+                else:
+                    _finish("error", error="upstream stream error")
             else:
                 usage = None
                 raw = getattr(response, "body", None)
@@ -220,7 +240,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
         {
             "name": "nim-openai",
             "backend": cfg.backend,
-            "model": cfg.model if cfg.backend == "playground" else cfg.nim_model,
+            "model": cfg.public_model if cfg.backend == "playground" else cfg.nim_model,
             "endpoints": [
                 "/v1/models",
                 "/v1/chat/completions",
@@ -319,10 +339,16 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
         task: asyncio.Task[None] | None = None
         if freezer is not None:
             task = asyncio.create_task(freezer.watchdog())
-        yield
-        if task is not None:
-            task.cancel()
-        await backend.close()
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            await backend.close()
 
     app = Starlette(
         routes=[

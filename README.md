@@ -1,4 +1,4 @@
-# kimi-k3.1-pro Playground request repro
+# NVIDIA Playground / NIM OpenAI-compatible router
 
 Reverse-engineered the network interaction of
 `https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground` (with **Tools**
@@ -29,7 +29,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="dummy")
 r = client.chat.completions.create(
-    model="kimi-k3.1-pro",
+    model="playground/moonshotai/kimi-k3.1-pro",
     messages=[{"role": "user", "content": "Say OK."}],
 )
 print(r.choices[0].message.content)
@@ -54,7 +54,7 @@ tools = [{"type": "function", "function": {
                    "required": ["city"]},
 }}]
 r = client.chat.completions.create(
-    model="kimi-k3.1-pro",
+    model="playground/moonshotai/kimi-k3.1-pro",
     messages=[{"role": "user", "content": "Check Paris weather."}],
     tools=tools,
     tool_choice="required",
@@ -91,7 +91,7 @@ Register the wrapper as a custom OpenAI-compatible provider in
         "headerTimeout": 600000
       },
       "models": {
-        "kimi-k3.1-pro": {
+        "playground/moonshotai/kimi-k3.1-pro": {
           "name": "Kimi K3.1 Pro (Playground)",
           "capabilities": {
             "tools": true,
@@ -117,13 +117,13 @@ Register the wrapper as a custom OpenAI-compatible provider in
 }
 ```
 
-Pick `nimlocal/kimi-k3.1-pro` in `/models`, or run it directly:
+Pick `nimlocal/playground/moonshotai/kimi-k3.1-pro` in `/models`, or run it directly:
 
 ```bash
-opencode run --model nimlocal/kimi-k3.1-pro "Explain this repo"
+opencode run --model nimlocal/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
 ```
 
-Reasoning variants: `nimlocal/kimi-k3.1-pro#low`, `#medium`, `#high`, `#max`
+Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
 (forwarded as upstream `reasoning_effort`). Config changes reload automatically.
 
 Verified through OpenCode v2.2.5 on 2026-11-07 against the live Playground:
@@ -191,9 +191,10 @@ It launches a separate Chrome with:
 - `--remote-debugging-port=9333`
 - `--proxy-server=http://127.0.0.1:17897`
 
-The one tab is labeled `PH-TOKEN · kimi-k3.1-pro Playground · egress
-🇵🇭 PH01`. `start` also closes leftover blank tabs and an older
-"PH-CHROME" landing tab created by earlier layouts.
+Tabs are labeled with their public model and node. `NIM_PLAYGROUND_PAGES`
+selects enabled registry models; unverified models stay disabled. `start`
+closes leftover blank tabs and an older "PH-CHROME" landing tab, never a
+matching or other model's active Playground tab.
 
 The browser WebSocket URL is saved to
 `~/.local/share/nim-openai/ph-chrome.ws`. Run `start` before starting the
@@ -231,9 +232,10 @@ the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
 ### systemd user units (multi-instance, autostart on graphical login)
 
-Each instance = one model + one proxy node, with its own headed Chrome
-(profile, CDP port, tab label), wrapper port, Clash listener, and runtime
-directory `~/.local/share/nim-openai/instances/<name>/`.
+Each node = one headed Chrome (profile, CDP port, tab labels), one Clash
+listener, and up to three independent model wrappers. Runtime directories
+are under `~/.local/share/nim-openai/instances/<name>/`. Retained Kimi
+directories own the Chrome process; new `node__model` wrappers share it.
 
 Template units live in `systemd/` (source of truth) and are installed to
 `~/.config/systemd/user/` by `scripts/nim-systemd.sh`. Per-instance config
@@ -249,9 +251,42 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_TAB_LABEL` | Playground tab title |
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
 | `NIM_FREEZE_IDLE` | `1` = freeze the Playground tab when idle (default `0`) |
-| `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing (default `120`) |
+| `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing (default `120`; production `300`) |
+| `NIM_IDLE_KEEPER_DIR` | per-model keeper lease directory (default `~/.local/share/nim-openai/idle-keeper`) |
+| `NIM_PUBLIC_MODEL` | explicit public id for a new `node__model` wrapper |
+| `NIM_CHROME_INSTANCE` | retained Kimi instance that owns the shared Chrome |
+| `NIM_CDP_WS_FILE` | shared Chrome's CDP WebSocket file |
+| `NIM_PLAYGROUND_PAGES` | optional comma-separated enabled public model ids for the launcher |
 
-Current instances:
+### Public model names and multi-model topology
+
+Names use `<provider>/<release>/<model-name>`, with provider `playground` or
+`nim`. Append `@ph01`, `@vietnam01`, `@thailand01`, or `@malaysia01` to pin a
+Playground node; append `@account-N` to pin an official NIM account. No legacy
+model aliases or cross-model/provider failover are retained.
+
+| Public model | Status | Wrapper ports (PH / VN / MY / TH) |
+|---|---|---|
+| `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
+| `playground/z-ai/glm-5-3-flash` | disabled pending page/CAPTCHA verification | 7901 / 7902 / 7903 / 7904 |
+| `playground/stepfun-ai/step-5-preview` | disabled pending page/CAPTCHA verification | 7911 / 7912 / 7913 / 7914 |
+| `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
+
+The Step endpoint and function id were discovered from its page's public
+`/v2/endpoints/qc69jvmznzxy/step-5-preview/spec` response and are recorded in
+`nim_openai/models.py`. On 2026-11-19, a fresh `ph01` tab briefly loaded a
+widget once, but subsequent Step and GLM pages hydrated to an empty document
+with script resource timings at zero alongside AWS WAF traffic. No token was
+minted and no upstream request was made; both models therefore remain disabled
+until widget, token, endpoint and minimal-request verification all pass.
+
+Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
+`NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
+its own CDP connection, TokenBroker and two-request semaphore. A loaded model
+set is 4 nodes × 3 models × 2 = 24 in-flight slots; beyond that, requests queue
+inside wrappers rather than immediately returning 503.
+
+Current Chrome-owning instances:
 
 | Instance | Wrapper | Chrome CDP | Proxy listener |
 |---|---:|---:|---|
@@ -263,7 +298,8 @@ Current instances:
 | Unit | Type | Role |
 |---|---|---|
 | `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
-| `nim-openai@<name>.service` | `simple` | Starts the wrapper once this instance's WS file exists. `Restart=on-failure`. |
+| `nim-openai@<name>.service` | `simple` | Starts the retained Kimi wrapper once its WS file exists. `Restart=on-failure`. |
+| `nim-playground@<escaped-node__model>.service` | `simple` | Starts an additional model wrapper against the same node Chrome; repo template uses a placeholder that the install script replaces from `NIM_CHROME_INSTANCE`. |
 
 Both are enabled under `graphical-session.target.wants`, so the stack starts
 after **graphical login** (Chrome is headed; this is not headless boot
@@ -345,36 +381,35 @@ Latency varies with backend scheduling; one non-stream run took 15.8s.
 ### Unified gateway — one endpoint, model picks the node
 
 `nim-router.service` runs a thin OpenAI-compatible gateway on
-`127.0.0.1:8011` (`nim_openai --backend router`). It is a **pure
-proxy**: it selects a wrapper by the request's `model` string, forwards
-the body unchanged (including base64 image data URLs and tools), and
-streams SSE back verbatim. Metrics stay per-wrapper — the dashboard
-still polls the wrappers directly, nothing is counted twice.
+`127.0.0.1:8011` (`nim_openai --backend router`). It selects a wrapper in
+the request model's own group and rewrites only the model field between
+public and upstream ids. Metrics stay per-wrapper — the dashboard still
+polls the wrappers directly, nothing is counted twice. New models are scoped
+to text chat, streaming, health and usage until further validation.
 
 ```bash
 curl http://127.0.0.1:8011/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"kimi-k3.1-pro-ph01","messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"playground/moonshotai/kimi-k3.1-pro@ph01","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-- **Model = instance name.** `kimi-k3.1-pro-ph01` → wrapper on port
-  8000, `…-vietnam01` → 8001, `…-malaysia01` → 8002,
-  `…-thailand01` → 8003. Model names are **not rewritten** in the
-  forwarded request.
-- **Default model** `kimi-k3.1-pro` uses short-lived sticky routing across
+- **Pinned model.** `<public-model>@ph01` → wrapper on port
+  8000, `@vietnam01` → 8001, `@malaysia01` → 8002,
+  `@thailand01` → 8003. Equivalent 79XX assignments apply to future models.
+- **Default model** `playground/moonshotai/kimi-k3.1-pro` uses short-lived sticky routing across
   all healthy configured wrappers. The initial system/user context and tools
   form a SHA-256 session key; the router stores only that hash and a node name.
   Repeated turns prefer the same node for prefix-cache locality, while a full
   node (2 local in-flight requests) spills to the least-loaded free node.
   Affinity expires after 5 minutes, so frozen/idle nodes lose old stickiness
   naturally; no keepalive or special frozen health check is needed.
-  `--router-default` / `NIM_ROUTER_DEFAULT` remains the fallback when the
-  generic route cannot be resolved. `NIM_ROUTER_AFFINITY_TTL_S` changes the
+  `NIM_ROUTER_AFFINITY_TTL_S` changes the
   affinity expiry (default 300 s, aligned with idle page freezing).
   `{"error":{"code":"model_not_found", …}}`. No implicit failover to
   another country.
-- `GET /v1/models` lists every discovered instance (owned_by = node
-  label); `GET /health` returns each wrapper's health.
+- `GET /v1/models` lists enabled model groups and `@node` aliases;
+  `GET /health` returns each wrapper's health. Unknown names return
+  `model_not_found`; a registered model without wrappers returns `no_instances`.
 - Discovery: scans `~/.local/share/nim-openai/instances/*/env` at start
   and every 15 s (lazy, on request), so adding an instance needs no
   router restart. Instance directory: `NIM_ROUTER_INSTANCES_DIR` /
@@ -454,8 +489,22 @@ Each Playground tab runs hCaptcha + React JS continuously (~45–57% CPU in
 the renderer + ~18% in the GPU process, even with no traffic). With
 `NIM_FREEZE_IDLE=1` in an instance's env, the wrapper freezes its tab via
 CDP `Page.setWebLifecycleState {frozen}` after `NIM_IDLE_FREEZE_AFTER_S`
-(default 120s) without requests, and activates it again just before
-minting the next captcha token.
+(default 120s; production 300s) without requests, and activates it again just
+before minting the next captcha token.
+
+A per-model lease prevents every page of one model from freezing. One wrapper
+is elected keeper globally, heartbeats every 5s and remains active; other
+wrappers freeze when idle. A lease older than 15s can be replaced by another
+wrapper, which immediately wakes its page. Keepers participate in normal
+routing with no reserved capacity, and single-instance models remain active.
+`/health` reports `idle_freezer.state`, `is_keeper`, heartbeat age, takeover
+count and last transition age. Coordination and lifecycle operations are
+best-effort and never block the request-path wakeup.
+
+Verified live on 2026-11-19: after 300s, ph01 was the sole active keeper while
+idle Vietnam/Thailand pages were frozen (recent real traffic kept Malaysia
+active). Stopping ph01 led Thailand to acquire the keeper lease and activate;
+restarting ph01 did not steal it back.
 
 Measured (15s `/proc/stat` sampling): idle tab renderer drops from
 ~45–57% to **~0%**; the first request after a freeze wakes the page

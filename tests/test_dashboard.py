@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+from collections import deque
 import threading
 import time
 import urllib.error
@@ -197,7 +198,7 @@ def test_router_history_tracks_rates_and_deltas(dash) -> None:
     dash.router_state["routing"] = {"overflow_routes": 3}
     stats = dash.api_stats()
     assert stats["router_history"] == [
-        [10.0, 2, None, 1],
+        [10.0, 2, None, 0],
         [11.0, 2, 75.0, 2],
         [12.0, 0, None, 0],
     ]
@@ -215,6 +216,20 @@ def test_router_history_ignores_missing_data_and_counter_reset(dash) -> None:
     }, 2.0)
     assert dash.router_history[0][1:] == [None, None, None]
     assert dash.router_history[1][1:] == [1, None, 0]
+
+    dash.record_router_sample({
+        "inflight": {"alpha": 1}, "prompt_tokens_total": 100,
+        "cached_tokens_total": 50, "overflow_routes": 7,
+    }, 3.0)
+    dash.record_router_sample({
+        "inflight": {"alpha": 1}, "prompt_tokens_total": 100,
+        "cached_tokens_total": 50, "overflow_routes": 2,
+    }, 4.0)
+    dash.record_router_sample({
+        "inflight": {"alpha": 1}, "prompt_tokens_total": 100,
+        "cached_tokens_total": 50, "overflow_routes": 3,
+    }, 5.0)
+    assert [dash.router_history[i][-1] for i in (2, 3, 4)] == [7, 0, 1]
 
 
 def test_scope_live_windows_cache_and_reset(dash) -> None:
@@ -281,7 +296,7 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     now = time.time()
     dash.state["alpha"] = fake_entry("alpha")
     models_state = {
-        "z-ai/glm-5.3-flash": {
+        "nim/z-ai/glm-5.3-flash": {
             "inflight": 2, "routes_total": 3, "sticky_routes": 1,
             "accounts": {
                 "account-1": {
@@ -300,7 +315,7 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
                 },
             },
         },
-        "deepseek-ai/deepseek-v4.1-flash": {
+        "nim/deepseek-ai/deepseek-v4.1-flash": {
             "inflight": 0, "routes_total": 0, "sticky_routes": 0, "accounts": {},
         },
     }
@@ -310,18 +325,19 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
         "routes_total": 5,
         "nim": {
             "configured": True, "accounts": 2,
-            "models": ["z-ai/glm-5.3-flash"],
+            "models": ["nim/z-ai/glm-5.3-flash"],
             "routes_total": 3, "sticky_routes": 1,
             "models_state": models_state,
         },
     }
+    dash.record_router_sample(dash.router_state["routing"], now)
     for i in range(3):
         ts = now - 2 + i
-        dash.record_scope_sample("nim|z-ai/glm-5.3-flash|account-1", ts, {
+        dash.record_scope_sample("nim|nim/z-ai/glm-5.3-flash|account-1", ts, {
             "prompt_tokens": 100 + 10 * i, "completion_tokens": 50 + 5 * i,
             "cached_tokens": 20 + 4 * i, "requests": 2 + i, "errors": 0,
         }, 1)
-        dash.record_scope_sample("nim|z-ai/glm-5.3-flash|account-2", ts, {
+        dash.record_scope_sample("nim|nim/z-ai/glm-5.3-flash|account-2", ts, {
             "prompt_tokens": 60, "completion_tokens": 30, "cached_tokens": 0,
             "requests": 1 + i, "errors": 1 if i == 2 else 0,
         }, 1)
@@ -335,10 +351,10 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     nim = providers["nim"]
     assert nim["configured"] is True and nim["accounts"] == 2
     glm = nim["models"][0]
-    assert glm["id"] == "z-ai/glm-5.3-flash"
+    assert glm["id"] == "nim/z-ai/glm-5.3-flash"
     assert [leaf["id"] for leaf in glm["leaves"]] == ["account-1", "account-2"]
     assert glm["metrics"]["inflight"] == 2
-    # 24h = summed deltas only (baselines contribute zero)
+    # Deltas exclude baselines; compatibility names follow the selected window.
     assert glm["metrics"]["requests_24h"] == 4  # 2 + 2
     assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
     assert glm["metrics"]["errors_24h"] == 1
@@ -346,9 +362,100 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     pg = providers["playground"]
     assert pg["models"][0]["leaves"][0]["id"] == "alpha"
     assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
-    assert stats["metrics"]["overflow_routes"] == 3
+    assert stats["metrics"]["overflow_routes"] == 0  # baseline is not a delta
     assert stats["totals"]["api_accounts"] == 2
     assert "nim" in stats["router"]
+
+
+def test_window_options_and_empty_window(dash) -> None:
+    assert list(dash.WINDOW_OPTIONS) == [
+        1, 10, 60, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800,
+    ]
+    assert dash.DEFAULT_WINDOW_S == 300
+    assert dash.chart_bucket_s(172800) == 1800
+    empty = dash.scope_window(["missing"], 1000.0, 172800)
+    assert empty["tps_window"] is None
+    assert empty["requests_window"] == 0
+    assert all(not points for points in empty["series"].values())
+
+
+def test_scope_window_minutes_gauges_and_point_limit(dash) -> None:
+    now = 2_000_000.0
+    minute = int(now // 60) * 60
+    dash._scope_started["a"] = now - 172800
+    dash._scope_minutes["a"] = deque(maxlen=dash.MINUTE_HISTORY_LEN)
+    dash._scope_minutes["a"].extend(
+        [minute - 172800 + i * 60, 7, 2, 3, 1, 1, 0]
+        for i in range(2881)
+    )
+    dash._scope_rows["a"] = deque([[now, 0, 0, 0, 0, 0, 5]])
+    result = dash.scope_window("a", now, 172800)
+    assert result["tokens_window"] == {"input": 5762, "output": 8643, "cached": 2881}
+    assert result["requests_window"] == 2881
+    assert result["cache_rate"] == 0.5
+    assert result["tps_window"] == 0.05
+    assert result["inflight"] == 5  # real-time gauge, not a sum of minute gauges
+    assert result["series"]["active"][-1][1] == 7
+    assert all(len(points) <= dash.MAX_CHART_POINTS
+               for points in result["series"].values())
+    # The intersecting edge minute stays whole: no partial-window invention.
+    assert result["series"]["tokens_hourly"][0][1:] == [62, 93]
+
+
+def test_scope_window_cache_source_and_gauge_aggregation(dash) -> None:
+    now = 7200.0
+    dash._scope_started.update({"node": now - 3600, "router": now - 3600})
+    dash._scope_minutes["node"] = deque([[7170, 2, 500, 50, 0, 3, 1]])
+    dash._scope_minutes["router"] = deque([[3600, None, 100, 20, 20, 1, 0]])
+    result = dash.scope_window(["node"], now, 3600, cache_from=["router"])
+    # A dedicated cache source must not inherit the node's 500 input tokens.
+    assert result["cache_rate"] == 0.2
+    assert result["tokens_window"] == {"input": 500, "output": 50, "cached": 0}
+    assert result["series"]["cache"] == [[3600, 20.0]]
+    assert result["inflight"] is None  # stale raw gauges never leak into realtime
+
+    dash._scope_rows["a"] = deque([
+        [now - 1, 10, 20, 5, 1, 0, 1],
+        [now, 10, 20, 5, 1, 0, 3],
+    ])
+    dash._scope_rows["b"] = deque([
+        [now - 1, 10, 20, 5, 1, 0, 2],
+        [now, 10, 20, 5, 1, 0, 4],
+    ])
+    raw = dash.scope_window(["a", "b"], now, 60)
+    assert raw["inflight"] == 7  # newest sample per account, then sum accounts
+    assert raw["series"]["active"][-1][1] == 7
+    assert raw["tokens_window"]["input"] == 80
+
+
+def test_scope_window_counter_reset_and_actual_coverage(dash, monkeypatch) -> None:
+    now = 10_000.0
+    dash.record_scope_sample("reset", now - 1, {
+        "prompt_tokens": 100, "completion_tokens": 50, "cached_tokens": 10,
+        "requests": 10, "errors": 2,
+    }, 1)
+    dash.record_scope_sample("reset", now, {
+        "prompt_tokens": 1, "completion_tokens": 1, "cached_tokens": 0,
+        "requests": 0, "errors": 0,
+    }, 0)
+    result = dash.scope_window("reset", now, 60)
+    assert result["requests_window"] == 0
+    assert result["tokens_window"]["input"] == 0
+    assert result["inflight"] == 0
+    monkeypatch.setattr(dash.time, "time", lambda: now + 100)
+    stats = dash.api_stats(172800)
+    assert stats["window"]["coverage_s"] == 101
+    assert stats["window"]["bucket_s"] == 1800
+    assert dash.api_stats("not-a-window")["window"]["seconds"] == 300
+
+
+def test_overflow_uses_selected_window(dash) -> None:
+    now = 2_000_000.0
+    dash.router_history.extend([[now - 120, 0, None, 2], [now - 1, 0, None, 3]])
+    dash.router_minutes.append([int((now - 7200) // 60) * 60, 0, 4])
+    assert dash._overflow_series(now, 60) == [[now - 1, 3]]
+    dash.router_minutes.append([int((now - 60) // 60) * 60, 0, 3])
+    assert sum(v for _, v in dash._overflow_series(now, 7200)) == 7
 
 
 def test_http_routes(dash) -> None:
@@ -366,10 +473,10 @@ def test_http_routes(dash) -> None:
             assert "http://127.0.0.1:8011/v1" in html
             assert "__ROUTER_V1__" not in html
             assert "model_not_found" in html
-            assert "kimi-k3.1-pro-ph01" in html
+            assert "playground/moonshotai/kimi-k3.1-pro@ph01" in html
             # hierarchical dashboard structure
             assert "aggregate-table" in html
-            assert "z-ai/glm-5.3-flash" in html
+            assert "nim/z-ai/glm-5.3-flash" in html
             assert "@account-2" in html
             assert ".aggregate-trends .metrics { grid-template-columns: repeat(2" in html
             assert ".metrics .trend { display: block; width: 100%; height: 140px;" in html
@@ -385,12 +492,52 @@ def test_http_routes(dash) -> None:
             assert "const {ctx} = prepare(canvas);" in html
             assert "t0 === t1 ? left + plotW / 2" in html
             assert "shortTime(ts, t1 - t0 <= 180)" in html
-            assert "hourly: c.hourly" in html
+            assert "drawStackedBars(cv, lines, opts)" in html
+            assert "const next = base + part.value" in html
+            assert "Math.max(0, r[1] - r[2])" in html
+            assert "堆叠柱状图" in html
+            assert "const cumulative = Boolean(opts.cumulative);" in html
+            assert "right = cumulative ? 52 : 18" in html
+            assert "累计 Tokens（右轴）" in html
+            assert "comboLegend(true)" in html
+            assert "comboLegend(false)" in html
+            assert "ctx.setLineDash([6, 4])" in html
+            assert "ctx.globalAlpha = part.alpha" in html
+            assert "Math.floor(availableW * 0.72)" in html
+            assert "Math.min(28, Math.max(1" in html
+            assert "if (part.value <= 0)" in html
+            assert "累计请求（右轴）" in html
+            assert "running += row.parts.reduce" in html
+            assert 'if (c.chartType === "line") drawLines(cv, lines, opts);' in html
+            assert 'fixedMax: 100, chartType: "line"' in html
+            assert 'currentFmt: fmtInt, chartType: "line"' in html
             assert "const ticks = roundedTicks ? Math.min(4, max) : 4;" in html
             assert "ctx.measureText(label).width" in html
-            assert "nearest = {d, point: p, label: l.name}" in html
-            assert "nearest.label ? `${nearest.label} · ` " in html
+            assert "nearest = {d, bar}" in html
+            assert "part.name ? `${part.name} · ` " in html
             assert "nearest.color.label" not in html
+            # Left navigation follows the live provider/model topology.
+            assert 'aria-label="看板区域导航"' in html
+            assert 'href="#overview"' in html
+            assert 'href="#connection-guide"' in html
+            assert 'id="provider-nav"' in html
+            assert "renderProviderNav(data.providers)" in html
+            assert 'id="${sectionId("provider", p.id)}"' in html
+            assert 'id="${sectionId("model", m.scope)}"' in html
+            assert 'classList.toggle("nav-collapsed", collapsed)' in html
+            assert 'classList.toggle("mobile-open", open)' in html
+            assert "toggleProvider(provider.dataset.provider)" in html
+            # One global selector controls every summary and trend.
+            assert 'id="window-selector" aria-label="统一统计窗口"' in html
+            assert html.count("<option value=") == 12
+            assert '<option value="300" selected>5min</option>' in html
+            assert '<option value="172800">48h</option>' in html
+            assert '<option value="900">' not in html
+            assert "fetch(`/api/stats?window=${selectedWindow}`" in html
+            assert 'localStorage.setItem("nim.statsWindow"' in html
+            assert "requestController.abort()" in html
+            assert "未积累部分不计为零" in html
+            assert "tps_window" in html and "requests_window" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:
@@ -406,6 +553,14 @@ def test_http_routes(dash) -> None:
             assert stats["totals"]["instances"] == 1
             # NIM provider omitted while no API keys are configured
             assert [p["id"] for p in stats["providers"]] == ["playground"]
+
+        # The API honors the same window parameter and falls back safely.
+        with urllib.request.urlopen(base + "/api/stats?window=172800", timeout=5) as resp:
+            assert json.load(resp)["window"]["bucket_s"] == 1800
+        with urllib.request.urlopen(base + "/api/stats?window=900", timeout=5) as resp:
+            assert json.load(resp)["window"]["seconds"] == 300
+        with urllib.request.urlopen(base + "/api/stats?window=invalid", timeout=5) as resp:
+            assert json.load(resp)["window"]["seconds"] == 300
 
         # instance API (found)
         with urllib.request.urlopen(base + "/api/instance/alpha", timeout=5) as resp:

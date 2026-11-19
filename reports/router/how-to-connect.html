@@ -17,18 +17,18 @@
 <h2>1. 选择连接方式</h2>
 <table>
 <tr><th>你想怎么做</th><th>Model 填什么</th><th>会发生什么</th></tr>
-<tr><td>自动选择空闲节点（推荐）</td><td><code>kimi-k3.1-pro</code></td><td>自动分配；同一会话优先复用节点。</td></tr>
-<tr><td>固定使用某个节点</td><td><code>kimi-k3.1-pro-ph01</code></td><td>只走 PH01，不自动转移。</td></tr>
-<tr><td>固定其他节点</td><td><code>kimi-k3.1-pro-vietnam01</code><br><code>kimi-k3.1-pro-malaysia01</code><br><code>kimi-k3.1-pro-thailand01</code></td><td>分别固定到 Vietnam、Malaysia、Thailand。</td></tr>
-<tr><td>官方 API（自动选账号）</td><td><code>z-ai/glm-5.3-flash</code></td><td>走官方 NIM API；在 7 个 API 账号中选最少占用的，并按会话粘连 5 分钟。</td></tr>
-<tr><td>固定 API 账号</td><td><code>z-ai/glm-5.3-flash@account-2</code></td><td>固定到 account-N；账号之间不自动转移，上游错误原样返回。</td></tr>
+<tr><td>自动选择空闲节点（推荐）</td><td><code>playground/moonshotai/kimi-k3.1-pro</code></td><td>自动分配；同一会话优先复用节点。</td></tr>
+<tr><td>固定使用某个节点</td><td><code>playground/moonshotai/kimi-k3.1-pro@ph01</code></td><td>只走 PH01，不自动转移。</td></tr>
+<tr><td>固定其他节点</td><td><code>playground/moonshotai/kimi-k3.1-pro@vietnam01</code><br><code>playground/moonshotai/kimi-k3.1-pro@malaysia01</code><br><code>playground/moonshotai/kimi-k3.1-pro@thailand01</code></td><td>分别固定到 Vietnam、Malaysia、Thailand。</td></tr>
+<tr><td>官方 API（自动选账号）</td><td><code>nim/z-ai/glm-5.3-flash</code></td><td>走官方 NIM API；在 7 个 API 账号中选最少占用的，并按会话粘连 5 分钟。</td></tr>
+<tr><td>固定 API 账号</td><td><code>nim/z-ai/glm-5.3-flash@account-2</code></td><td>固定到 account-N；账号之间不自动转移，上游错误原样返回。</td></tr>
 </table>
 <h2>2. 最简单：用 curl 发一句话</h2>
 <p>把下面整段复制到终端运行：</p>
 <pre><code>curl http://127.0.0.1:8011/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "kimi-k3.1-pro",
+    "model": "playground/moonshotai/kimi-k3.1-pro",
     "messages": [
       {"role": "user", "content": "你好，请回复：连接成功"}
     ]
@@ -44,20 +44,20 @@ client = OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="kimi-k3.1-pro",
+    model="playground/moonshotai/kimi-k3.1-pro",
     messages=[
         {"role": "user", "content": "你好，请回复：连接成功"}
     ],
 )
 
 print(response.choices[0].message.content)</code></pre>
-<p>固定节点时，只需把 <code>model</code> 改为 <code>kimi-k3.1-pro-ph01</code>。</p>
+<p>固定节点时，只需把 <code>model</code> 改为 <code>playground/moonshotai/kimi-k3.1-pro@ph01</code>。</p>
 <h2>4. 使用流式输出</h2>
 <p>请求中加入 <code>"stream": true</code>，接口会返回 SSE 流，直到 <code>[DONE]</code>。</p>
 <pre><code>curl http://127.0.0.1:8011/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "kimi-k3.1-pro",
+    "model": "playground/moonshotai/kimi-k3.1-pro",
     "stream": true,
     "messages": [{"role": "user", "content": "写一句短诗"}]
   }'</code></pre>
@@ -74,7 +74,7 @@ print(response.choices[0].message.content)</code></pre>
         "headerTimeout": 600000
       },
       "models": {
-        "kimi-k3.1-pro": {
+        "playground/moonshotai/kimi-k3.1-pro": {
           "name": "Kimi K3.1 Pro (Auto Router)",
           "capabilities": {
             "tools": true,
@@ -92,12 +92,12 @@ print(response.choices[0].message.content)</code></pre>
     }
   }
 }</code></pre>
-<p>然后选择 <code>nimlocal/kimi-k3.1-pro</code>，或运行：</p>
-<pre><code>opencode run --model nimlocal/kimi-k3.1-pro "解释这个项目"</code></pre>
+<p>然后选择 <code>nimlocal/playground/moonshotai/kimi-k3.1-pro</code>，或运行：</p>
+<pre><code>opencode run --model nimlocal/playground/moonshotai/kimi-k3.1-pro "解释这个项目"</code></pre>
 <h2>6. 检查是否正常</h2>
 <p><span class="check">看板：</span><a href="http://127.0.0.1:8010/">http://127.0.0.1:8010/</a></p>
 <p><span class="check">模型列表：</span><a href="http://127.0.0.1:8011/v1/models">http://127.0.0.1:8011/v1/models</a></p>
 <p><span class="check">健康状态：</span><a href="http://127.0.0.1:8011/health">http://127.0.0.1:8011/health</a></p>
 <p class="small">注意：这些地址是本机回环地址（127.0.0.1），应在运行该服务的机器上访问；如果服务停止，连接会失败。</p>
-<footer>提示：默认模型自动路由；完整节点名固定路由。每节点最多 2 个并发请求，满载时自动转移。<code>z-ai/glm-5.3-flash</code> 自动选 API 账号（最少占用 + 会话粘连 5 分钟），<code>@account-N</code> 固定账号，账号与节点之间都不自动转移。</footer>
+<footer>提示：默认模型自动路由；@node 固定节点路由。每节点最多 2 个并发请求，满载时自动转移。<code>nim/z-ai/glm-5.3-flash</code> 自动选 API 账号（最少占用 + 会话粘连 5 分钟），<code>@account-N</code> 固定账号，账号与节点之间都不自动转移。</footer>
 </main></body></html>

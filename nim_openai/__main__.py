@@ -7,16 +7,12 @@ import os
 import uvicorn
 
 from .config import (
-    BUILDAPI_URL,
     DEFAULT_MAX_TOKENS,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_SEED,
-    FUNCTION_ID,
-    PAGE_URL,
-    PAGE_URL_SUBSTR,
-    UPSTREAM_MODEL,
     Config,
 )
+from .models import model_by_public_id
 from .server import create_app
 
 
@@ -30,7 +26,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8000)
     r = parser.add_argument_group("router backend")
     r.add_argument("--router-instances-dir", default=os.environ.get("NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"))
-    r.add_argument("--router-default", default="kimi-k3.1-pro-ph01")
+    r.add_argument(
+        "--router-default", default="playground/moonshotai/kimi-k3.1-pro"
+    )
     r.add_argument(
         "--router-affinity-ttl-s",
         type=float,
@@ -47,11 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--cdp-ws", help="Chrome browser WebSocket URL")
     g.add_argument("--harness-socket", help="browser-harness daemon Unix socket")
     g.add_argument("--chrome-profile", help="Chrome profile directory with DevToolsActivePort")
-    g.add_argument("--page-url", default=PAGE_URL)
-    g.add_argument("--page-url-substr", default=PAGE_URL_SUBSTR)
-    g.add_argument("--buildapi-url", default=BUILDAPI_URL)
-    g.add_argument("--function-id", default=FUNCTION_ID)
-    g.add_argument("--model", default=UPSTREAM_MODEL)
+    g.add_argument("--public-model", default=os.environ.get("NIM_PUBLIC_MODEL"))
+    g.add_argument("--page-url")
+    g.add_argument("--page-url-substr")
+    g.add_argument("--buildapi-url")
+    g.add_argument("--function-id")
+    g.add_argument("--model")
     g.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     g.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
     g.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -101,6 +100,17 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    registry_model = (
+        model_by_public_id(args.public_model) if args.public_model else None
+    )
+    if args.backend == "playground" and args.public_model and registry_model is None:
+        raise SystemExit(f"unknown public Playground model: {args.public_model}")
+    if (
+        args.backend == "playground" and registry_model is not None
+        and not registry_model.enabled
+    ):
+        raise SystemExit(f"Playground model is not verified/enabled: {args.public_model}")
+
     cfg = Config(
         backend=args.backend,
         host=args.host,
@@ -109,11 +119,22 @@ def main() -> None:
         cdp_transport=args.cdp_transport,
         harness_socket=args.harness_socket,
         chrome_profile=args.chrome_profile,
-        page_url=args.page_url,
-        page_url_substr=args.page_url_substr,
-        buildapi_url=args.buildapi_url,
-        function_id=args.function_id,
-        model=args.model,
+        public_model=args.public_model or Config.public_model,
+        page_url=args.page_url or (
+            registry_model.page_url if registry_model else Config.page_url
+        ),
+        page_url_substr=args.page_url_substr or (
+            registry_model.page_url_substr if registry_model else Config.page_url_substr
+        ),
+        buildapi_url=args.buildapi_url or (
+            registry_model.buildapi_url if registry_model else Config.buildapi_url
+        ),
+        function_id=args.function_id or (
+            registry_model.function_id if registry_model else Config.function_id
+        ),
+        model=args.model or (
+            registry_model.upstream_model if registry_model else Config.model
+        ),
         default_max_tokens=args.max_tokens,
         default_reasoning_effort=args.reasoning_effort,
         default_seed=args.seed,
@@ -130,6 +151,9 @@ def main() -> None:
         log_level=args.log_level,
         freeze_idle=args.freeze_idle,
         idle_freeze_after_s=args.idle_freeze_after_s,
+        idle_keeper_dir=os.environ.get(
+            "NIM_IDLE_KEEPER_DIR", "~/.local/share/nim-openai/idle-keeper"
+        ),
         router_instances_dir=args.router_instances_dir,
         router_default=args.router_default,
         router_affinity_ttl_s=args.router_affinity_ttl_s,

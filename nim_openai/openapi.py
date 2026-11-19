@@ -491,8 +491,8 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                             "type": "string",
                             "description": (
                                 "Model alias from `GET /v1/models`. The upstream "
-                                "model is selected by the server, so any alias maps "
-                                "to the configured kimi-k3.1-pro checkpoint."
+                                "model is selected by the server from its explicit "
+                                "public Playground model configuration."
                             ),
                             "example": model,
                         },

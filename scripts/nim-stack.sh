@@ -36,7 +36,13 @@ CMD="${ARGS[0]:-}"
 WRAPPER_PAT='[p]ython3 -m nim_openai --backend playground'
 INSTANCE_DIR="$HOME/.local/share/nim-openai/instances/${INSTANCE}"
 LOG_FILE="$INSTANCE_DIR/wrapper.log"
-WS_FILE="$INSTANCE_DIR/ph-chrome.ws"
+if [[ "$INSTANCE" == *"__"* ]]; then
+  NODE_INSTANCE="kimi-k3.1-pro-${INSTANCE%%__*}"
+  WS_FILE="$HOME/.local/share/nim-openai/instances/${NODE_INSTANCE}/ph-chrome.ws"
+else
+  NODE_INSTANCE="$INSTANCE"
+fi
+WS_FILE="$HOME/.local/share/nim-openai/instances/${NODE_INSTANCE}/ph-chrome.ws"
 # Port/proxy come from the instance env file; fall back to main defaults.
 INSTANCE_ENV="$INSTANCE_DIR/env"
 PORT=""
@@ -48,8 +54,12 @@ fi
 PORT="${PORT:-8000}"
 PROXY="${PROXY:-http://127.0.0.1:17897}"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
-CHROME_UNIT="nim-ph-chrome@${INSTANCE}.service"
-WRAPPER_UNIT="nim-openai@${INSTANCE}.service"
+CHROME_UNIT="nim-ph-chrome@${NODE_INSTANCE}.service"
+if [[ "$INSTANCE" == *"__"* ]]; then
+  WRAPPER_UNIT="nim-playground@$(systemd-escape "$INSTANCE").service"
+else
+  WRAPPER_UNIT="nim-openai@${INSTANCE}.service"
+fi
 
 systemd_units_installed() {
   systemctl --user cat "$WRAPPER_UNIT" >/dev/null 2>&1
@@ -163,8 +173,14 @@ list_instances() {
     name=$(basename "$(dirname "$env_file")")
     port=$(grep -E '^NIM_PORT=' "$env_file" | tail -1 | cut -d= -f2-)
     proxy=$(grep -E '^NIM_PH_PROXY=' "$env_file" | tail -1 | cut -d= -f2-)
-    chrome_st=$(systemctl --user is-active "nim-ph-chrome@${name}.service" 2>/dev/null || echo "-")
-    wrapper_st=$(systemctl --user is-active "nim-openai@${name}.service" 2>/dev/null || echo "-")
+    if [[ "$name" == *"__"* ]]; then
+      node_name="kimi-k3.1-pro-${name%%__*}"
+      chrome_st=$(systemctl --user is-active "nim-ph-chrome@${node_name}.service" 2>/dev/null || echo "-")
+      wrapper_st=$(systemctl --user is-active "nim-playground@$(systemd-escape "$name").service" 2>/dev/null || echo "-")
+    else
+      chrome_st=$(systemctl --user is-active "nim-ph-chrome@${name}.service" 2>/dev/null || echo "-")
+      wrapper_st=$(systemctl --user is-active "nim-openai@${name}.service" 2>/dev/null || echo "-")
+    fi
     if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:${port}/health" 2>/dev/null; then
       health="ok"
     else

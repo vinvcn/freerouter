@@ -20,7 +20,7 @@ CFG = Config()
 
 def request(**overrides):
     base = {
-        "model": "kimi-k3.1-pro",
+        "model": "playground/moonshotai/kimi-k3.1-pro",
         "messages": [{"role": "user", "content": "hi"}],
     }
     base.update(overrides)

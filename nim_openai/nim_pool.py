@@ -29,9 +29,12 @@ from .errors import OpenAIError
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
 # 2026-11-16 and was dropped by decision; add replacements here.
-NIM_MODELS: tuple[str, ...] = ("z-ai/glm-5.3-flash",)
+NIM_MODELS: tuple[str, ...] = ("nim/z-ai/glm-5.3-flash",)
+NIM_UPSTREAM_MODELS: dict[str, str] = {
+    "nim/z-ai/glm-5.3-flash": "z-ai/glm-5.3-flash",
+}
 NIM_MODEL_LABELS: dict[str, str] = {
-    "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
+    "nim/z-ai/glm-5.3-flash": "GLM 5.3 Flash",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
 
@@ -244,13 +247,20 @@ class NimKeyPool:
 
     # -- forwarding ------------------------------------------------------
 
+    @staticmethod
+    def _restore_model(result: Any, public_model: str) -> Any:
+        if isinstance(result, dict) and "model" in result:
+            result = dict(result)
+            result["model"] = public_model
+        return result
+
     async def forward(
         self, body: dict[str, Any], base: str, pinned: int | None
     ) -> JSONResponse | StreamingResponse:
         """Send one chat-completions body upstream with the account key.
 
-        The ``model`` field is rewritten to the canonical NIM id (this is
-        all a pinned alias changes); everything else passes through.
+        The public provider prefix is stripped for the canonical upstream
+        model; responses restore the caller's public model name.
         """
         if pinned is None:
             index = await self._auto_select(base, self._session(body))
@@ -258,8 +268,9 @@ class NimKeyPool:
             index = pinned
         leaf = self._leaf(base, index)
         leaf.inflight += 1
+        public_model = str(body.get("model") or base)
         payload = dict(body)
-        payload["model"] = base
+        payload["model"] = NIM_UPSTREAM_MODELS[base]
         headers = {"authorization": f"Bearer {self.keys[index]}"}
         client = self._get_client()
         if payload.get("stream"):
@@ -295,11 +306,16 @@ class NimKeyPool:
                     ok=False,
                     error=self._error_text(result, status),
                 )
-                return JSONResponse(result, status_code=status)
+                return JSONResponse(
+                    self._restore_model(result, public_model), status_code=status
+                )
 
             async def stream():
                 try:
                     async for chunk in upstream.aiter_bytes():
+                        from .router import _restore_stream_model
+
+                        chunk = _restore_stream_model(chunk, public_model)
                         self._observe_sse(base, index, chunk)
                         yield chunk
                 finally:
@@ -326,7 +342,10 @@ class NimKeyPool:
                 ok=ok,
                 error=None if ok else self._error_text(result, response.status_code),
             )
-            return JSONResponse(result, status_code=response.status_code)
+            return JSONResponse(
+                self._restore_model(result, public_model),
+                status_code=response.status_code,
+            )
         except Exception as exc:  # noqa: BLE001 - count then re-raise
             self._record_end(base, index, ok=False, error=repr(exc)[:300])
             raise

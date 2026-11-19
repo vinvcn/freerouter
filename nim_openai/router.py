@@ -1,7 +1,7 @@
-"""Route public model names to existing local wrappers.
+"""Route public model names to local Playground wrappers or NIM accounts.
 
-Each wrapper keeps its own browser, hCaptcha broker, proxy and metrics.
-The router forwards requests and never fails over to another country.
+Selection and affinity are scoped by model. There is never cross-model or
+cross-provider failover; ``@node`` and ``@account-N`` only pin a target.
 """
 
 from __future__ import annotations
@@ -19,11 +19,32 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
+from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
+
+log = logging.getLogger(__name__)
+
+
+def _read_env(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return env
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key.strip()] = value
+    return env
 
 
 def discover_instances(directory: str) -> dict[str, dict[str, str]]:
-    """Map each instance's public model name to its loopback wrapper URL."""
+    """Map instance ids to loopback URLs and explicit model/node metadata."""
     root = Path(directory).expanduser()
     result: dict[str, dict[str, str]] = {}
     try:
@@ -31,32 +52,20 @@ def discover_instances(directory: str) -> dict[str, dict[str, str]]:
     except OSError:
         return result
     for name in names:
-        env_path = root / name / "env"
-        if not env_path.is_file():
-            continue
-        env: dict[str, str] = {}
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            env[key.strip()] = value
+        env = _read_env(root / name / "env")
         if "NIM_PORT" not in env:
             continue
-        result[env.get("NIM_INSTANCE", name)] = {
+        instance = env.get("NIM_INSTANCE", name)
+        model = model_for_instance(instance)
+        result[instance] = {
             "port": env.get("NIM_PORT", ""),
             "proxy": env.get("NIM_PH_PROXY", ""),
             "node": env.get("NIM_NODE_LABEL", "?"),
+            "node_id": node_id(instance, model) if model else instance,
+            "model": env.get("NIM_PUBLIC_MODEL") or (model.public_id if model else ""),
             "url": f"http://127.0.0.1:{env.get('NIM_PORT', '')}",
         }
     return result
-
-
-GENERIC_MODEL = "kimi-k3.1-pro"
-log = logging.getLogger(__name__)
 
 
 def session_key(body: dict[str, Any]) -> str:
@@ -75,13 +84,42 @@ def session_key(body: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-class RouterBackend:
-    """Forward each request to the wrapper named by the model string.
+def _not_found(model: str) -> OpenAIError:
+    return OpenAIError(
+        f"The model `{model}` does not exist.",
+        status_code=404,
+        error_type="invalid_request_error",
+        code="model_not_found",
+    )
 
-    Routing is explicit: an unknown name raises the OpenAI-style
-    ``model_not_found`` error and a failing wrapper never fails over to
-    another country.
-    """
+
+def _restore_stream_model(chunk: bytes, model: str) -> bytes:
+    """Rewrite JSON ``data:`` lines; pass incomplete/non-JSON data through."""
+    lines = chunk.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped.startswith(b"data:"):
+            continue
+        payload = stripped[5:].strip()
+        if not payload or payload == b"[DONE]":
+            continue
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or "model" not in data:
+            continue
+        data["model"] = model
+        prefix = line[: len(line) - len(stripped)] + b"data: "
+        newline = b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
+        lines[index] = prefix + json.dumps(
+            data, ensure_ascii=False, separators=(",", ":")
+        ).encode() + newline
+    return b"".join(lines)
+
+
+class RouterBackend:
+    """Forward each request within its explicit model's instance group."""
 
     def __init__(self, cfg: Any) -> None:
         self.cfg = cfg
@@ -90,10 +128,10 @@ class RouterBackend:
         self._client: httpx.AsyncClient | None = None
         self._refresh_lock = asyncio.Lock()
         self._route_lock = asyncio.Lock()
-        self._last_scan = 0.0
-        self._affinity: dict[str, tuple[str, float]] = {}
-        self._inflight = {name: 0 for name in self.instances}
-        self._next = 0
+        self._last_scan = time.time() - 15
+        self._affinity: dict[tuple[str, str], tuple[str, float]] = {}
+        self._inflight: dict[str, int] = {}
+        self._next: dict[str, int] = {}
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
@@ -102,19 +140,12 @@ class RouterBackend:
         keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
         self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
         if self.nim_pool.keys:
-            # Count only: key values never reach the logs.
-            log.info(
-                "NIM API pool: %d accounts from %s",
-                len(self.nim_pool.keys),
-                keys_file,
-            )
+            log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), keys_file)
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 trust_env=False,
-                # A wrapper can take tens of seconds to mint a captcha and
-                # stream a long answer; never let an httpx default cut that.
                 timeout=httpx.Timeout(
                     timeout=self.cfg.read_timeout,
                     connect=self.cfg.connect_timeout,
@@ -123,24 +154,39 @@ class RouterBackend:
             )
         return self._client
 
+    def _pinned_route(self, model: str) -> tuple[str, dict[str, str]] | None:
+        public_id, separator, pin = model.partition("@")
+        if not separator:
+            return None
+        for name, entry in self.instances.items():
+            if entry["model"] == public_id and entry["node_id"] == pin:
+                return name, entry
+        raise _not_found(model)
+
     def _route(self, model: str) -> tuple[str, dict[str, str]]:
-        name = self.cfg.router_default if model == "kimi-k3.1-pro" else model
-        entry = self.instances.get(name)
-        if entry is None:
-            raise OpenAIError(
-                f"The model `{model}` does not exist.",
-                status_code=404,
-                error_type="invalid_request_error",
-                code="model_not_found",
-            )
-        return name, entry
+        pinned = self._pinned_route(model)
+        if pinned is not None:
+            return pinned
+        if "@" in model:
+            raise _not_found(model)
+        candidates = [
+            (name, entry)
+            for name, entry in self.instances.items()
+            if entry["model"] == model
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+        raise _not_found(model)
 
     async def _select(self, body: dict[str, Any]) -> tuple[str, dict[str, str]]:
-        """Reuse a live affinity slot; otherwise choose the least-loaded node."""
+        """Reuse a same-model affinity slot; otherwise least-loaded node."""
         await self.refresh()
         model = str(body.get("model") or "")
-        if model != GENERIC_MODEL:
-            return self._route(model)
+        pinned = self._pinned_route(model)
+        if pinned is not None:
+            return pinned
+        if "@" in model:
+            raise _not_found(model)
         async with self._route_lock:
             now = time.monotonic()
             self._affinity = {
@@ -148,17 +194,22 @@ class RouterBackend:
                 for key, (name, seen) in self._affinity.items()
                 if name in self.instances and now - seen < self.cfg.router_affinity_ttl_s
             }
-            candidates = sorted(self.instances)
+            candidates = sorted(
+                name for name, entry in self.instances.items()
+                if entry["model"] == model
+            )
             if not candidates:
-                raise OpenAIError(
-                    "No local Playground instances are available.",
-                    status_code=503,
-                    error_type="server_error",
-                    code="no_instances",
-                )
-            key = session_key(body)
+                if model_by_public_id(model) is not None:
+                    raise OpenAIError(
+                        f"No local instances are available for `{model}`.",
+                        status_code=503,
+                        error_type="server_error",
+                        code="no_instances",
+                    )
+                raise _not_found(model)
+            key = (model, session_key(body))
             sticky = self._affinity.get(key, (None, 0.0))[0]
-            if sticky in self.instances and self._inflight.get(sticky, 0) < 2:
+            if sticky in candidates and self._inflight.get(sticky, 0) < 2:
                 chosen = sticky
                 self._sticky_routes += 1
             else:
@@ -166,18 +217,17 @@ class RouterBackend:
                 if free:
                     chosen = min(free, key=lambda n: (self._inflight.get(n, 0), n))
                 else:
-                    chosen = candidates[self._next % len(candidates)]
-                    self._next += 1
-                if sticky in self.instances and self._inflight.get(sticky, 0) >= 2:
+                    index = self._next.get(model, 0)
+                    chosen = candidates[index % len(candidates)]
+                    self._next[model] = index + 1
+                if sticky in candidates and self._inflight.get(sticky, 0) >= 2:
                     self._overflow_routes += 1
             self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
             self._affinity[key] = (chosen, now)
             self._routes_total += 1
             log.info(
                 "route model=%s instance=%s inflight=%d",
-                model,
-                chosen,
-                self._inflight[chosen],
+                model, chosen, self._inflight[chosen],
             )
             return chosen, self.instances[chosen]
 
@@ -190,7 +240,6 @@ class RouterBackend:
         self._cached_tokens_total += int(details.get("cached_tokens") or 0)
 
     def _observe_sse(self, chunk: bytes) -> None:
-        # Wrapper usage events are complete JSON SSE events. Ignore split chunks.
         for block in chunk.split(b"\n\n"):
             if not block.startswith(b"data:"):
                 continue
@@ -219,32 +268,33 @@ class RouterBackend:
 
     async def models(self) -> list[dict[str, Any]]:
         await self.refresh()
-        models = [
-            {
-                "id": name,
-                "object": "model",
-                "created": 0,
-                "owned_by": inst.get("node", "local"),
-            }
-            for name, inst in sorted(self.instances.items())
-        ]
-        if self.instances:
-            models.insert(0, {
-                "id": GENERIC_MODEL,
-                "object": "model",
-                "created": 0,
-                "owned_by": "auto",
+        entries: list[dict[str, Any]] = []
+        groups: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        for name, entry in sorted(self.instances.items()):
+            groups.setdefault(entry["model"], []).append((name, entry))
+        for public_id, instances in sorted(groups.items()):
+            if not public_id:
+                continue
+            entries.append({
+                "id": public_id, "object": "model", "created": 0,
+                "owned_by": "playground",
             })
-        models.extend(self.nim_pool.model_entries())
-        return models
+            for _, entry in instances:
+                entries.append({
+                    "id": f"{public_id}@{entry['node_id']}",
+                    "object": "model", "created": 0,
+                    "owned_by": entry.get("node", "local"),
+                })
+        entries.extend(self.nim_pool.model_entries())
+        return entries
 
     async def health(self) -> dict[str, Any]:
         await self.refresh()
         statuses: list[dict[str, Any]] = []
         for name, inst in self.instances.items():
             try:
-                r = await self._get_client().get(inst["url"] + "/health", timeout=5.0)
-                ok = r.status_code == 200 and r.json().get("ok") is True
+                response = await self._get_client().get(inst["url"] + "/health", timeout=5.0)
+                ok = response.status_code == 200 and response.json().get("ok") is True
                 statuses.append({"name": name, "ok": ok})
             except Exception as exc:  # noqa: BLE001 - health reports failures
                 statuses.append({"name": name, "ok": False, "error": str(exc)})
@@ -253,8 +303,6 @@ class RouterBackend:
             "router": self.cfg.router_default,
             "instances": statuses,
             "instance_count": len(statuses),
-            # API accounts are never probed; this only reports what real
-            # traffic has observed.
             "nim": self.nim_pool.health(),
         }
 
@@ -266,57 +314,63 @@ class RouterBackend:
             if time.time() - self._last_scan < 15:
                 return
             self.instances = discover_instances(self.cfg.router_instances_dir)
+            for name in self.instances:
+                self._inflight.setdefault(name, 0)
             self._last_scan = time.time()
 
-    async def proxy_chat(
-        self, body: dict[str, Any]
-    ) -> JSONResponse | StreamingResponse:
-        """Forward one validated chat-completions body to its wrapper."""
-        await self.refresh()
+    async def proxy_chat(self, body: dict[str, Any]) -> JSONResponse | StreamingResponse:
+        """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
         nim_target = self.nim_pool.resolve(model)
         if nim_target is not None:
             base, pinned = nim_target
             return await self.nim_pool.forward(body, base, pinned)
         name, inst = await self._select(body)
+        payload = dict(body)
+        if "@" in model:
+            payload["model"] = inst["model"]
+            self._inflight[name] = self._inflight.get(name, 0) + 1
         url = inst["url"] + "/v1/chat/completions"
         client = self._get_client()
-        automatic = model == GENERIC_MODEL
-        if body.get("stream"):
+        if payload.get("stream"):
             try:
-                cm = client.stream("POST", url, json=body)
+                cm = client.stream("POST", url, json=payload)
                 upstream = await cm.__aenter__()
             except BaseException:
-                if automatic:
-                    self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+                self._release(name)
                 raise
             if upstream.status_code >= 400:
-                if automatic:
-                    self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+                self._release(name)
                 return await self._forward_error(cm, upstream)
 
             async def stream():
                 try:
                     async for chunk in upstream.aiter_bytes():
+                        if "@" in model:
+                            chunk = _restore_stream_model(chunk, model)
                         self._observe_sse(chunk)
                         yield chunk
                 finally:
                     await cm.__aexit__(None, None, None)
-                    if automatic:
-                        self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+                    self._release(name)
 
             return StreamingResponse(stream(), media_type="text/event-stream")
         try:
-            response = await client.post(url, json=body)
+            response = await client.post(url, json=payload)
             try:
-                payload: Any = response.json()
+                result: Any = response.json()
             except ValueError:
-                payload = {"error": {"message": response.text[:400]}}
-            self._record_usage(payload)
-            return JSONResponse(payload, status_code=response.status_code)
+                result = {"error": {"message": response.text[:400]}}
+            self._record_usage(result)
+            if "@" in model and isinstance(result, dict) and "model" in result:
+                result = dict(result)
+                result["model"] = model
+            return JSONResponse(result, status_code=response.status_code)
         finally:
-            if automatic:
-                self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+            self._release(name)
+
+    def _release(self, name: str) -> None:
+        self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
 
     async def _forward_error(self, cm: Any, upstream: Any) -> JSONResponse:
         try:

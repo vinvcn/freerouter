@@ -35,10 +35,8 @@ class Config:
     buildapi_url: str = BUILDAPI_URL
     function_id: str = FUNCTION_ID
     model: str = UPSTREAM_MODEL
-    model_aliases: tuple[str, ...] = (
-        "kimi-k3.1-pro",
-        "moonshotai/kimi-k3.1-pro",
-    )
+    public_model: str = "playground/moonshotai/kimi-k3.1-pro"
+    model_aliases: tuple[str, ...] = ()
     default_max_tokens: int = DEFAULT_MAX_TOKENS
     default_reasoning_effort: str = DEFAULT_REASONING_EFFORT
     default_seed: int = DEFAULT_SEED
@@ -62,7 +60,7 @@ class Config:
     router_instances_dir: str = os.environ.get(
         "NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"
     )
-    router_default: str = "kimi-k3.1-pro-ph01"
+    router_default: str = "playground/moonshotai/kimi-k3.1-pro"
     router_affinity_ttl_s: float = float(
         os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")
     )
@@ -72,6 +70,13 @@ class Config:
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False
     idle_freeze_after_s: float = 120.0
+    idle_keeper_dir: str = os.environ.get(
+        "NIM_IDLE_KEEPER_DIR", "~/.local/share/nim-openai/idle-keeper"
+    )
+
+    def __post_init__(self) -> None:
+        if not self.model_aliases:
+            self.model_aliases = (self.public_model,)
 
     def resolved_cdp_ws(self) -> str:
         if self.cdp_ws:

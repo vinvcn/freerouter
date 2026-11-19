@@ -32,9 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from nim_openai.cdp import CDPClient  # noqa: E402
+from nim_openai.models import PLAYGROUND_MODELS, PlaygroundModel  # noqa: E402
 from nim_openai.tokens import STATE_JS  # noqa: E402
-
-from pathlib import Path
 
 CHROME_BIN = (
     shutil.which("google-chrome")
@@ -72,17 +71,23 @@ PROXY_URL = os.environ.get(
 )
 PROXY_HOST = "127.0.0.1"
 PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1])
-PLAYGROUND_URL = (
-    "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground"
-)
-PAGE_SUBSTR = "build.nvidia.com/moonshotai/kimi-k3_1-pro"
 INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")
 NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
 HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
-TAB_LABEL = os.environ.get(
-    "NIM_TAB_LABEL",
-    f"{INSTANCE_LABEL} · {NODE_LABEL} · port {os.environ.get('NIM_PORT', '8000')}",
-)
+
+
+def enabled_models() -> list[PlaygroundModel]:
+    """Read public model ids, keeping unverified registry models disabled."""
+    configured = {
+        item.strip()
+        for item in os.environ.get("NIM_PLAYGROUND_PAGES", "").split(",")
+        if item.strip()
+    }
+    return [m for m in PLAYGROUND_MODELS if m.enabled and (
+        not configured or m.public_id in configured
+    )]
+
+
 WS_FILE = DATA_DIR / "ph-chrome.ws"
 STATE_FILE = DATA_DIR / "ph-chrome.json"
 PID_FILE = DATA_DIR / "ph-chrome.pid"
@@ -204,115 +209,95 @@ def launch_chrome() -> None:
     PID_FILE.write_text(f"{process.pid}\n", encoding="utf-8")
 
 
-async def ensure_tabs(ws_url: str) -> dict[str, object]:
-    cdp = CDPClient(ws_url, timeout=20)
-    await cdp.connect()
-    try:
-        targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
-        page = next(
-            (
-                t
-                for t in targets
-                if t.get("type") == "page"
-                and PAGE_SUBSTR in (t.get("url") or "")
-            ),
-            None,
+async def _ensure_model_tab(
+    cdp: CDPClient, model: PlaygroundModel,
+) -> dict[str, object]:
+    """Create one page, or adopt a matching page without closing any model tab."""
+    targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
+    page = next(
+        (
+            target for target in targets
+            if target.get("type") == "page"
+            and model.page_url_substr in (target.get("url") or "")
+        ),
+        None,
+    )
+    if page is None:
+        created = await cdp.send(
+            "Target.createTarget", {"url": model.page_url, "background": False},
         )
-        if page is None:
-            context = await cdp.send(
-                "Target.createBrowserContext",
-                {"disposeOnDetach": False},
-            )
-            created = await cdp.send(
-                "Target.createTarget",
-                {
-                    "url": PLAYGROUND_URL,
-                    "browserContextId": context["browserContextId"],
-                    "background": False,
-                },
-            )
-            target_id = created["targetId"]
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                targets = (await cdp.send("Target.getTargets")).get(
-                    "targetInfos", []
-                )
-                page = next(
-                    (t for t in targets if t.get("targetId") == target_id),
-                    None,
-                )
-                if page and PAGE_SUBSTR in (page.get("url") or ""):
-                    break
-                await asyncio.sleep(0.5)
-        if page is None:
-            raise RuntimeError("Playground tab was not created")
-
-        session_id = await cdp.attach(page["targetId"])
-        state: dict[str, object] = {}
-        deadline = time.monotonic() + 90
+        target_id = created["targetId"]
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            try:
-                state = await cdp.evaluate(
-                    session_id,
-                    STATE_JS,
-                    await_promise=False,
-                    timeout=10,
-                )
-            except Exception as exc:  # page may be navigating
-                state = {"error": str(exc)}
-            if (
-                state.get("hcaptcha") == "object"
-                and state.get("widget") is True
-            ):
+            targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
+            page = next((t for t in targets if t.get("targetId") == target_id), None)
+            if page and model.page_url_substr in (page.get("url") or ""):
                 break
-            await asyncio.sleep(1)
-        else:
-            raise RuntimeError(
-                "Playground tab loaded but hCaptcha widget did not appear: "
-                f"{state!r}"
-            )
+            await asyncio.sleep(0.5)
+    if page is None:
+        raise RuntimeError(f"Playground tab was not created: {model.public_id}")
 
-        label = json.dumps(TAB_LABEL, ensure_ascii=False)
-        await cdp.evaluate(
-            session_id,
-            f"""(() => {{
+    session_id = await cdp.attach(page["targetId"])
+    state: dict[str, object] = {}
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        try:
+            state = await cdp.evaluate(
+                session_id, STATE_JS, await_promise=False, timeout=10,
+            )
+        except Exception as exc:  # page may be navigating
+            state = {"error": str(exc)}
+        if state.get("hcaptcha") == "object" and state.get("widget") is True:
+            break
+        await asyncio.sleep(1)
+    title = f"{model.public_id} | {NODE_LABEL}"
+    label = json.dumps(title, ensure_ascii=False)
+    await cdp.evaluate(
+        session_id,
+        f"""(() => {{
   const label = {label};
   const apply = () => {{ if (document.title !== label) document.title = label; }};
   apply();
   if (!window.__phLabelTimer) window.__phLabelTimer = setInterval(apply, 500);
   return document.title;
 }})()""",
-            await_promise=False,
-            timeout=10,
-        )
+        await_promise=False,
+        timeout=10,
+    )
+    return {
+        "target_id": page["targetId"],
+        "url": page.get("url"),
+        "model": model.public_id,
+        "title": title,
+        "hcaptcha": state.get("hcaptcha"),
+        "widget": state.get("widget"),
+    }
 
-        # Keep the window unambiguous: close blank tabs and the old landing tab.
+
+async def ensure_tabs(ws_url: str) -> list[dict[str, object]]:
+    cdp = CDPClient(ws_url, timeout=20)
+    await cdp.connect()
+    try:
+        pages = []
+        for model in enabled_models():
+            try:
+                info = await _ensure_model_tab(cdp, model)
+            except Exception as exc:
+                info = {"model": model.public_id, "widget": False, "error": str(exc)}
+            pages.append(info)
+            print(f"{model.public_id}: hCaptcha={info.get('hcaptcha')} widget={info['widget']}")
+
         targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
         for target in targets:
             url = target.get("url") or ""
-            if (
-                target.get("type") == "page"
-                and (
-                    url == "about:blank"
-                    or "ph-chrome-landing.html" in url
-                )
-                and target.get("targetId") != page["targetId"]
+            if target.get("type") == "page" and (
+                url == "about:blank" or "ph-chrome-landing.html" in url
             ):
                 try:
-                    await cdp.send(
-                        "Target.closeTarget",
-                        {"targetId": target["targetId"]},
-                    )
+                    await cdp.send("Target.closeTarget", {"targetId": target["targetId"]})
                 except Exception:
                     pass
-
-        return {
-            "target_id": page["targetId"],
-            "url": page.get("url"),
-            "title": TAB_LABEL,
-            "hcaptcha": state.get("hcaptcha"),
-            "widget": state.get("widget"),
-        }
+        return pages
     finally:
         await cdp.close()
 
@@ -355,7 +340,7 @@ def cmd_start() -> None:
                 "node": NODE_LABEL,
                 "debug_port": DEBUG_PORT,
                 "profile": str(PROFILE_DIR),
-                "playground": info,
+                "playgrounds": info,
             },
             ensure_ascii=False,
             indent=2,
@@ -363,8 +348,7 @@ def cmd_start() -> None:
         + "\n",
         encoding="utf-8",
     )
-    print(f"Playground tab: {info['target_id']}")
-    print(f"hCaptcha: {info['hcaptcha']} widget={info['widget']}")
+    print(f"Playground tabs: {len(info)}")
     print(f"WS URL saved to {WS_FILE}")
     print()
     print("Start the wrapper with:")

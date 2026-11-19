@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+from nim_openai.models import PLAYGROUND_MODELS
+from nim_openai.__main__ import build_parser
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ph_chrome.py"
+
+
+def load_chrome(monkeypatch):
+    spec = importlib.util.spec_from_file_location("ph_chrome_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_cli_parser_has_no_kimi_only_route_default():
+    args = build_parser().parse_args([])
+    assert args.router_default == "playground/moonshotai/kimi-k3.1-pro"
+    assert args.public_model is None
+    assert args.model is None
+
+
+def test_launcher_only_enables_verified_models(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    monkeypatch.setenv("NIM_PLAYGROUND_PAGES", ",".join(m.public_id for m in PLAYGROUND_MODELS))
+    assert [m.public_id for m in chrome.enabled_models()] == [
+        "playground/moonshotai/kimi-k3.1-pro",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_launcher_preserves_model_tabs_and_closes_only_blank(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    model = PLAYGROUND_MODELS[0]
+    monkeypatch.setattr(chrome, "enabled_models", lambda: [model])
+    monkeypatch.setattr(chrome.time, "monotonic", lambda: 0)
+
+    class FakeCDP:
+        def __init__(self, ws, timeout):
+            self.closed = []
+            self.evaluated = []
+
+        async def connect(self):
+            pass
+
+        async def send(self, method, params=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": [
+                    {"targetId": "kimi", "type": "page", "url": model.page_url},
+                    {"targetId": "glm", "type": "page", "url": "https://build.nvidia.com/z-ai/glm-5-3-flash/playground"},
+                    {"targetId": "blank", "type": "page", "url": "about:blank"},
+                ]}
+            if method == "Target.closeTarget":
+                self.closed.append(params["targetId"])
+            return {}
+
+        async def attach(self, target_id):
+            return target_id
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            self.evaluated.append(expression)
+            return {"hcaptcha": "object", "widget": True}
+
+        async def close(self):
+            pass
+
+    cdp = FakeCDP("ws://test", 1)
+    monkeypatch.setattr(chrome, "CDPClient", lambda *args, **kwargs: cdp)
+    result = await chrome.ensure_tabs("ws://test")
+    assert len(result) == 1 and result[0]["target_id"] == "kimi"
+    assert result[0]["title"].endswith("unknown")
+    assert cdp.closed == ["blank"]

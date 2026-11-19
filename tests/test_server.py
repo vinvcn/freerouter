@@ -24,7 +24,7 @@ class FakeHandle:
             "id": "chatcmpl-test",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "kimi-k3.1-pro",
+            "model": "playground/moonshotai/kimi-k3.1-pro",
             "choices": [
                 {
                     "index": 0,
@@ -37,7 +37,7 @@ class FakeHandle:
             "id": "chatcmpl-test",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "kimi-k3.1-pro",
+            "model": "playground/moonshotai/kimi-k3.1-pro",
             "choices": [
                 {
                     "index": 0,
@@ -59,7 +59,7 @@ class FakeBackend:
     async def models(self) -> list[dict[str, Any]]:
         return [
             {
-                "id": "kimi-k3.1-pro",
+                "id": "playground/moonshotai/kimi-k3.1-pro",
                 "object": "model",
                 "created": 0,
                 "owned_by": "moonshotai",
@@ -116,7 +116,7 @@ async def test_models() -> None:
     async with client:
         response = await client.get("/v1/models")
     assert response.status_code == 200
-    assert response.json()["data"][0]["id"] == "kimi-k3.1-pro"
+    assert response.json()["data"][0]["id"] == "playground/moonshotai/kimi-k3.1-pro"
 
 
 @pytest.mark.asyncio
@@ -126,7 +126,7 @@ async def test_non_stream_completion() -> None:
         response = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -145,7 +145,7 @@ async def test_stream_completion() -> None:
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": True,
             },
@@ -175,7 +175,7 @@ async def test_invalid_request() -> None:
     async with client:
         response = await client.post(
             "/v1/chat/completions",
-            json={"model": "kimi-k3.1-pro", "messages": []},
+            json={"model": "playground/moonshotai/kimi-k3.1-pro", "messages": []},
         )
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
@@ -188,7 +188,7 @@ async def test_unsupported_feature() -> None:
         response = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
                 "response_format": {"type": "json_object"},
             },
@@ -225,7 +225,7 @@ async def test_metrics_records_non_stream() -> None:
         await client.post(
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -248,7 +248,7 @@ async def test_metrics_records_stream_incrementally() -> None:
             "POST",
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": True,
             },
@@ -270,7 +270,7 @@ async def test_metrics_records_request_error() -> None:
         response = await client.post(
             "/v1/chat/completions",
             json={
-                "model": "kimi-k3.1-pro",
+                "model": "playground/moonshotai/kimi-k3.1-pro",
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": True,
             },

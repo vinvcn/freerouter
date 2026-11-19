@@ -15,7 +15,7 @@ class FakeBackend:
     async def models(self) -> list[dict[str, Any]]:
         return [
             {
-                "id": "kimi-k3.1-pro",
+                "id": "playground/moonshotai/kimi-k3.1-pro",
                 "object": "model",
                 "created": 0,
                 "owned_by": "moonshotai",
