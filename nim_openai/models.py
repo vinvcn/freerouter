@@ -42,8 +42,11 @@ PLAYGROUND_MODELS: tuple[PlaygroundModel, ...] = (
         label="GLM 5.3 Flash Playground",
         page_url="https://build.nvidia.com/z-ai/glm-5-3-flash/playground",
         page_url_substr="build.nvidia.com/z-ai/glm-5-3-flash",
-        buildapi_url="",
-        function_id="",
+        buildapi_url=(
+            "https://buildapi.ngc.nvidia.com/v2/predict/models/"
+            "qc69jvmznzxy/glm-5-3-flash"
+        ),
+        function_id="f7e3a881-2cde-455d-bbfd-fb8eb1bd1520",
         upstream_model="z-ai/glm-5-3-flash",
         enabled=False,
     ),
@@ -59,7 +62,7 @@ PLAYGROUND_MODELS: tuple[PlaygroundModel, ...] = (
         ),
         function_id="d64c848d-0a4b-400a-b780-75d603c6bc3a",
         upstream_model="stepfun-ai/step-5-preview",
-        enabled=False,
+        enabled=True,
     ),
 )
 

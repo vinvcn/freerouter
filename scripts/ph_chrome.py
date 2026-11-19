@@ -223,8 +223,15 @@ async def _ensure_model_tab(
         None,
     )
     if page is None:
+        context = await cdp.send(
+            "Target.createBrowserContext", {"disposeOnDetach": False},
+        )
         created = await cdp.send(
-            "Target.createTarget", {"url": model.page_url, "background": False},
+            "Target.createTarget", {
+                "url": model.page_url,
+                "browserContextId": context["browserContextId"],
+                "background": False,
+            },
         )
         target_id = created["targetId"]
         deadline = time.monotonic() + 30

@@ -133,7 +133,7 @@ class PlaygroundBackend:
                 "id": alias,
                 "object": "model",
                 "created": 0,
-                "owned_by": "moonshotai",
+                "owned_by": self.cfg.public_model.split("/")[1],
             }
             for alias in self.cfg.model_aliases
         ]

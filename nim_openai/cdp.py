@@ -5,6 +5,7 @@ import contextlib
 import itertools
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 import websockets
@@ -63,10 +64,26 @@ class CDPClient:
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._recv_task: asyncio.Task[None] | None = None
         self._connect_lock = asyncio.Lock()
+        self._event_listeners: list[
+            Callable[[dict[str, Any]], Awaitable[None]]
+        ] = []
 
     @property
     def connected(self) -> bool:
         return self._ws is not None
+
+    def add_event_listener(
+        self, listener: Callable[[dict[str, Any]], Awaitable[None]]
+    ) -> None:
+        """Observe CDP events without changing request/response dispatch."""
+        self._event_listeners.append(listener)
+
+    async def _dispatch_event(self, msg: dict[str, Any]) -> None:
+        for listener in tuple(self._event_listeners):
+            try:
+                await listener(msg)
+            except Exception as exc:  # noqa: BLE001 - observers are optional
+                log.debug("CDP event listener failed: %s", exc)
 
     async def connect(self) -> None:
         if self._ws is not None:
@@ -115,6 +132,7 @@ class CDPClient:
                     continue
                 msg_id = msg.get("id")
                 if msg_id is None:
+                    await self._dispatch_event(msg)
                     continue
                 fut = self._pending.pop(msg_id, None)
                 if fut is None or fut.done():
@@ -223,9 +241,16 @@ class CDPClient:
         return session_id
 
     async def create_target(self, url: str) -> str:
+        context = await self.send(
+            "Target.createBrowserContext", {"disposeOnDetach": False},
+        )
         result = await self.send(
             "Target.createTarget",
-            {"url": url, "background": True},
+            {
+                "url": url,
+                "browserContextId": context["browserContextId"],
+                "background": True,
+            },
         )
         target_id = result.get("targetId")
         if not target_id:

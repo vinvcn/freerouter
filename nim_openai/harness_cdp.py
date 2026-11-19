@@ -129,9 +129,16 @@ class HarnessCDPClient:
         return session_id
 
     async def create_target(self, url: str) -> str:
+        context = await self.send(
+            "Target.createBrowserContext", {"disposeOnDetach": False},
+        )
         result = await self.send(
             "Target.createTarget",
-            {"url": url, "background": True},
+            {
+                "url": url,
+                "browserContextId": context["browserContextId"],
+                "background": True,
+            },
         )
         target_id = result.get("targetId")
         if not target_id:

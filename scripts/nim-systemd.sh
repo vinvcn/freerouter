@@ -3,9 +3,11 @@
 # Usage:
 #   scripts/nim-systemd.sh                    # install all instances
 #   scripts/nim-systemd.sh kimi-k3.1-pro-ph01 # install one instance
+#   scripts/nim-systemd.sh ph01__step-5-preview # only this model wrapper
 # Node/model wrappers share the retained node Chrome unit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+SELECTED="${1:-}"
 
 UNIT_DIR="$HOME/.config/systemd/user"
 INSTANCES_DIR="$HOME/.local/share/nim-openai/instances"
@@ -36,6 +38,9 @@ INSTANCES=()
 for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
+  if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
   if [[ "$name" == *"__"* ]]; then
     continue
   fi
@@ -46,6 +51,9 @@ done
 for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
+  if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
   escaped=$(systemd-escape "$name")
   chrome_instance=$(sed -n 's/^NIM_CHROME_INSTANCE=//p' "$env_file" | tail -1)
   if [ -z "$chrome_instance" ]; then
@@ -53,7 +61,10 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
     exit 1
   fi
   unit="nim-playground@${escaped}.service"
-  sed "s/__CHROME_INSTANCE__/$chrome_instance/g" systemd/nim-playground@.service >"$UNIT_DIR/$unit"
+  instance_dir=$(dirname "$env_file")
+  sed -e "s|__CHROME_INSTANCE__|$chrome_instance|g" \
+      -e "s|__INSTANCE_DIR__|$instance_dir|g" \
+      systemd/nim-playground@.service >"$UNIT_DIR/$unit"
   echo "linked $unit -> nim-ph-chrome@${chrome_instance}.service"
 done
 
@@ -63,6 +74,9 @@ systemctl --user daemon-reload
 for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
+  if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
   echo "enabling $name"
   if [[ "$name" == *"__"* ]]; then
     systemctl --user enable "nim-playground@$(systemd-escape "$name").service"
@@ -75,6 +89,9 @@ done
 systemctl --user daemon-reload
 for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   name=$(basename "$(dirname "$env_file")")
+  if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
   echo "restarting $name"
   if [[ "$name" == *"__"* ]]; then
     systemctl --user restart "nim-playground@$(systemd-escape "$name").service" 2>/dev/null || true
@@ -83,6 +100,11 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
     systemctl --user restart "nim-openai@${name}.service" 2>/dev/null || true
   fi
 done
+
+if [ -n "$SELECTED" ]; then
+  echo "$SELECTED enabled and restarted"
+  exit 0
+fi
 
 # Dashboard: enabled at boot (no display needed), only start if not running.
 systemctl --user enable nim-dashboard.service >/dev/null 2>&1 || true

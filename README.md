@@ -117,10 +117,36 @@ Register the wrapper as a custom OpenAI-compatible provider in
 }
 ```
 
-Pick `nimlocal/playground/moonshotai/kimi-k3.1-pro` in `/models`, or run it directly:
+The installed `nimlocal_ph1` provider uses the unified router at
+`http://127.0.0.1:8011/v1`. Its additional Step entry is intentionally limited
+to the verified surface (text input/output, `reasoning_content`, and
+`max_tokens`); it does not declare unsupported reasoning-effort variants or
+copy Kimi's unverified context limit. The configuration's default model is
+unchanged. Config changes reload automatically.
+
+```jsonc
+"playground/stepfun-ai/step-5-preview": {
+  "name": "Step 5 Preview (Playground)",
+  "capabilities": {
+    "tools": false,
+    "input": ["text"],
+    "output": ["text"],
+    "reasoning": { "supported": true }
+  },
+  "compatibility": {
+    "reasoningField": "reasoning_content",
+    "requireReasoning": false,
+    "maxTokensField": "max_tokens",
+    "streamUsage": true
+  }
+}
+```
+
+Pick a configured model in `/models`, or select one for a single run:
 
 ```bash
-opencode run --model nimlocal/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
+opencode run --model nimlocal_ph1/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
+opencode run --model nimlocal_ph1/playground/stepfun-ai/step-5-preview "Reply exactly OK."
 ```
 
 Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
@@ -140,6 +166,19 @@ all HTTP responses                               -> 49 × 200, no errors
 Keep the wrapper and the Playground tab running while OpenCode uses it.
 OpenCode polls `/health` and `/v1/models`; a 503 from `/health` means the tab
 lost its hCaptcha widget and chat calls will fail until it is reloaded.
+
+Verified through OpenCode v2.2.5 on 2026-11-19 with Step: exact text,
+streaming reasoning/usage, a 1,871-character response, and mid-generation
+cancellation all passed. Cancellation released both wrapper and router
+inflight slots. A narrowly scoped read-only task used one `read` and returned
+the correct function; a broader exploration repeatedly investigated for over
+8 minutes without converging, so broad agent-task stability is not claimed.
+
+Pinned-node concurrency checks observed two active streams plus one queued
+request; all three returned 200 with correct content and usage, with no
+cross-node/model failover. Long reasoning can delay response headers for
+minutes, so retain the provider's 600-second `headerTimeout` rather than
+lowering it to a short smoke-test timeout.
 
 ## Route upstream through Clash Verge (PH 01)
 
@@ -265,20 +304,26 @@ Names use `<provider>/<release>/<model-name>`, with provider `playground` or
 Playground node; append `@account-N` to pin an official NIM account. No legacy
 model aliases or cross-model/provider failover are retained.
 
-| Public model | Status | Wrapper ports (PH / VN / MY / TH) |
+| Public model | Status | Wrapper ports (PH / VN / TH / MY) |
 |---|---|---|
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
-| `playground/z-ai/glm-5-3-flash` | disabled pending page/CAPTCHA verification | 7901 / 7902 / 7903 / 7904 |
-| `playground/stepfun-ai/step-5-preview` | disabled pending page/CAPTCHA verification | 7911 / 7912 / 7913 / 7914 |
+| `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
+| `playground/stepfun-ai/step-5-preview` | enabled on all four nodes | 7911 / 7912 / 7913 / 7914 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 
-The Step endpoint and function id were discovered from its page's public
-`/v2/endpoints/qc69jvmznzxy/step-5-preview/spec` response and are recorded in
-`nim_openai/models.py`. On 2026-11-19, a fresh `ph01` tab briefly loaded a
-widget once, but subsequent Step and GLM pages hydrated to an empty document
-with script resource timings at zero alongside AWS WAF traffic. No token was
-minted and no upstream request was made; both models therefore remain disabled
-until widget, token, endpoint and minimal-request verification all pass.
+The Step and GLM endpoints and function ids come from each page's public
+`/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
+`nim_openai/models.py`. On 2026-11-19, Step passed page/CAPTCHA verification
+and live non-stream/SSE requests through its wrapper and router on all four
+nodes. Each model page must use a dedicated browser context, including when
+the broker automatically recreates a missing page; creating model pages in
+the shared default context caused hydration failures.
+
+GLM's page and CAPTCHA passed, but both the initial minimal Build API request
+and a later controlled retry returned a real `504 Gateway Timeout` from the
+invocation backend after about 294 seconds. It therefore remains disabled;
+its ports are reserved, not running. Do not expand the rollout until a fresh
+isolated `ph01` request succeeds.
 
 Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
 `NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
@@ -299,15 +344,15 @@ Current Chrome-owning instances:
 |---|---|---|
 | `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
 | `nim-openai@<name>.service` | `simple` | Starts the retained Kimi wrapper once its WS file exists. `Restart=on-failure`. |
-| `nim-playground@<escaped-node__model>.service` | `simple` | Starts an additional model wrapper against the same node Chrome; repo template uses a placeholder that the install script replaces from `NIM_CHROME_INSTANCE`. |
+| `nim-playground@<escaped-node__model>.service` | `simple` | Starts an additional model wrapper against the same node Chrome; the installer supplies the shared Chrome unit and literal instance directory (escaped `%i` is not a filesystem path). |
 
-Both are enabled under `graphical-session.target.wants`, so the stack starts
+Chrome and wrapper units are enabled under `graphical-session.target.wants`, so the stack starts
 after **graphical login** (Chrome is headed; this is not headless boot
 autostart). Account has `Linger=yes`.
 
 ```bash
-scripts/nim-systemd.sh                          # idempotent: install/enable + restart all instances
-scripts/nim-systemd.sh                          # safe to re-run after editing units or envs
+scripts/nim-systemd.sh                          # install/enable + restart all instances
+scripts/nim-systemd.sh ph01__step-5-preview    # only the selected wrapper
 systemctl --user status 'nim-openai@*' 'nim-ph-chrome@*'
 ```
 
@@ -501,10 +546,12 @@ routing with no reserved capacity, and single-instance models remain active.
 count and last transition age. Coordination and lifecycle operations are
 best-effort and never block the request-path wakeup.
 
-Verified live on 2026-11-19: after 300s, ph01 was the sole active keeper while
-idle Vietnam/Thailand pages were frozen (recent real traffic kept Malaysia
-active). Stopping ph01 led Thailand to acquire the keeper lease and activate;
-restarting ph01 did not steal it back.
+Verified live on 2026-11-19 for Kimi and Step: after 300s, ph01 was the sole
+active Step keeper while idle Vietnam/Thailand/Malaysia pages were frozen.
+Stopping ph01 led Vietnam to acquire the keeper lease and activate; its next
+pinned request returned 200 with SSE and usage. A separate pinned request
+also woke frozen Thailand without changing keeper ownership. Restarting ph01
+did not steal the lease back.
 
 Measured (15s `/proc/stat` sampling): idle tab renderer drops from
 ~45–57% to **~0%**; the first request after a freeze wakes the page
@@ -654,7 +701,8 @@ nim_openai/                      OpenAI-compatible wrapper (Starlette)
 nim_openai/router.py             unified gateway backend (model → wrapper)
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             per-instance Chrome + wrapper management
-scripts/nim-systemd.sh           install/enable systemd units (restarts ALL wrappers)
+scripts/nim-systemd.sh           install units; all, or one selected instance
+scripts/probe_playground.py      isolated page/CAPTCHA/endpoint diagnostics
 scripts/nim_dashboard.py         aggregated live TPS panel (port 8010)
 scripts/ph_chrome.py             per-instance Chrome launcher / token factory
 systemd/                         systemd user units (source of truth)

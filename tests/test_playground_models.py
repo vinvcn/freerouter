@@ -5,8 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from nim_openai.models import PLAYGROUND_MODELS
 from nim_openai.__main__ import build_parser
+from nim_openai.backend import PlaygroundBackend
+from nim_openai.config import Config
+from nim_openai.models import PLAYGROUND_MODELS
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ph_chrome.py"
@@ -32,13 +34,14 @@ def test_launcher_only_enables_verified_models(monkeypatch):
     monkeypatch.setenv("NIM_PLAYGROUND_PAGES", ",".join(m.public_id for m in PLAYGROUND_MODELS))
     assert [m.public_id for m in chrome.enabled_models()] == [
         "playground/moonshotai/kimi-k3.1-pro",
+        "playground/stepfun-ai/step-5-preview",
     ]
 
 
 @pytest.mark.asyncio
 async def test_launcher_preserves_model_tabs_and_closes_only_blank(monkeypatch):
     chrome = load_chrome(monkeypatch)
-    model = PLAYGROUND_MODELS[0]
+    model = PLAYGROUND_MODELS[2]
     monkeypatch.setattr(chrome, "enabled_models", lambda: [model])
     monkeypatch.setattr(chrome.time, "monotonic", lambda: 0)
 
@@ -77,3 +80,52 @@ async def test_launcher_preserves_model_tabs_and_closes_only_blank(monkeypatch):
     assert len(result) == 1 and result[0]["target_id"] == "kimi"
     assert result[0]["title"].endswith("unknown")
     assert cdp.closed == ["blank"]
+
+
+@pytest.mark.asyncio
+async def test_launcher_creates_missing_model_in_dedicated_context(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    model = PLAYGROUND_MODELS[2]
+
+    class FakeCDP:
+        def __init__(self):
+            self.page = None
+            self.created = None
+
+        async def send(self, method, params=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": [self.page] if self.page else []}
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "step-context"}
+            if method == "Target.createTarget":
+                self.created = params
+                self.page = {
+                    "targetId": "step", "type": "page", "url": model.page_url,
+                }
+                return {"targetId": "step"}
+            raise AssertionError(method)
+
+        async def attach(self, target_id):
+            return target_id
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            return {"hcaptcha": "object", "widget": True}
+
+    cdp = FakeCDP()
+    result = await chrome._ensure_model_tab(cdp, model)
+    assert result["target_id"] == "step"
+    assert cdp.created == {
+        "url": model.page_url,
+        "browserContextId": "step-context",
+        "background": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_model_owner_is_not_hardcoded_to_kimi():
+    backend = PlaygroundBackend(
+        Config(public_model=PLAYGROUND_MODELS[2].public_id),
+        broker=None,
+        upstream=None,
+    )
+    assert (await backend.models())[0]["owned_by"] == "stepfun-ai"
