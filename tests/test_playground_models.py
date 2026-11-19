@@ -121,6 +121,35 @@ async def test_launcher_creates_missing_model_in_dedicated_context(monkeypatch):
     }
 
 
+def test_launcher_display_override_reaches_chrome(monkeypatch, tmp_path):
+    chrome = load_chrome(monkeypatch)
+    monkeypatch.setenv("NIM_INSTANCE", "display-test")
+    monkeypatch.setenv("NIM_INSTANCE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIM_PH_CHROME_PROFILE", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("NIM_DISPLAY", ":99")
+    monkeypatch.setenv("NIM_XAUTHORITY", str(tmp_path / "Xauthority"))
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setattr(chrome, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(chrome, "PROFILE_DIR", tmp_path / "chrome-profile")
+    monkeypatch.setattr(chrome, "PID_FILE", tmp_path / "ph-chrome.pid")
+    monkeypatch.setattr(chrome, "LOG_FILE", tmp_path / "chrome.log")
+
+    launched = {}
+
+    class FakeProcess:
+        pid = 4321
+
+    def fake_popen(cmd, **kwargs):
+        launched["cmd"] = cmd
+        launched["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr(chrome.subprocess, "Popen", fake_popen)
+    chrome.launch_chrome()
+    assert launched["env"]["DISPLAY"] == ":99"
+    assert launched["env"]["XAUTHORITY"] == str(tmp_path / "Xauthority")
+
+
 @pytest.mark.asyncio
 async def test_model_owner_is_not_hardcoded_to_kimi():
     backend = PlaygroundBackend(

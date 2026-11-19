@@ -22,6 +22,8 @@ if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
   exit 1
 fi
 
+install -m 0644 systemd/nim-xvfb.service \
+  "$UNIT_DIR/nim-xvfb.service"
 install -m 0644 systemd/nim-ph-chrome@.service \
   "$UNIT_DIR/nim-ph-chrome@.service"
 install -m 0644 systemd/nim-openai@.service \
@@ -69,6 +71,10 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
 done
 
 systemctl --user daemon-reload
+
+# Xvfb must be enabled and running before Chrome instances.
+systemctl --user enable nim-xvfb.service
+systemctl --user start nim-xvfb.service
 
 # Enable all instances
 for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do

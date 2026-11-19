@@ -269,6 +269,25 @@ python3 -m nim_openai --backend playground --port 8000 \
 `/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
 the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
+### Hidden production display (Xvfb)
+
+Production Chrome instances run on a private Xvfb display instead of the
+desktop. `nim-xvfb.service` owns `:99`, generates a private Xauthority file,
+listens only on the Unix socket (`-nolisten tcp`), and restarts independently.
+Per-instance env selects it with `NIM_DISPLAY=:99` and
+`NIM_XAUTHORITY=~/.local/share/nim-openai/xvfb/Xauthority`. Chrome units use
+`Wants=nim-xvfb.service`; the desktop display and normal browser remain
+untouched.
+
+This is not headless Chrome: CDP, hCaptcha, and headed-page behavior remain in
+the normal path. The Xvfb GPU reports Mesa `llvmpipe`, so CPU is validated
+from cgroup samples rather than assumed. On 2026-11-19 all four nodes were
+migrated and all eight pinned Kimi/Step SSE requests passed; idle CPU in each
+Chrome cgroup was near zero. Hidden windows also mean an interactive CAPTCHA
+challenge is not visible on the desktop; if one appears, temporarily expose
+that node (for example with a local VNC server) or return its `NIM_DISPLAY`
+to `:0` before restarting that node.
+
 ### systemd user units (multi-instance, autostart on graphical login)
 
 Each node = one headed Chrome (profile, CDP port, tab labels), one Clash
@@ -289,6 +308,8 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
 | `NIM_TAB_LABEL` | Playground tab title |
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
+| `NIM_DISPLAY` | Chrome display (default `:0`; production nodes use Xvfb `:99`) |
+| `NIM_XAUTHORITY` | X authority file for `NIM_DISPLAY` |
 | `NIM_FREEZE_IDLE` | `1` = freeze the Playground tab when idle (default `0`) |
 | `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing (default `120`; production `300`) |
 | `NIM_IDLE_KEEPER_DIR` | per-model keeper lease directory (default `~/.local/share/nim-openai/idle-keeper`) |

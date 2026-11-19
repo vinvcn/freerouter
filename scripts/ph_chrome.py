@@ -176,7 +176,9 @@ def launch_chrome() -> None:
     PID_FILE.unlink(missing_ok=True)
 
     env = os.environ.copy()
-    env.setdefault("DISPLAY", ":0")
+    env["DISPLAY"] = os.environ.get("NIM_DISPLAY", env.get("DISPLAY", ":0"))
+    if os.environ.get("NIM_XAUTHORITY"):
+        env["XAUTHORITY"] = os.environ["NIM_XAUTHORITY"]
     cmd = [
         CHROME_BIN,
         f"--user-data-dir={PROFILE_DIR}",

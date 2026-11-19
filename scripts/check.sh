@@ -14,8 +14,8 @@ python3 -m pytest -q
 if command -v systemd-analyze >/dev/null 2>&1; then
   systemd-analyze --user verify systemd/nim-ph-chrome@.service \
     systemd/nim-openai@.service systemd/nim-playground@.service \
-    systemd/nim-dashboard.service systemd/nim-router.service 2>/dev/null || true
-  for unit_file in systemd/nim-ph-chrome@.service systemd/nim-openai@.service \
+    systemd/nim-xvfb.service systemd/nim-dashboard.service systemd/nim-router.service 2>/dev/null || true
+  for unit_file in systemd/nim-xvfb.service systemd/nim-ph-chrome@.service systemd/nim-openai@.service \
     systemd/nim-playground@.service \
     systemd/nim-dashboard.service systemd/nim-router.service; do
     name=$(basename "$unit_file")
@@ -26,4 +26,4 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     fi
   done
 fi
-bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/nim-dashboard.py
+bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/nim-dashboard.py scripts/xvfb-prestart.sh
