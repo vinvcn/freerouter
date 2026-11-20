@@ -10,6 +10,7 @@ Commands:
     python3 scripts/ph_chrome.py start
     python3 scripts/ph_chrome.py status
     python3 scripts/ph_chrome.py stop
+    python3 scripts/ph_chrome.py recreate-tabs
 """
 
 from __future__ import annotations
@@ -312,6 +313,11 @@ async def ensure_tabs(ws_url: str) -> list[dict[str, object]]:
 
 
 def cmd_start() -> None:
+    # Drop any endpoint left by a previous boot/session FIRST: the wrapper's
+    # ExecStartPre only waits for this file to be non-empty, so a stale file
+    # lets it start with a dead browser WebSocket UUID (every CDP call 404s).
+    WS_FILE.unlink(missing_ok=True)
+    STATE_FILE.unlink(missing_ok=True)
     check_proxy_listener()
     pids = chrome_pids()
     if pids and not port_open(DEBUG_PORT):
@@ -375,6 +381,145 @@ def cmd_status() -> None:
         print("state file: none")
 
 
+async def _recreate_tabs() -> int:
+    """Close every model tab and rebuild it in a fresh browser context.
+
+    Recovers tabs stuck behind an AWS WAF challenge loop or an incomplete
+    React stream (page rendered but `window.hcaptcha` never appears).
+    The wrapper must be stopped first: it owns a browser-level CDP
+    connection and its ExecStartPre consumes WS_FILE.
+    """
+    ws_url = ws_url_from_marker() or ws_url_from_http()
+    if not ws_url:
+        raise RuntimeError(
+            f"Chrome is not reachable on port {DEBUG_PORT}. Run `start` first."
+        )
+    cdp = CDPClient(ws_url, timeout=20)
+    await cdp.connect()
+    ready = 0
+    try:
+        for model in enabled_models():
+            for target in (await cdp.send("Target.getTargets")).get("targetInfos", []):
+                if target.get("type") == "page" and model.page_url_substr in (
+                    target.get("url") or ""
+                ):
+                    print(f"closing stuck tab {target['targetId']} {target.get('url', '')}")
+                    await cdp.send("Target.closeTarget", {"targetId": target["targetId"]})
+            await asyncio.sleep(1)
+            info = await _ensure_model_tab(cdp, model)
+            loaded = info.get("hcaptcha") == "object" and info.get("widget") is True
+            ready += int(bool(loaded))
+            print(
+                f"{model.public_id}: hCaptcha={info.get('hcaptcha')} widget={info['widget']}"
+            )
+    finally:
+        await cdp.close()
+    return ready
+
+
+def cmd_recreate_tabs() -> None:
+    ready = asyncio.run(_recreate_tabs())
+    models = len(enabled_models())
+    if ready < models:
+        raise SystemExit(
+            f"only {ready}/{models} playground tabs have a loaded hCaptcha "
+            "widget; see the wrapper log and retry"
+        )
+
+
+async def _tab_ready(cdp: CDPClient, target_id: str) -> bool:
+    try:
+        session_id = await cdp.attach(target_id)
+        state = await cdp.evaluate(
+            session_id, STATE_JS, await_promise=False, timeout=10,
+        )
+    except Exception:
+        return False
+    return state.get("hcaptcha") == "object" and state.get("widget") is True
+
+
+async def _heal_tabs(ws_url: str) -> list[dict[str, object]]:
+    """Rebuild only the model tabs whose hCaptcha never loaded.
+
+    `ensure_tabs` must write WS_FILE even when a tab misses its startup
+    window, otherwise the wrapper never starts. Tabs stuck behind the AWS
+    WAF challenge loop or an incomplete React stream do not recover from a
+    reload; closing them and opening a page in a fresh browser context does.
+    """
+    cdp = CDPClient(ws_url, timeout=20)
+    await cdp.connect()
+    results: list[dict[str, object]] = []
+    try:
+        for model in enabled_models():
+            targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
+            matching = [
+                target for target in targets
+                if target.get("type") == "page"
+                and model.page_url_substr in (target.get("url") or "")
+            ]
+            ready = False
+            for target in matching:
+                if await _tab_ready(cdp, target["targetId"]):
+                    ready = True
+                    break
+            if ready:
+                results.append({"model": model.public_id, "healed": False})
+                continue
+            for target in matching:
+                try:
+                    await cdp.send(
+                        "Target.closeTarget", {"targetId": target["targetId"]},
+                    )
+                except Exception:
+                    pass
+            if matching:
+                await asyncio.sleep(1)
+            try:
+                info = await _ensure_model_tab(cdp, model)
+            except Exception as exc:
+                info = {
+                    "model": model.public_id, "widget": False, "error": str(exc),
+                }
+            healed = (
+                info.get("hcaptcha") == "object" and info.get("widget") is True
+            )
+            results.append(
+                {"model": model.public_id, "healed": healed, "info": info},
+            )
+    finally:
+        await cdp.close()
+    return results
+
+
+TAB_HEAL_INITIAL_DELAY_S = 15.0
+TAB_HEAL_INTERVAL_S = 60.0
+
+
+def _start_tab_healer(
+    ws_url: str, stop_requested: threading.Event,
+) -> threading.Thread:
+    """Rebuild stuck Playground tabs periodically while Chrome serves."""
+
+    def _loop() -> None:
+        if stop_requested.wait(TAB_HEAL_INITIAL_DELAY_S):
+            return
+        while not stop_requested.is_set():
+            try:
+                results = asyncio.run(_heal_tabs(ws_url))
+            except Exception as exc:  # Chrome may be restarting
+                print(f"tab self-heal failed: {exc}", flush=True)
+            else:
+                healed = [str(r["model"]) for r in results if r.get("healed")]
+                if healed:
+                    print(f"tab self-heal rebuilt: {', '.join(healed)}", flush=True)
+            if stop_requested.wait(TAB_HEAL_INTERVAL_S):
+                return
+
+    thread = threading.Thread(target=_loop, name="tab-self-heal", daemon=True)
+    thread.start()
+    return thread
+
+
 def cmd_stop() -> None:
     pids = chrome_pids()
     if not pids:
@@ -405,7 +550,8 @@ def cmd_serve() -> None:
     Designed for a systemd Type=simple unit: when the monitored Chrome
     dies, this exits non-zero so `Restart=on-failure` relaunches it.
     SIGTERM/SIGINT triggers a full `stop` (kill Chrome, clean state) and
-    exits 0 so systemd treats a manual stop as clean.
+    exits 0 so systemd treats a manual stop as clean. A daemon thread also
+    rebuilds model tabs whose hCaptcha never loaded.
     """
     stop_requested = threading.Event()
 
@@ -416,6 +562,9 @@ def cmd_serve() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
 
     cmd_start()
+    # Tabs that miss the 45s startup window are rebuilt in the background;
+    # without this the wrapper stays 503 until someone reloads them by hand.
+    _start_tab_healer(WS_FILE.read_text(encoding="utf-8").strip(), stop_requested)
     print("monitoring Chrome; SIGTERM to stop", flush=True)
     while not stop_requested.is_set():
         if not port_open(DEBUG_PORT):
@@ -428,7 +577,9 @@ def cmd_serve() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["start", "serve", "status", "stop"])
+    parser.add_argument(
+        "command", choices=["start", "serve", "status", "stop", "recreate-tabs"],
+    )
     args = parser.parse_args()
     if args.command == "start":
         cmd_start()
@@ -436,6 +587,8 @@ def main() -> None:
         cmd_serve()
     elif args.command == "status":
         cmd_status()
+    elif args.command == "recreate-tabs":
+        cmd_recreate_tabs()
     else:
         cmd_stop()
 

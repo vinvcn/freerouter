@@ -222,6 +222,7 @@ Reloading Clash briefly drops active proxy connections.
 python3 scripts/ph_chrome.py start     # launch + open labeled tabs
 python3 scripts/ph_chrome.py status
 python3 scripts/ph_chrome.py stop
+python3 scripts/ph_chrome.py recreate-tabs  # rebuild stuck tabs (stop the wrapper first)
 ```
 
 It launches a separate Chrome with:
@@ -363,7 +364,7 @@ Current Chrome-owning instances:
 
 | Unit | Type | Role |
 |---|---|---|
-| `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
+| `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; a background thread retries (15s, then every 60s) by rebuilding only the tabs that still have no hCaptcha widget in a fresh browser context. Exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
 | `nim-openai@<name>.service` | `simple` | Starts the retained Kimi wrapper once its WS file exists. `Restart=on-failure`. |
 | `nim-playground@<escaped-node__model>.service` | `simple` | Starts an additional model wrapper against the same node Chrome; the installer supplies the shared Chrome unit and literal instance directory (escaped `%i` is not a filesystem path). |
 
@@ -419,7 +420,27 @@ OpenCode read tool via PH           -> 200, correct heading
 
 The dedicated Chrome is independent of the normal desktop browser. Do not
 close it; `ph_chrome.py start` can reopen it and prints a new WS URL. Restart
-the wrapper with that URL.
+the wrapper with that URL. `start` also deletes any stale `ph-chrome.ws` from a
+previous boot before waiting for Chrome, so the wrapper's `ExecStartPre` cannot
+bind to a dead browser WebSocket UUID (that made every CDP call 404 after a
+reboot until the wrapper was restarted). If the wrapper loses its endpoint at
+runtime, `CDPClient` re-resolves the current URL from `/json/version` once
+before failing.
+
+If a Playground tab renders but never loads hCaptcha (AWS WAF challenge loop or
+an incomplete React stream), `ph_chrome.py serve` rebuilds it automatically: a
+background thread re-checks every model tab after 15s and then every 60s,
+closing and recreating only the stuck tabs in a fresh browser context. Manual
+tabs already loaded are left untouched. To recover immediately instead of
+waiting, stop that node's wrappers and rebuild the tabs yourself:
+
+```bash
+systemctl --user stop 'nim-openai@*' 'nim-playground@*'   # wrappers for this node
+NIM_INSTANCE=kimi-k3.1-pro-ph01 \
+NIM_INSTANCE_DIR=~/.local/share/nim-openai/instances/kimi-k3.1-pro-ph01 \
+NIM_PH_CHROME_PORT=9333 NIM_PH_PROXY=http://127.0.0.1:17897 \
+scripts/ph_chrome.py recreate-tabs
+```
 
 Tests:
 

@@ -158,3 +158,157 @@ async def test_model_owner_is_not_hardcoded_to_kimi():
         upstream=None,
     )
     assert (await backend.models())[0]["owned_by"] == "stepfun-ai"
+
+
+def test_cmd_start_clears_stale_ws_file_before_waiting(monkeypatch, tmp_path):
+    """A previous boot's ph-chrome.ws must never satisfy the wrapper's wait."""
+    chrome = load_chrome(monkeypatch)
+    ws_file = tmp_path / "ph-chrome.ws"
+    ws_file.write_text("ws://127.0.0.1:9999/devtools/browser/stale-uuid\n")
+    state_file = tmp_path / "ph-chrome.json"
+    state_file.write_text("{}\n")
+    monkeypatch.setattr(chrome, "WS_FILE", ws_file)
+    monkeypatch.setattr(chrome, "STATE_FILE", state_file)
+    monkeypatch.setattr(chrome, "PID_FILE", tmp_path / "ph-chrome.pid")
+    monkeypatch.setattr(chrome, "check_proxy_listener", lambda: None)
+    monkeypatch.setattr(chrome, "chrome_pids", lambda: [])
+    monkeypatch.setattr(chrome, "launch_chrome", lambda: None)
+    monkeypatch.setattr(chrome, "wait_for_ws", lambda timeout=30.0: "ws://fresh-uuid")
+
+    async def fake_ensure_tabs(ws_url):
+        assert ws_url == "ws://fresh-uuid"
+        return []
+
+    monkeypatch.setattr(chrome, "ensure_tabs", fake_ensure_tabs)
+
+    chrome.cmd_start()
+
+    assert ws_file.read_text().strip() == "ws://fresh-uuid"
+    assert state_file.exists()
+
+
+def test_recreate_tabs_closes_stuck_and_recreates_in_fresh_context(
+    monkeypatch, tmp_path,
+):
+    chrome = load_chrome(monkeypatch)
+    model = PLAYGROUND_MODELS[2]
+    monkeypatch.setattr(chrome, "enabled_models", lambda: [model])
+    monkeypatch.setattr(
+        chrome, "ws_url_from_marker", lambda: "ws://127.0.0.1:9999/devtools/browser/x",
+    )
+
+    class FakeCDP:
+        def __init__(self):
+            self.closed: list[str] = []
+            self.created = None
+
+        async def connect(self):
+            pass
+
+        async def send(self, method, params=None):
+            if method == "Target.getTargets":
+                if self.created:
+                    return {"targetInfos": [
+                        {"targetId": "fresh", "type": "page", "url": model.page_url},
+                    ]}
+                if self.closed:
+                    return {"targetInfos": []}
+                return {"targetInfos": [
+                    {"targetId": "stuck", "type": "page", "url": model.page_url},
+                ]}
+            if method == "Target.closeTarget":
+                self.closed.append(params["targetId"])
+                return {}
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "fresh-context"}
+            if method == "Target.createTarget":
+                self.created = params
+                return {"targetId": "fresh"}
+            raise AssertionError(method)
+
+        async def attach(self, target_id):
+            return target_id
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            return {"hcaptcha": "object", "widget": True}
+
+        async def close(self):
+            pass
+
+    cdp = FakeCDP()
+    monkeypatch.setattr(chrome, "CDPClient", lambda *args, **kwargs: cdp)
+
+    chrome.cmd_recreate_tabs()
+
+    assert cdp.closed == ["stuck"]
+    assert cdp.created == {
+        "url": model.page_url,
+        "browserContextId": "fresh-context",
+        "background": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_heal_tabs_keeps_ready_tab_and_rebuilds_stuck_one(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    ready_model, stuck_model = PLAYGROUND_MODELS[0], PLAYGROUND_MODELS[2]
+    monkeypatch.setattr(chrome, "enabled_models", lambda: [ready_model, stuck_model])
+
+    class FakeCDP:
+        def __init__(self):
+            self.targets = [
+                {"targetId": "ready-kimi", "type": "page", "url": ready_model.page_url},
+                {"targetId": "stuck-step", "type": "page", "url": stuck_model.page_url},
+            ]
+            self.closed = []
+            self.created = None
+
+        async def connect(self):
+            pass
+
+        async def send(self, method, params=None):
+            if method == "Target.getTargets":
+                return {"targetInfos": list(self.targets)}
+            if method == "Target.closeTarget":
+                self.closed.append(params["targetId"])
+                self.targets = [
+                    t for t in self.targets if t["targetId"] != params["targetId"]
+                ]
+                return {}
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "heal-context"}
+            if method == "Target.createTarget":
+                self.created = params
+                self.targets.append({
+                    "targetId": "fresh-step", "type": "page",
+                    "url": stuck_model.page_url,
+                })
+                return {"targetId": "fresh-step"}
+            raise AssertionError(method)
+
+        async def attach(self, target_id):
+            return target_id
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            if session_id == "stuck-step":
+                return {"hcaptcha": "undefined", "widget": False}
+            return {"hcaptcha": "object", "widget": True}
+
+        async def close(self):
+            pass
+
+    cdp = FakeCDP()
+    monkeypatch.setattr(chrome, "CDPClient", lambda *args, **kwargs: cdp)
+
+    results = await chrome._heal_tabs("ws://test")
+
+    assert cdp.closed == ["stuck-step"]
+    assert cdp.created == {
+        "url": stuck_model.page_url,
+        "browserContextId": "heal-context",
+        "background": False,
+    }
+    assert [(r["model"], r["healed"]) for r in results] == [
+        (ready_model.public_id, False),
+        (stuck_model.public_id, True),
+    ]

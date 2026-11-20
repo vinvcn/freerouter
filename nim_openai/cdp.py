@@ -5,6 +5,8 @@ import contextlib
 import itertools
 import json
 import logging
+import urllib.parse
+import urllib.request
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
@@ -12,6 +14,33 @@ import websockets
 
 
 log = logging.getLogger(__name__)
+
+
+def browser_ws_from_http(ws_url: str) -> str | None:
+    """Fetch the current browser WebSocket URL via /json/version.
+
+    Chrome rotates the browser UUID in the WebSocket path whenever the
+    browser target is recreated, so a URL captured at wrapper startup can
+    go stale (every call then 404s). The dedicated Chrome profiles serve
+    /json/version; the default desktop profile may 404, in which case this
+    returns None and the caller re-raises the original error.
+    """
+    parsed = urllib.parse.urlsplit(ws_url)
+    if parsed.scheme != "ws" or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port or 80
+    except ValueError:
+        return None
+    try:
+        with urllib.request.urlopen(
+            f"http://{parsed.hostname}:{port}/json/version", timeout=2,
+        ) as response:
+            data = json.load(response)
+    except Exception:  # noqa: BLE001 - resolution is best effort
+        return None
+    url = data.get("webSocketDebuggerUrl")
+    return url if isinstance(url, str) and url else None
 
 
 class CDPError(RuntimeError):
@@ -85,19 +114,36 @@ class CDPClient:
             except Exception as exc:  # noqa: BLE001 - observers are optional
                 log.debug("CDP event listener failed: %s", exc)
 
+    async def _open(self, url: str) -> Any:
+        ws = await websockets.connect(
+            url,
+            max_size=16 * 1024 * 1024,
+            open_timeout=self.timeout,
+            close_timeout=5,
+        )
+        self._recv_task = asyncio.create_task(self._recv_loop())
+        return ws
+
     async def connect(self) -> None:
         if self._ws is not None:
             return
         async with self._connect_lock:
             if self._ws is not None:
                 return
-            self._ws = await websockets.connect(
-                self.ws_url,
-                max_size=16 * 1024 * 1024,
-                open_timeout=self.timeout,
-                close_timeout=5,
-            )
-            self._recv_task = asyncio.create_task(self._recv_loop())
+            try:
+                self._ws = await self._open(self.ws_url)
+            except Exception as exc:
+                # The browser UUID changes whenever Chrome recreates its
+                # browser target (restart, crash recovery). Re-resolve once
+                # from /json/version before giving up.
+                fresh = await asyncio.to_thread(browser_ws_from_http, self.ws_url)
+                if not fresh or fresh == self.ws_url:
+                    raise
+                log.warning(
+                    "CDP endpoint rejected (%s); retrying with %s", exc, fresh,
+                )
+                self.ws_url = fresh
+                self._ws = await self._open(fresh)
             log.debug("CDP connected to %s", self.ws_url)
 
     async def close(self) -> None:
