@@ -129,6 +129,7 @@ class RouterBackend:
         self._refresh_lock = asyncio.Lock()
         self._route_lock = asyncio.Lock()
         self._last_scan = time.time() - 15
+        self._health_cache: dict[str, tuple[bool, float]] = {}
         self._affinity: dict[tuple[str, str], tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}
         self._next: dict[str, int] = {}
@@ -178,8 +179,39 @@ class RouterBackend:
             return candidates[0]
         raise _not_found(model)
 
+    async def _healthy_instances(self, names: list[str]) -> set[str]:
+        """Probe candidates in parallel; cache successes, not failures."""
+        now = time.monotonic()
+        due = [
+            name for name in names
+            if not self._health_cache.get(name, (False, 0.0))[0]
+            or now - self._health_cache[name][1] >= 5
+        ]
+        if due:
+            async def probe(name: str) -> tuple[str, bool]:
+                inst = self.instances[name]
+                try:
+                    response = await self._get_client().get(
+                        inst["url"] + "/health", timeout=2.0,
+                    )
+                    ok = (
+                        response.status_code == 200
+                        and response.json().get("ok") is True
+                    )
+                except Exception:
+                    ok = False
+                return name, ok
+
+            checked = await asyncio.gather(*(probe(name) for name in due))
+            for name, ok in checked:
+                if ok:
+                    self._health_cache[name] = (True, now)
+                else:
+                    self._health_cache.pop(name, None)
+        return {name for name in names if self._health_cache.get(name, (False, 0))[0]}
+
     async def _select(self, body: dict[str, Any]) -> tuple[str, dict[str, str]]:
-        """Reuse a same-model affinity slot; otherwise least-loaded node."""
+        """Reuse healthy affinity; otherwise choose a healthy free node."""
         await self.refresh()
         model = str(body.get("model") or "")
         pinned = self._pinned_route(model)
@@ -194,11 +226,11 @@ class RouterBackend:
                 for key, (name, seen) in self._affinity.items()
                 if name in self.instances and now - seen < self.cfg.router_affinity_ttl_s
             }
-            candidates = sorted(
+            registered = sorted(
                 name for name, entry in self.instances.items()
                 if entry["model"] == model
             )
-            if not candidates:
+            if not registered:
                 if model_by_public_id(model) is not None:
                     raise OpenAIError(
                         f"No local instances are available for `{model}`.",
@@ -207,6 +239,17 @@ class RouterBackend:
                         code="no_instances",
                     )
                 raise _not_found(model)
+        healthy = await self._healthy_instances(registered)
+        async with self._route_lock:
+            now = time.monotonic()
+            candidates = [name for name in registered if name in healthy]
+            if not candidates:
+                raise OpenAIError(
+                    f"No healthy local instances are available for `{model}`.",
+                    status_code=503,
+                    error_type="server_error",
+                    code="no_healthy_instances",
+                )
             key = (model, session_key(body))
             sticky = self._affinity.get(key, (None, 0.0))[0]
             if sticky in candidates and self._inflight.get(sticky, 0) < 2:
@@ -290,14 +333,11 @@ class RouterBackend:
 
     async def health(self) -> dict[str, Any]:
         await self.refresh()
-        statuses: list[dict[str, Any]] = []
-        for name, inst in self.instances.items():
-            try:
-                response = await self._get_client().get(inst["url"] + "/health", timeout=5.0)
-                ok = response.status_code == 200 and response.json().get("ok") is True
-                statuses.append({"name": name, "ok": ok})
-            except Exception as exc:  # noqa: BLE001 - health reports failures
-                statuses.append({"name": name, "ok": False, "error": str(exc)})
+        healthy = await self._healthy_instances(list(self.instances))
+        statuses = [
+            {"name": name, "ok": name in healthy}
+            for name in self.instances
+        ]
         return {
             "ok": bool(statuses) and all(s["ok"] for s in statuses),
             "router": self.cfg.router_default,
@@ -314,6 +354,10 @@ class RouterBackend:
             if time.time() - self._last_scan < 15:
                 return
             self.instances = discover_instances(self.cfg.router_instances_dir)
+            self._health_cache = {
+                name: value for name, value in self._health_cache.items()
+                if name in self.instances
+            }
             for name in self.instances:
                 self._inflight.setdefault(name, 0)
             self._last_scan = time.time()

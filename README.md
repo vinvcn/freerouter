@@ -490,10 +490,14 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   node (2 local in-flight requests) spills to the least-loaded free node.
   Affinity expires after 5 minutes, so frozen/idle nodes lose old stickiness
   naturally; no keepalive or special frozen health check is needed.
+  Before automatic selection, the router probes candidate `/health`
+  endpoints in parallel (2 s timeout), caching only successful results for
+  5 s; failures are retried on the next request. Unhealthy nodes, including
+  stale affinity targets, are skipped. If none are healthy, the router
+  returns 503 with `{"error":{"code":"no_healthy_instances", …}}`.
   `NIM_ROUTER_AFFINITY_TTL_S` changes the
   affinity expiry (default 300 s, aligned with idle page freezing).
-  `{"error":{"code":"model_not_found", …}}`. No implicit failover to
-  another country.
+  Explicit `@node` requests never fail over to another country.
 - `GET /v1/models` lists enabled model groups and `@node` aliases;
   `GET /health` returns each wrapper's health. Unknown names return
   `model_not_found`; a registered model without wrappers returns `no_instances`.

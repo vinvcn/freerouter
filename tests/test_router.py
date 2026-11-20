@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import httpx
@@ -10,7 +11,7 @@ from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
 from nim_openai import nim_pool
 from nim_openai.nim_pool import NimKeyPool, load_api_keys, parse_api_keys
-from nim_openai.router import RouterBackend, discover_instances
+from nim_openai.router import RouterBackend, discover_instances, session_key
 from nim_openai.server import create_app
 
 
@@ -53,6 +54,9 @@ async def test_models_route_independently_and_pinned_sse_keeps_name(tmp_path) ->
         router_instances_dir=str(tmp_path / "instances"),
         router_api_keys_file=str(tmp_path / "no-keys.env"),
     ))
+    router._health_cache = {
+        name: (True, time.monotonic()) for name in router.instances
+    }
     first, _ = await router._select({
         "model": "playground/stepfun-ai/step-5-preview",
         "messages": [{"role": "user", "content": "one"}],
@@ -105,6 +109,9 @@ async def test_full_model_group_round_robins_and_releases(tmp_path) -> None:
         router_instances_dir=str(tmp_path / "instances"),
         router_api_keys_file=str(tmp_path / "no-keys.env"),
     ))
+    router._health_cache = {
+        name: (True, time.monotonic()) for name in router.instances
+    }
     body = {
         "model": "playground/stepfun-ai/step-5-preview",
         "messages": [{"role": "user", "content": "one"}],
@@ -194,6 +201,7 @@ class FakeClient:
         self.responses = responses
         self.stream_calls: list[tuple[str, Any, dict | None]] = []
         self.post_calls: list[tuple[str, Any, dict | None]] = []
+        self.get_calls: list[str] = []
 
     def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None) -> FakeStreamResponse:
         self.stream_calls.append(
@@ -205,8 +213,12 @@ class FakeClient:
         self.post_calls.append((url, json, headers))
         return self.responses[url]
 
-    async def get(self, url: str) -> FakeHTTPResponse:
-        return self.responses[url]
+    async def get(self, url: str, timeout: float | None = None) -> FakeHTTPResponse:
+        self.get_calls.append(url)
+        result = self.responses[url]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
@@ -259,7 +271,9 @@ async def test_unknown_model_is_openai_error(tmp_path, monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_non_stream_forwarded_without_rewrite(tmp_path, monkeypatch) -> None:
     ok = FakeHTTPResponse(200, {"id": "1", "object": "chat.completion", "usage": {"total_tokens": 7}})
-    backend, client, fake = make_router_app(tmp_path, monkeypatch, {URL: ok})
+    backend, client, fake = make_router_app(tmp_path, monkeypatch, {
+        URL: ok, "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    })
     # default name must reach the wrapper byte-for-byte: no rewrite
     body = {"model": "playground/moonshotai/kimi-k3.1-pro", "messages": [{"role": "user", "content": "hi"}]}
     r = await client.post("/v1/chat/completions", json=body)
@@ -554,3 +568,103 @@ async def test_metrics_expose_nim_accounts_without_keys(tmp_path, monkeypatch) -
     assert "secret-a" not in r.text and "secret-b" not in r.text
     await client.aclose()
     await backend.close()
+
+
+def healthy_router(tmp_path, monkeypatch, responses: dict[str, Any]) -> RouterBackend:
+    for name, port in (("kimi-k3.1-pro-ph01", 8000), ("kimi-k3.1-pro-vietnam01", 8001)):
+        make_instance(tmp_path, name, port)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    fake = FakeClient(responses)
+    monkeypatch.setattr(RouterBackend, "_get_client", lambda self: fake)
+    return router
+
+
+@pytest.mark.asyncio
+async def test_auto_route_skips_unhealthy_instances_and_stale_affinity(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(503, {"ok": False}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    router._affinity[(model, session_key({"messages": [{"role": "user", "content": "one"}]}))] = (
+        "kimi-k3.1-pro-ph01", time.monotonic(),
+    )
+    chosen, _ = await router._select({
+        "model": model, "messages": [{"role": "user", "content": "one"}],
+    })
+    assert chosen == "kimi-k3.1-pro-vietnam01"
+    assert router._inflight == {"kimi-k3.1-pro-ph01": 0, "kimi-k3.1-pro-vietnam01": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    FakeHTTPResponse(503, {"ok": False}),
+    ConnectionError("connect refused"),
+])
+async def test_auto_route_returns_503_when_every_instance_is_unhealthy(
+    tmp_path, monkeypatch, response,
+) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": response,
+        "http://127.0.0.1:8001/health": ConnectionError("connect refused"),
+    })
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "one"}],
+        })
+    assert exc.value.status_code == 503
+    assert exc.value.code == "no_healthy_instances"
+    assert sum(router._inflight.values()) == 0
+    # A failure is never cached: a wrapper that becomes healthy is visible
+    # on the next request rather than after a recovery delay.
+    router._get_client().responses["http://127.0.0.1:8000/health"] = FakeHTTPResponse(200, {"ok": True})
+    router._get_client().responses["http://127.0.0.1:8001/health"] = FakeHTTPResponse(200, {"ok": True})
+    chosen, _ = await router._select({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    })
+    assert chosen in router.instances
+
+
+@pytest.mark.asyncio
+async def test_auto_route_recovers_after_health_probe_and_uses_cache(tmp_path, monkeypatch) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    first, _ = await router._select(body)
+    second, _ = await router._select(body)
+    assert first == second == "kimi-k3.1-pro-ph01"
+    fake = router._get_client()
+    router.instances["kimi-k3.1-pro-vietnam01"]["url"] = "http://127.0.0.1:9999"
+    await router._select(body)  # both probes still hit the five-second cache
+    assert len(fake.get_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_expired_health_success_is_removed_when_probe_fails(tmp_path, monkeypatch) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    router._health_cache = {
+        "kimi-k3.1-pro-ph01": (True, time.monotonic() - 6),
+        "kimi-k3.1-pro-vietnam01": (True, time.monotonic() - 6),
+    }
+    fake = router._get_client()
+    fake.responses["http://127.0.0.1:8000/health"] = ConnectionError("connect refused")
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    chosen, _ = await router._select(body)
+    assert chosen == "kimi-k3.1-pro-vietnam01"
+    assert "kimi-k3.1-pro-ph01" not in router._health_cache
