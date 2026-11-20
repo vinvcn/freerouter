@@ -26,4 +26,5 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     fi
   done
 fi
-bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/nim-dashboard.py scripts/xvfb-prestart.sh
+# Python files are already covered by ruff and pytest; bash -n only shell scripts.
+bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/xvfb-prestart.sh
