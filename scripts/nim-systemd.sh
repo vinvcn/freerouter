@@ -34,6 +34,8 @@ install -m 0644 systemd/nim-dashboard.service \
   "$UNIT_DIR/nim-dashboard.service"
 install -m 0644 systemd/nim-router.service \
   "$UNIT_DIR/nim-router.service"
+install -m 0644 systemd/nim-lifecycle.service \
+  "$UNIT_DIR/nim-lifecycle.service"
 
 # Find all instances with env files
 INSTANCES=()
@@ -68,6 +70,10 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
       -e "s|__INSTANCE_DIR__|$instance_dir|g" \
       systemd/nim-playground@.service >"$UNIT_DIR/$unit"
   echo "linked $unit -> nim-ph-chrome@${chrome_instance}.service"
+  if [ -n "$SELECTED" ]; then
+    echo "enabling explicitly selected $name"
+    systemctl --user enable "$unit"
+  fi
 done
 
 systemctl --user daemon-reload
@@ -83,12 +89,13 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
     continue
   fi
-  echo "enabling $name"
   if [[ "$name" == *"__"* ]]; then
-    systemctl --user enable "nim-playground@$(systemd-escape "$name").service"
-  else
-    systemctl --user enable "nim-ph-chrome@${name}.service" "nim-openai@${name}.service"
+    # Additional models are enabled only by the lifecycle controller (or an
+    # explicit single-instance install), never by a bulk reinstall.
+    continue
   fi
+  echo "enabling $name"
+  systemctl --user enable "nim-ph-chrome@${name}.service" "nim-openai@${name}.service"
 done
 
 # Restart all instances
@@ -96,6 +103,9 @@ systemctl --user daemon-reload
 for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   name=$(basename "$(dirname "$env_file")")
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
+  if [[ "$name" == *"__"* ]] && [ -z "$SELECTED" ]; then
     continue
   fi
   echo "restarting $name"
@@ -118,4 +128,13 @@ systemctl --user start nim-dashboard.service 2>/dev/null || true
 systemctl --user enable nim-router.service >/dev/null 2>&1 || true
 systemctl --user start nim-router.service 2>/dev/null || true
 
-echo "all instances enabled and restarted"
+LIFECYCLE_CONFIG="$HOME/.local/share/nim-openai/lifecycle.json"
+if [ -f "$LIFECYCLE_CONFIG" ]; then
+  systemctl --user enable --now nim-lifecycle.service
+  echo "lifecycle controller enabled with $LIFECYCLE_CONFIG"
+else
+  echo "lifecycle controller installed but not enabled:"
+  echo "  create $LIFECYCLE_CONFIG first (see config/lifecycle.example.json)"
+fi
+
+echo "retained instances enabled and restarted"
