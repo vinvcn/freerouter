@@ -362,13 +362,15 @@ class RouterBackend:
                 self._inflight.setdefault(name, 0)
             self._last_scan = time.time()
 
-    async def proxy_chat(self, body: dict[str, Any]) -> JSONResponse | StreamingResponse:
+    async def proxy_chat(
+        self, body: dict[str, Any], *, started: float | None = None,
+    ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
         nim_target = self.nim_pool.resolve(model)
         if nim_target is not None:
             base, pinned = nim_target
-            return await self.nim_pool.forward(body, base, pinned)
+            return await self.nim_pool.forward(body, base, pinned, started=started)
         name, inst = await self._select(body)
         payload = dict(body)
         if "@" in model:

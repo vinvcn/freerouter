@@ -25,6 +25,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
+from .sse import SseTokenDetector
 
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
@@ -83,6 +84,8 @@ class _Leaf:
         "errors",
         "routes",
         "sticky",
+        "ttft_ms_total",
+        "ttft_samples",
         "last_error",
         "last_error_ts",
     )
@@ -96,6 +99,8 @@ class _Leaf:
         self.errors = 0
         self.routes = 0
         self.sticky = 0
+        self.ttft_ms_total = 0.0
+        self.ttft_samples = 0
         self.last_error: str | None = None
         self.last_error_ts: float | None = None
 
@@ -213,10 +218,14 @@ class NimKeyPool:
         leaf.cached += int(details.get("cached_tokens") or 0)
 
     def _record_end(
-        self, model: str, index: int, *, ok: bool, error: str | None
+        self, model: str, index: int, *, ok: bool, error: str | None,
+        ttft_s: float | None = None,
     ) -> None:
         leaf = self._leaf(model, index)
         leaf.requests += 1
+        if ok and ttft_s is not None:
+            leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
+            leaf.ttft_samples += 1
         if not ok:
             leaf.errors += 1
             leaf.last_error = error or "upstream error"
@@ -233,8 +242,9 @@ class NimKeyPool:
         return f"HTTP {status}"
 
     def _observe_sse(self, model: str, index: int, chunk: bytes) -> None:
-        # Upstream usage events are complete JSON SSE events.
-        for block in chunk.split(b"\n\n"):
+        # Upstream usage events are complete JSON SSE events; normalize CRLF
+        # so accounts are also counted when an upstream uses Windows endings.
+        for block in chunk.replace(b"\r\n", b"\n").split(b"\n\n"):
             if not block.startswith(b"data:"):
                 continue
             raw = block[5:].strip()
@@ -255,13 +265,17 @@ class NimKeyPool:
         return result
 
     async def forward(
-        self, body: dict[str, Any], base: str, pinned: int | None
+        self, body: dict[str, Any], base: str, pinned: int | None,
+        *, started: float | None = None,
     ) -> JSONResponse | StreamingResponse:
         """Send one chat-completions body upstream with the account key.
 
         The public provider prefix is stripped for the canonical upstream
-        model; responses restore the caller's public model name.
+        model; responses restore the caller's public model name. ``started``
+        carries the router request-entry clock when the caller has one.
         """
+        if started is None:
+            started = time.perf_counter()
         if pinned is None:
             index = await self._auto_select(base, self._session(body))
         else:
@@ -311,19 +325,30 @@ class NimKeyPool:
                 )
 
             async def stream():
+                first_token_s: float | None = None
+                detector = SseTokenDetector()
+                completed = False
                 try:
                     async for chunk in upstream.aiter_bytes():
                         from .router import _restore_stream_model
 
+                        if first_token_s is None and detector.observe(chunk):
+                            first_token_s = time.perf_counter() - started
                         chunk = _restore_stream_model(chunk, public_model)
                         self._observe_sse(base, index, chunk)
                         yield chunk
+                    if first_token_s is None and detector.finish():
+                        first_token_s = time.perf_counter() - started
+                    completed = True
                 finally:
                     await cm.__aexit__(None, None, None)
                     self._release(base, index)
-                    # Headers went out with 200; a client disconnect in the
-                    # middle is not the account's failure.
-                    self._record_end(base, index, ok=True, error=None)
+                    # Only a normally exhausted stream contributes a TTFT
+                    # sample; cancellation and upstream failures do not.
+                    self._record_end(
+                        base, index, ok=True, error=None,
+                        ttft_s=first_token_s if completed else None,
+                    )
 
             return StreamingResponse(stream(), media_type="text/event-stream")
         try:
@@ -366,6 +391,12 @@ class NimKeyPool:
             "errors_total": leaf.errors,
             "routes_total": leaf.routes,
             "sticky_routes": leaf.sticky,
+            "ttft_ms_total": round(leaf.ttft_ms_total, 3),
+            "ttft_samples_total": leaf.ttft_samples,
+            "ttft_ms_avg": (
+                round(leaf.ttft_ms_total / leaf.ttft_samples, 3)
+                if leaf.ttft_samples else None
+            ),
             "last_error": leaf.last_error,
             "last_error_age_s": (
                 round(now - leaf.last_error_ts, 1)

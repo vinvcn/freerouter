@@ -48,6 +48,8 @@ def fake_entry(name: str = "alpha", *, up: bool = True) -> dict:
             "errors_total": 1,
             "prompt_tokens_total": 100,
             "completion_tokens_total": 50,
+            "ttft_ms_total": 1250,
+            "ttft_samples_total": 5,
             "last_error": "boom",
             "last_error_age_s": 3.0,
             "windows": {
@@ -58,6 +60,7 @@ def fake_entry(name: str = "alpha", *, up: bool = True) -> dict:
                 "err_10s": 1,
                 "ptok_10s": 40,
                 "dur_avg_10s": 1.25,
+                "ttft_ms_avg_60s": 250,
                 "tps_60s_rtok": 0.5,
             },
         },
@@ -252,6 +255,75 @@ def test_scope_live_windows_cache_and_reset(dash) -> None:
     assert dash.scope_live(["nim|m|account-1"], now + 1)["tps_1s"] == 0.0
 
 
+def test_ttft_is_weighted_by_completed_streams_and_omits_empty_samples(dash) -> None:
+    now = 1_000_000.0
+    for scope in ("a", "b"):
+        dash.record_scope_sample(scope, now, {
+            "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+            "requests": 0, "errors": 0, "ttft_ms_total": 0,
+            "ttft_samples_total": 0,
+        }, 0)
+    dash.record_scope_sample("a", now + 1, {
+        "prompt_tokens": 10, "completion_tokens": 20, "cached_tokens": 0,
+        "requests": 1, "errors": 0, "ttft_ms_total": 400,
+        "ttft_samples_total": 2,
+    }, 0)
+    dash.record_scope_sample("b", now + 2, {
+        "prompt_tokens": 10, "completion_tokens": 30, "cached_tokens": 0,
+        "requests": 1, "errors": 0, "ttft_ms_total": 900,
+        "ttft_samples_total": 1,
+    }, 0)
+    result = dash.scope_window(["a", "b"], now + 3, 60)
+    assert result["ttft_ms"] == pytest.approx(1300 / 3)
+    assert result["ttft_samples"] == 3
+    assert sum(point[2] for point in result["series"]["ttft"]) == 3
+    assert result["series"]["ttft"][-1][1] == 900
+    assert dash.scope_window(["a"], now + 3, 60)["ttft_ms"] == 200
+
+
+def test_ttft_handles_missing_data_reset_and_long_windows(dash) -> None:
+    now = 1_000_000.0
+    dash.record_scope_sample("a", now, None, None)
+    dash.record_scope_sample("a", now + 1, {
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+        "requests": 0, "errors": 0, "ttft_ms_total": 1000,
+        "ttft_samples_total": 2,
+    }, 0)
+    dash.record_scope_sample("a", now + 2, {
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+        "requests": 0, "errors": 0, "ttft_ms_total": 100,
+        "ttft_samples_total": 1,
+    }, 0)
+    dash.record_scope_sample("a", now + 3, {
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+        "requests": 0, "errors": 0, "ttft_ms_total": 600,
+        "ttft_samples_total": 2,
+    }, 0)
+    result = dash.scope_window(["a"], now + 3, 3600)
+    # The reset sample (100ms / 1) and the following delta (500ms / 1)
+    # both belong to the new process, so neither is discarded.
+    assert result["ttft_ms"] == 300
+    assert result["ttft_samples"] == 2
+    assert result["series"]["ttft"][-1][1:] == [300, 2]
+    assert dash.scope_window(["missing"], now, 300)["series"]["ttft"] == []
+
+
+def test_scope_window_uses_ttft_history_snapshot(dash) -> None:
+    now = 1_000_000.0
+    dash._scope_ttft_rows["a"] = deque([[now, 900.0, 3]])
+    history = (
+        {"a": tuple(dash._scope_rows.get("a") or ())},
+        {"a": tuple(dash._scope_minutes.get("a") or ())},
+        {"a": now - 10}, (), (),
+        {"a": ((now, 300.0, 1),)},
+        {"a": ((now, 300.0, 1),)},
+    )
+    result = dash.scope_window(["a"], now, 300, history=history)
+    assert result["ttft_ms"] == 300
+    assert result["ttft_samples"] == 1
+    assert result["series"]["ttft"] == [[now, 300.0, 1]]
+
+
 def test_scope_24h_hours_and_aggregation(dash) -> None:
     now = time.time()
     dash.record_scope_sample("a", now, {
@@ -336,10 +408,12 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
         dash.record_scope_sample("nim|nim/z-ai/glm-5.3-flash|account-1", ts, {
             "prompt_tokens": 100 + 10 * i, "completion_tokens": 50 + 5 * i,
             "cached_tokens": 20 + 4 * i, "requests": 2 + i, "errors": 0,
+            "ttft_ms_total": 400 + 400 * i, "ttft_samples_total": 2 + i,
         }, 1)
         dash.record_scope_sample("nim|nim/z-ai/glm-5.3-flash|account-2", ts, {
             "prompt_tokens": 60, "completion_tokens": 30, "cached_tokens": 0,
             "requests": 1 + i, "errors": 1 if i == 2 else 0,
+            "ttft_ms_total": 900 + 900 * i, "ttft_samples_total": 1 + i,
         }, 1)
         dash.record_scope_sample("playground", ts, {
             "prompt_tokens": 10 + 2 * i, "completion_tokens": 5,
@@ -359,6 +433,9 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
     assert glm["metrics"]["errors_24h"] == 1
     assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
+    assert glm["metrics"]["ttft_samples"] == 4
+    assert glm["metrics"]["ttft_ms"] == 650
+    assert sum(p[2] for p in glm["series"]["ttft"]) == 4
     pg = providers["playground"]
     assert pg["models"][0]["leaves"][0]["id"] == "alpha"
     assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
@@ -538,6 +615,14 @@ def test_http_routes(dash) -> None:
             assert "requestController.abort()" in html
             assert "未积累部分不计为零" in html
             assert "tps_window" in html and "requests_window" in html
+            assert "__TTFT_CHARTS__" not in html
+            assert 'chartType: "ttftCombo"' in html
+            assert 'data-right-axis", "TTFT ms"' in html
+            assert "ttftSeries[0]" in html
+            assert 'c.lines || [{name: "TPS"' in html
+            assert "drawTtftCombo(cv, lines, c.ttftPoints || [], opts)" in html
+            assert "TPS + TTFT 趋势" in html
+            assert "TTFT 实测" not in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:

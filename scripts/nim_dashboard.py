@@ -53,6 +53,9 @@ DEFAULT_MODEL = os.environ.get(
 DEFAULT_INSTANCE = os.environ.get(
     "NIM_ROUTER_DEFAULT_INSTANCE", "playground/moonshotai/kimi-k3.1-pro@ph01"
 )
+# Load the chart asset once: the overview is served on every refresh and a
+# missing asset should fail at startup, not as an empty HTTP response.
+TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
 
 _lock = threading.Lock()
 # name -> {"config": {...}, "metrics": dict|None, "health": dict|None,
@@ -132,6 +135,11 @@ _scope_hours: dict[str, deque] = {}
 _scope_minutes: dict[str, deque] = {}
 _scope_cum: dict[str, tuple] = {}
 _scope_started: dict[str, float] = {}
+# TTFT is a request-completion weighted average, not a token-weighted rate.
+# Keep its [ts, ms_delta, sample_delta] rows independent from token rows.
+_scope_ttft_rows: dict[str, deque] = {}
+_scope_ttft_minutes: dict[str, deque] = {}
+_scope_ttft_cum: dict[str, tuple[float, int]] = {}
 
 
 def record_scope_sample(
@@ -139,6 +147,7 @@ def record_scope_sample(
 ) -> None:
     """Diff counters into short raw rows and compact long-window buckets."""
     _scope_started.setdefault(scope, now)
+    _record_ttft_sample(scope, now, cum)
     rows = _scope_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
     if cum is None:
         rows.append([now, None, None, None, None, None, inflight])
@@ -153,6 +162,7 @@ def record_scope_sample(
     previous = _scope_cum.get(scope)
     _scope_cum[scope] = current
     if previous is None:
+        _record_ttft_delta(scope, now, 0.0, 0)
         rows.append([now, 0, 0, 0, 0, 0, inflight])
         return
     ptok_d, ctok_d, cached_d, req_d, err_d = (
@@ -175,6 +185,77 @@ def record_scope_sample(
         hours[-1] = [slot] + [a + b for a, b in zip(hours[-1][1:], values)]
     else:
         hours.append([slot] + values)
+
+
+def _record_ttft_sample(scope: str, now: float, cum: dict | None) -> None:
+    """Diff completed streams; never infer TTFT from duration or token usage."""
+    rows = _scope_ttft_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
+    if cum is None or cum.get("ttft_ms_total") is None:
+        rows.append([now, None, None])
+        return
+    current = (
+        float(cum["ttft_ms_total"]), int(cum.get("ttft_samples_total") or 0)
+    )
+    previous = _scope_ttft_cum.get(scope)
+    _scope_ttft_cum[scope] = current
+    if previous is None:
+        _record_ttft_delta(scope, now, 0.0, 0)
+        return
+    if current[0] < previous[0] or current[1] < previous[1]:
+        # Counters reset on restart; everything in the new counter is new.
+        _record_ttft_delta(scope, now, current[0], current[1])
+        return
+    _record_ttft_delta(
+        scope, now, current[0] - previous[0], current[1] - previous[1]
+    )
+
+
+def _record_ttft_delta(
+    scope: str, now: float, ms_delta: float, sample_delta: int
+) -> None:
+    _scope_ttft_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN)).append(
+        [now, ms_delta, sample_delta]
+    )
+    minutes = _scope_ttft_minutes.setdefault(
+        scope, deque(maxlen=MINUTE_HISTORY_LEN)
+    )
+    minute = int(now // MINUTE_S) * MINUTE_S
+    if minutes and minutes[-1][0] == minute:
+        # Replace the row, never mutate a list already captured by a reader.
+        minutes[-1] = [
+            minute,
+            minutes[-1][1] + ms_delta,
+            minutes[-1][2] + sample_delta,
+        ]
+    else:
+        minutes.append([minute, ms_delta, sample_delta])
+
+
+def _ttft_buckets(
+    scopes: list[str], now: float, window: float,
+    rows: dict | None = None, minutes: dict | None = None,
+) -> dict[float, list[float]]:
+    """Return [ms_sum, samples] on the same absolute grid as the TPS chart."""
+    use_minutes = window > RAW_HISTORY_LEN
+    source = (minutes if minutes is not None else _scope_ttft_minutes) \
+        if use_minutes else (rows if rows is not None else _scope_ttft_rows)
+    span = MINUTE_S if use_minutes else 1
+    cut = now - window
+    step = chart_bucket_s(window)
+    origin = _bucket_origin(now, window, step)
+    slots: dict[float, list[float]] = {}
+    for scope in scopes:
+        for ts, ms_delta, sample_delta in reversed(source.get(scope) or ()):
+            if ts + span <= cut:
+                break
+            if ms_delta is None:
+                continue
+            sample_at = max(cut, ts)
+            bucket = origin + int((sample_at - origin) // step) * step
+            cell = slots.setdefault(bucket, [0.0, 0.0])
+            cell[0] += ms_delta
+            cell[1] += sample_delta
+    return slots
 
 
 def _window_sums(rows: deque, now: float, window: float) -> tuple:
@@ -429,6 +510,11 @@ def scope_window(
     scope_started = history[2] if history else _scope_started
     cache_scopes = cache_from if cache_from is not None else scopes
     slots = _scope_buckets(scopes, now, window, scope_rows, scope_minutes)
+    ttft_rows = history[5] if history and len(history) > 5 else _scope_ttft_rows
+    ttft_minutes = (
+        history[6] if history and len(history) > 6 else _scope_ttft_minutes
+    )
+    ttft_slots = _ttft_buckets(scopes, now, window, ttft_rows, ttft_minutes)
     shared_cache = cache_scopes == scopes
     cache_slots = (
         slots if shared_cache else _scope_buckets(
@@ -477,12 +563,20 @@ def scope_window(
         1.0, now - min((scope_started.get(s, now) for s in scopes), default=now)
     ))
     tps_value = round(ctok / elapsed, 3) if slots else None
+    ttft_ms_total = sum(cell[0] for cell in ttft_slots.values())
+    ttft_samples = int(sum(cell[1] for cell in ttft_slots.values()))
+    ttft_series = [
+        [ts, round(cell[0] / cell[1], 3), int(cell[1])]
+        for ts, cell in sorted(ttft_slots.items()) if cell[1] > 0
+    ]
     coverage = min(window, max(0.0, now - min(
         (scope_started.get(s, now) for s in [*scopes, *cache_scopes]), default=now,
     )))
     return {
         "coverage_s": coverage,
         "tps_window": tps_value,
+        "ttft_ms": round(ttft_ms_total / ttft_samples, 3) if ttft_samples else None,
+        "ttft_samples": ttft_samples,
         "tokens_window": {"input": ptok, "output": ctok, "cached": cached},
         "requests_window": reqs,
         "errors_window": errs,
@@ -498,7 +592,7 @@ def scope_window(
         "requests_24h": reqs,
         "errors_24h": errs,
         "series": {
-            "tps": tps, "active": active, "cache": cache,
+            "tps": tps, "active": active, "cache": cache, "ttft": ttft_series,
             "tokens_hourly": tokens, "requests_hourly": requests,
         },
     }
@@ -539,6 +633,8 @@ def router_poll_loop() -> None:
                                 "cached_tokens": st.get("cached_tokens_total"),
                                 "requests": st.get("requests_total"),
                                 "errors": st.get("errors_total"),
+                                "ttft_ms_total": st.get("ttft_ms_total"),
+                                "ttft_samples_total": st.get("ttft_samples_total"),
                             },
                             int(st.get("inflight") or 0),
                         )
@@ -652,6 +748,8 @@ def poll_loop(cfg: dict[str, str]) -> None:
                         "cached_tokens": 0,
                         "requests": metrics.get("requests_total"),
                         "errors": metrics.get("errors_total"),
+                        "ttft_ms_total": metrics.get("ttft_ms_total"),
+                        "ttft_samples_total": metrics.get("ttft_samples_total"),
                     },
                     int(metrics.get("active_streams") or 0),
                 )
@@ -771,6 +869,14 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             {scope: tuple(rows) for scope, rows in _scope_rows.items()},
             {scope: tuple(rows) for scope, rows in _scope_minutes.items()},
             dict(_scope_started), tuple(router_history), tuple(router_minutes),
+            {
+                scope: tuple(rows)
+                for scope, rows in _scope_ttft_rows.items()
+            },
+            {
+                scope: tuple(rows)
+                for scope, rows in _scope_ttft_minutes.items()
+            },
         )
     total_tps_10s = 0.0
     total_tps_60s = 0.0
@@ -782,7 +888,10 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         total_active += int((inst["metrics"] or {}).get("active_streams") or 0)
 
     # Cache identical scope groups (Playground model/provider share one).
-    scope_rows, scope_minutes, scope_started, overflow_history, overflow_minutes = history
+    (
+        scope_rows, scope_minutes, scope_started, overflow_history,
+        overflow_minutes, _ttft_history, _ttft_minute_history,
+    ) = history
     payload_cache: dict[tuple, dict] = {}
 
     def payload(scopes: list[str], cache_from: list[str] | None = None) -> dict:
@@ -1064,7 +1173,8 @@ PAGE = """
   .accounts td { padding: 8px 12px; }
   .accounts td:first-child, .accounts th:first-child { padding-left: 18px; }
   .accounts td:last-child, .accounts th:last-child { padding-right: 18px; }
-  .account-table { min-width: 1080px; }
+  .account-table { min-width: 1130px; }
+  .spark.combo { width: 190px; height: 48px; display: block; }
   .account-row[role="button"] { cursor: pointer; }
   .account-row[role="button"]:hover, .account-row[aria-expanded="true"] { background: #161b22; }
   .account-detail td { padding: 14px 18px 16px; background: #0d1117;
@@ -1504,6 +1614,7 @@ function drawSpark(canvas, values, color) {
   ctx.strokeStyle = color || BLUE; ctx.lineWidth = 1.5; ctx.stroke();
 }
 
+__TTFT_CHARTS__
 // -- cell builders --------------------------------------------------------
 function legendHTML(items) {
   return items.map(([color, text]) =>
@@ -1526,7 +1637,10 @@ function nimCells(m, level) {
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartLabel: trendLabel()},
+     points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
+     ttftPoints: (m.series || {}).ttft,
+     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
      points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末并发`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
@@ -1552,7 +1666,10 @@ function pgCells(m, level) {
   const who = level === "model" ? "模型" : "提供者";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartLabel: trendLabel()},
+     points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
+     ttftPoints: (m.series || {}).ttft,
+     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
      points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末并发`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
@@ -1594,16 +1711,23 @@ function drawCells(panel, cells) {
     const opts = {fixedMax: c.fixedMax, emptyText: c.empty, currentFmt: c.currentFmt,
                   cumulative: c.cumulative,
                   windowStart: DATA.now - windowSeconds(), windowEnd: DATA.now};
-    const lines = (c.lines || [{values: c.points || [], color: c.color}])
+    const lines = (c.lines || [{name: "TPS", values: c.points || [], color: c.color || BLUE}])
       .map(l => ({...l, values: (l.values || []).filter(p => p[1] != null),
                   alwaysVisible: c.allowSingle}));
     const enough = c.allowSingle ? 1 : 2;
-    cv.classList.toggle("is-empty", !lines.some(l => l.values.length >= enough));
+    const comboHasPoints = c.chartType === "ttftCombo" && (
+      lines.some(l => l.values.length) ||
+      (Array.isArray(c.ttftPoints) ? c.ttftPoints : (c.ttftPoints || []).flatMap(s => s.values || [])).length);
+    cv.classList.toggle("is-empty", c.chartType === "ttftCombo"
+      ? !comboHasPoints : !lines.some(l => l.values.length >= enough));
     cv.setAttribute("role", "img");
-    const chartType = c.chartType === "line" ? "折线图"
+    const chartType = c.chartType === "ttftCombo" ? "TPS 柱状图 + TTFT 右轴折线图"
+      : c.chartType === "line" ? "折线图"
       : c.cumulative ? "柱状图 + 右轴累计折线" : "堆叠柱状图";
     cv.setAttribute("aria-label", `${c.label}${chartType}`);
-    if (c.chartType === "line") drawLines(cv, lines, opts);
+    if (c.chartType === "ttftCombo") {
+      drawTtftCombo(cv, lines, c.ttftPoints || [], opts);
+    } else if (c.chartType === "line") drawLines(cv, lines, opts);
     else drawStackedBars(cv, lines, opts);
   });
 }
@@ -1670,7 +1794,7 @@ function modelHTML(m) {
           <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理 · 实时</th>
           <th>TPS · <span data-window-label>5min</span></th>
           <th>请求 · <span data-window-label>5min</span></th><th>错误 · <span data-window-label>5min</span></th>
-          <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS 趋势 · <span data-window-label>5min</span></th><th>最近错误</th>
+          <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS + TTFT 趋势 · <span data-window-label>5min</span><br><span class="sub">左 tokens/s · 右 ms</span></th><th>最近错误</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -1739,8 +1863,14 @@ function renderAggregate(data) {
       .map(line => i ? {...line, alpha: 0.48} : line));
   const cells = [
     {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
-     lines: lines("tps"), legend,
-     chartLabel: `${trendLabel()} · tokens / 秒`},
+     lines: lines("tps"), legend: legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     chartType: "ttftCombo",
+     ttftPoints: [
+       {name: "全局 TTFT", values: (g.series || {}).ttft, color: "#d2a8ff", dash: []},
+       {name: "NIM TTFT", values: (nim.series || {}).ttft, color: NIM_COLOR, dash: [4, 3]},
+       {name: "Playground TTFT", values: (pg.series || {}).ttft, color: PG_COLOR, dash: [4, 3]},
+     ],
+     chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms，无样本不补零）`},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末并发`},
@@ -1823,7 +1953,7 @@ function updateRowCells(tr, leaf, isNode) {
     tr.setAttribute("aria-expanded", String(open));
     tr.setAttribute("aria-controls", detailId(leaf.scope));
   }
-  drawSpark(cells[7].querySelector("canvas.spark"), ((leaf.series || {}).tps || []).map(p => p[1]));
+  drawTtftSpark(cells[7].querySelector("canvas.spark"), (leaf.series || {}).tps, (leaf.series || {}).ttft, leaf.metrics);
 }
 function rowCellsHTML(leaf, isNode) {
   const live = {...(leaf.metrics || {}), series: leaf.series};
@@ -1855,7 +1985,7 @@ function rowCellsHTML(leaf, isNode) {
     <td>${fmtInt(live.requests_window)}</td>
     <td class="${live.errors_window ? "err" : ""}">${fmtInt(live.errors_window)}</td>
     <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
-    <td><canvas class="spark" width="140" height="34"></canvas></td>
+    <td><canvas class="spark combo" width="190" height="48" role="img" aria-label="TPS 柱状图与 TTFT 折线组合图"></canvas></td>
     <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>`;
 }
 function leafRow(leaf, isNode) {
@@ -2357,7 +2487,8 @@ setInterval(tick, 1000);
 
 def overview_page() -> str:
     return (
-        PAGE.replace("__ROUTER_V1__", ROUTER_V1)
+        PAGE.replace("__TTFT_CHARTS__", TTFT_CHARTS)
+        .replace("__ROUTER_V1__", ROUTER_V1)
         .replace("__ROUTER_BASE__", f"http://127.0.0.1:{ROUTER_PORT}")
         .replace("__DEFAULT_MODEL__", DEFAULT_MODEL)
         .replace("__DEFAULT_INSTANCE__", DEFAULT_INSTANCE)

@@ -235,6 +235,7 @@ async def test_metrics_records_non_stream() -> None:
     assert body["ok"] is True
     assert body["requests_total"] == 1
     assert body["active_streams"] == 0
+    assert body["ttft_samples_total"] == 0
     assert body["windows"]["req_60s"] == 1
     # FakeBackend.complete() reports 2 completion tokens.
     assert body["windows"]["tps_60s"] == pytest.approx(2 / 60, rel=1e-2)
@@ -261,6 +262,44 @@ async def test_metrics_records_stream_incrementally() -> None:
     assert body["active_streams"] == 0
     # FakeHandle.usage (2 completion tokens) is picked up mid-stream.
     assert body["windows"]["tps_60s"] == pytest.approx(2 / 60, rel=1e-2)
+    assert body["ttft_samples_total"] == 1
+    assert body["ttft_ms_total"] >= 0
+    assert body["windows"]["ttft_ms_avg_60s"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_ttft_excludes_failed_stream_after_first_token() -> None:
+    class FailedHandle(FakeHandle):
+        async def chunks(self):
+            yield {
+                "choices": [{"index": 0, "delta": {"content": "partial"}}],
+            }
+            raise RuntimeError("upstream broke")
+
+    class FailedBackend(FakeBackend):
+        async def open_stream(self, req):
+            self.handle = FailedHandle()
+            return self.handle
+
+    app = create_app(Config(), backend=FailedBackend())
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    async with client:
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        ) as response:
+            await response.aread()
+    metrics = app.state.metrics.snapshot()
+    assert metrics["ttft_samples_total"] == 0
+    assert metrics["windows"]["ttft_ms_avg_60s"] is None
+    assert metrics["errors_total"] == 1
 
 
 @pytest.mark.asyncio
@@ -282,3 +321,4 @@ async def test_metrics_records_request_error() -> None:
     assert body["errors_total"] == 1
     assert body["windows"]["err_60s"] == 1
     assert body["last_error"] == "upstream down"
+    assert body["ttft_samples_total"] == 0
