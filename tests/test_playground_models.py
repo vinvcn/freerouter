@@ -312,3 +312,21 @@ async def test_heal_tabs_keeps_ready_tab_and_rebuilds_stuck_one(monkeypatch):
         (ready_model.public_id, False),
         (stuck_model.public_id, True),
     ]
+
+
+def test_controller_managed_empty_page_list_is_authoritative(
+    tmp_path, monkeypatch,
+) -> None:
+    node = tmp_path / "node"
+    node.mkdir()
+    (node / "playground-models.json").write_text(
+        '{"version": 1, "managed": true, "models": []}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NIM_INSTANCE_DIR", str(node))
+    monkeypatch.setenv("NIM_PLAYGROUND_PAGES", ",".join(
+        m.public_id for m in PLAYGROUND_MODELS
+    ))
+    chrome = load_chrome(monkeypatch)
+    assert chrome.managed_page_list() is True
+    assert chrome.enabled_models() == []

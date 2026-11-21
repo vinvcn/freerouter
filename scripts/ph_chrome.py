@@ -77,16 +77,51 @@ NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
 HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
 
 
+def managed_page_list() -> bool:
+    pages_file = Path(
+        os.environ.get(
+            "NIM_PLAYGROUND_PAGES_FILE",
+            str(DATA_DIR / "playground-models.json"),
+        )
+    ).expanduser()
+    try:
+        raw = json.loads(pages_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and raw.get("managed") is True
+
+
 def enabled_models() -> list[PlaygroundModel]:
-    """Read public model ids, keeping unverified registry models disabled."""
-    configured = {
-        item.strip()
-        for item in os.environ.get("NIM_PLAYGROUND_PAGES", "").split(",")
-        if item.strip()
-    }
-    return [m for m in PLAYGROUND_MODELS if m.enabled and (
-        not configured or m.public_id in configured
-    )]
+    """Read the controller-managed page list, then the legacy env fallback."""
+    configured: set[str] = set()
+    managed = False
+    pages_file = Path(
+        os.environ.get(
+            "NIM_PLAYGROUND_PAGES_FILE",
+            str(DATA_DIR / "playground-models.json"),
+        )
+    ).expanduser()
+    try:
+        raw = json.loads(pages_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = raw.get("models") or []
+        if isinstance(raw, list):
+            configured = {str(item) for item in raw if str(item).strip()}
+            managed = True
+    except (OSError, ValueError):
+        pass
+    if not managed:
+        configured = {
+            item.strip()
+            for item in os.environ.get("NIM_PLAYGROUND_PAGES", "").split(",")
+            if item.strip()
+        }
+    enabled = [m for m in PLAYGROUND_MODELS if m.enabled]
+    if managed:
+        return [m for m in enabled if m.public_id in configured]
+    if configured:
+        return [m for m in enabled if m.public_id in configured]
+    return enabled
 
 
 WS_FILE = DATA_DIR / "ph-chrome.ws"
@@ -504,6 +539,12 @@ def _start_tab_healer(
         if stop_requested.wait(TAB_HEAL_INITIAL_DELAY_S):
             return
         while not stop_requested.is_set():
+            if managed_page_list():
+                print(
+                    "controller-managed tabs: background healer disabled",
+                    flush=True,
+                )
+                return
             try:
                 results = asyncio.run(_heal_tabs(ws_url))
             except Exception as exc:  # Chrome may be restarting
@@ -562,9 +603,16 @@ def cmd_serve() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
 
     cmd_start()
-    # Tabs that miss the 45s startup window are rebuilt in the background;
-    # without this the wrapper stays 503 until someone reloads them by hand.
-    _start_tab_healer(WS_FILE.read_text(encoding="utf-8").strip(), stop_requested)
+    if managed_page_list():
+        # The lifecycle controller is the only tab healer once it owns the
+        # allow-list; a second background healer would race model release.
+        print("controller-managed tabs: background healer disabled", flush=True)
+    else:
+        # Tabs that miss the 45s startup window are rebuilt in the background;
+        # without this the wrapper stays 503 until someone reloads them.
+        _start_tab_healer(
+            WS_FILE.read_text(encoding="utf-8").strip(), stop_requested,
+        )
     print("monitoring Chrome; SIGTERM to stop", flush=True)
     while not stop_requested.is_set():
         if not port_open(DEBUG_PORT):
