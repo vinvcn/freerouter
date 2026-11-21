@@ -113,8 +113,34 @@ def test_stream_tokens_not_double_counted() -> None:
     assert snap["requests_total"] == 1
 
 
+def test_ttft_is_recorded_at_successful_stream_completion(monkeypatch) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(metrics_mod, "time", clock)
+    m = Metrics()
+    m.record_end(stream=True, status="ok", duration_s=1.0, ttft_s=0.25)
+    m.record_end(stream=True, status="ok", duration_s=1.0, ttft_s=0.75)
+    snap = m.snapshot()
+    assert snap["ttft_ms_total"] == 1000
+    assert snap["ttft_samples_total"] == 2
+    assert snap["windows"]["ttft_ms_avg_60s"] == 500
+    clock.advance(61)
+    assert m.snapshot()["windows"]["ttft_ms_avg_60s"] is None
+
+
+def test_ttft_excludes_non_stream_errors_and_missing_tokens() -> None:
+    m = Metrics()
+    m.record_end(stream=False, status="ok", duration_s=1.0, ttft_s=0.25)
+    m.record_end(stream=True, status="ok", duration_s=1.0)
+    m.record_end(stream=True, status="error", duration_s=1.0, ttft_s=0.25)
+    snap = m.snapshot()
+    assert snap["ttft_ms_total"] == 0
+    assert snap["ttft_samples_total"] == 0
+    assert snap["windows"]["ttft_ms_avg_60s"] is None
+
+
 def test_record_tokens_ignores_zero_deltas() -> None:
     m = Metrics()
     m.record_tokens()
     assert m.snapshot()["requests_total"] == 0
     assert m.snapshot()["windows"]["tps_60s"] == 0.0
+    assert m.snapshot()["windows"]["ttft_ms_avg_60s"] is None

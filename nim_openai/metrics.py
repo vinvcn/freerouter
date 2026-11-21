@@ -37,6 +37,8 @@ class Metrics:
         self._prompt_tokens_total = 0
         self._completion_tokens_total = 0
         self._active_streams = 0
+        self._ttft_ms_total = 0.0
+        self._ttft_samples_total = 0
         self._last_error: str | None = None
         self._last_error_ts: float | None = None
 
@@ -94,6 +96,7 @@ class Metrics:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
+        ttft_s: float | None = None,
         error: str | None = None,
     ) -> None:
         """Finish a previously received request; never increment its count.
@@ -103,6 +106,10 @@ class Metrics:
         """
         now = time.time()
         ok = status == "ok"
+        ttft_ms = (
+            max(0.0, float(ttft_s)) * 1000
+            if ok and stream and ttft_s is not None else None
+        )
         with self._lock:
             if stream:
                 self._active_streams = max(0, self._active_streams - 1)
@@ -112,6 +119,9 @@ class Metrics:
                 self._last_error_ts = now
             self._prompt_tokens_total += max(0, int(prompt_tokens))
             self._completion_tokens_total += max(0, int(completion_tokens))
+            if ttft_ms is not None:
+                self._ttft_ms_total += ttft_ms
+                self._ttft_samples_total += 1
             self._events.append(
                 {
                     "kind": "end",
@@ -121,6 +131,7 @@ class Metrics:
                     "ptok": max(0, int(prompt_tokens)),
                     "ctok": max(0, int(completion_tokens)),
                     "rtok": max(0, int(reasoning_tokens)),
+                    "ttft_ms": ttft_ms,
                     "error": error,
                 }
             )
@@ -147,6 +158,7 @@ class Metrics:
                 reqs = 0
                 errs = 0
                 durs: list[float] = []
+                ttfts: list[float] = []
                 for ev in self._events:
                     if ev["ts"] < cutoff:
                         continue
@@ -158,6 +170,11 @@ class Metrics:
                         if not ev["ok"]:
                             errs += 1
                         durs.append(ev["dur"])
+                        if ev["ttft_ms"] is not None:
+                            ttfts.append(ev["ttft_ms"])
+                stats[f"ttft_ms_avg_{int(w)}s"] = (
+                    round(sum(ttfts) / len(ttfts), 3) if ttfts else None
+                )
                 stats[f"tps_{int(w)}s"] = round(ctok / w, 3)
                 stats[f"req_{int(w)}s"] = reqs
                 stats[f"err_{int(w)}s"] = errs
@@ -181,6 +198,8 @@ class Metrics:
                 "errors_total": self._errors_total,
                 "prompt_tokens_total": self._prompt_tokens_total,
                 "completion_tokens_total": self._completion_tokens_total,
+                "ttft_ms_total": round(self._ttft_ms_total, 3),
+                "ttft_samples_total": self._ttft_samples_total,
                 "last_error": self._last_error,
                 "last_error_age_s": (
                     round(now - self._last_error_ts, 1)

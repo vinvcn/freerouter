@@ -542,6 +542,29 @@ completion only updates its success/error status. In-flight requests remain
 included in request totals and are also shown separately as active streams.
 One aggregator serves a realtime panel for every instance:
 
+TTFT is measured from request entry to the first token-bearing delta
+(`content`, `reasoning_content`, or `tool_calls`); role-only, usage and
+finish chunks do not start the clock. Only normally completed streaming
+requests contribute a sample. Non-stream requests, monitor probes,
+upstream failures and cancellations are excluded. `/metrics` exposes
+`ttft_ms_total` and `ttft_samples_total`, plus `ttft_ms_avg_1s`,
+`ttft_ms_avg_10s` and `ttft_ms_avg_60s`. The dashboard converts those
+cumulative counters into sample-weighted window means per node/account,
+model, provider and globally; missing samples stay `null` and are never
+drawn as zero. TPS and TTFT share one chart: TPS bars use the left
+axis, TTFT is a purple line on the right `ms` axis.
+
+TTFT limits: it is measured inside the serving process, so it excludes
+the client→proxy network hop; queueing and captcha/token work before the
+first token are included. Only completed streams contribute, so a stream
+that is cancelled after its first token never enters the average.
+Windows use sample-weighted means only (no p50/p95), and the dashboard
+quantizes cumulative counters to its one-second poll. The first sample
+seen after a process starts has no baseline and is not counted; later
+samples are. When integrating with the monitor-probe feature, keep the
+signed probe exclusion so synthetic health probes never enter business
+TTFT samples.
+
 ```bash
 systemctl --user status nim-dashboard.service   # installed by nim-systemd.sh
 firefox http://127.0.0.1:8010/                  # realtime panel

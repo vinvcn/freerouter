@@ -21,6 +21,7 @@ from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
+from .sse import SseTokenDetector, payload_has_token
 
 
 log = logging.getLogger(__name__)
@@ -102,6 +103,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = f"req-{uuid.uuid4().hex[:12]}"
     metrics: Metrics = request.app.state.metrics
     started = time.perf_counter()
+    first_token_s: float | None = None
     is_stream = False
     monitor_probe = False
     request_counted = False
@@ -115,7 +117,13 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             int(details.get("reasoning_tokens") or 0),
         )
 
-    def _finish(status: str, usage: dict[str, Any] | None = None, error: str | None = None) -> None:
+    def _finish(
+        status: str,
+        usage: dict[str, Any] | None = None,
+        error: str | None = None,
+        *,
+        completed: bool = True,
+    ) -> None:
         if monitor_probe or not request_counted:
             return
         # Streamed requests report tokens incrementally via record_tokens,
@@ -125,6 +133,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             stream=is_stream,
             status=status,
             duration_s=time.perf_counter() - started,
+            ttft_s=first_token_s if completed else None,
             prompt_tokens=ptok,
             completion_tokens=ctok,
             reasoning_tokens=rtok,
@@ -162,7 +171,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
-            response = await backend.proxy_chat(body)
+            response = await backend.proxy_chat(body, started=started)
             if is_stream:
                 if isinstance(response, StreamingResponse):
                     # The response is not complete until its body finishes.
@@ -170,15 +179,27 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     original_stream = response.body_iterator
 
                     async def tracked_stream():
+                        nonlocal first_token_s
                         error_text = None
+                        completed = False
+                        detector = SseTokenDetector()
                         try:
                             async for chunk in original_stream:
+                                if first_token_s is None and detector.observe(chunk):
+                                    first_token_s = time.perf_counter() - started
                                 yield chunk
+                            if first_token_s is None and detector.finish():
+                                first_token_s = time.perf_counter() - started
+                            completed = True
                         except Exception as exc:
                             error_text = f"{type(exc).__name__}: {exc}"
                             raise
                         finally:
-                            _finish("error" if error_text else "ok", error=error_text)
+                            _finish(
+                                "error" if error_text else "ok",
+                                error=error_text,
+                                completed=completed,
+                            )
 
                     response.body_iterator = tracked_stream()
                 else:
@@ -210,7 +231,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         handle = await backend.open_stream(req)
 
         async def event_stream():
+            nonlocal first_token_s
             error_text: str | None = None
+            completed = False
             seen_ptok = seen_ctok = seen_rtok = 0
 
             def _track_usage() -> None:
@@ -228,9 +251,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
             try:
                 async for chunk in handle.chunks():
+                    if first_token_s is None and payload_has_token(chunk):
+                        first_token_s = time.perf_counter() - started
                     _track_usage()
                     yield sse_event(chunk)
                 yield "data: [DONE]\n\n"
+                completed = True
             except Exception as exc:
                 # Headers are already sent; close the stream and log.
                 error_text = f"{type(exc).__name__}: {exc}"
@@ -238,7 +264,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             finally:
                 _track_usage()
                 await handle.close()
-                _finish("error" if error_text else "ok", error=error_text)
+                _finish(
+                    "error" if error_text else "ok",
+                    error=error_text,
+                    completed=completed,
+                )
 
         return StreamingResponse(
             event_stream(),
