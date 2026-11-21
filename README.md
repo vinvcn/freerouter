@@ -318,6 +318,7 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_CHROME_INSTANCE` | retained Kimi instance that owns the shared Chrome |
 | `NIM_CDP_WS_FILE` | shared Chrome's CDP WebSocket file |
 | `NIM_PLAYGROUND_PAGES` | optional comma-separated enabled public model ids for the launcher |
+| `NIM_PLAYGROUND_PAGES_FILE` | controller-managed JSON allow-list for tabs on this node (default `<instance>/playground-models.json`) |
 
 ### Public model names and multi-model topology
 
@@ -330,7 +331,7 @@ model aliases or cross-model/provider failover are retained.
 |---|---|---|
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
 | `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
-| `playground/stepfun-ai/step-5-preview` | enabled on all four nodes | 7911 / 7912 / 7913 / 7914 |
+| `playground/stepfun-ai/step-5-preview` | controller-managed; initially disabled | 7911 / 7912 / 7913 / 7914 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
@@ -367,14 +368,15 @@ Current Chrome-owning instances:
 | `nim-ph-chrome@<name>.service` | `simple` (`ph_chrome.py serve`) | Launches this instance's Chrome, validates hCaptcha readiness, then monitors it; a background thread retries (15s, then every 60s) by rebuilding only the tabs that still have no hCaptcha widget in a fresh browser context. Exits non-zero when Chrome dies so `Restart=on-failure` relaunches. `ExecStop` runs `ph_chrome.py stop`. |
 | `nim-openai@<name>.service` | `simple` | Starts the retained Kimi wrapper once its WS file exists. `Restart=on-failure`. |
 | `nim-playground@<escaped-node__model>.service` | `simple` | Starts an additional model wrapper against the same node Chrome; the installer supplies the shared Chrome unit and literal instance directory (escaped `%i` is not a filesystem path). |
+| `nim-lifecycle.service` | `simple` | Desired-state controller for Playground model enable/disable, readiness, failure recovery and resource release. |
 
 Chrome and wrapper units are enabled under `graphical-session.target.wants`, so the stack starts
 after **graphical login** (Chrome is headed; this is not headless boot
 autostart). Account has `Linger=yes`.
 
 ```bash
-scripts/nim-systemd.sh                          # install/enable + restart all instances
-scripts/nim-systemd.sh ph01__step-5-preview    # only the selected wrapper
+scripts/nim-systemd.sh                          # install units + start retained Kimi only
+scripts/nim-systemd.sh ph01__step-5-preview    # explicitly install/enable one extra wrapper
 systemctl --user status 'nim-openai@*' 'nim-ph-chrome@*'
 ```
 
@@ -441,6 +443,66 @@ NIM_INSTANCE_DIR=~/.local/share/nim-openai/instances/kimi-k3.1-pro-ph01 \
 NIM_PH_CHROME_PORT=9333 NIM_PH_PROXY=http://127.0.0.1:17897 \
 scripts/ph_chrome.py recreate-tabs
 ```
+
+### Declarative Playground model lifecycle
+
+`nim-lifecycle.service` owns a model-level desired state and reconciles all
+four nodes. The dashboard only sets desired state; the controller is the sole
+component allowed to start/stop wrappers, rebuild model tabs, restart a node
+Chrome, or drain before release.
+
+Rules:
+
+- The router does not list a model until all four nodes pass a real streamed
+  request after enabling. A later single-node failure degrades the model; an
+  all-node outage takes it offline until four nodes recover again.
+- Startable failures recover in the smallest scope: wrapper, one model
+  context/tab, then shared Chrome only when CDP itself is broken.
+- Request-response failure is the final health signal. Three consecutive
+  failures with the same normalized signature within 10 minutes trigger
+  recovery; auth/login failures block immediately. Three failed repair
+  attempts block the node for manual retry.
+- Recovery reuses healthy tabs and wrappers. It never restarts all healthy
+  nodes to satisfy one switch.
+- Disable removes the model from routing first, waits for all in-flight
+  requests (120s cap), then stops wrappers and closes only that model's tabs.
+  Shared Chrome stops only when no desired model remains on that node.
+- Goal state, the current operation and retry state are persisted under
+  `~/.local/share/nim-openai/lifecycle/`. The router keeps only runtime state;
+  if the controller is offline, the data plane continues on its last state.
+- Control-plane requests carry `x-nim-control-probe: 1` and are excluded from
+  business request counts, errors, tokens, TPS and affinity. Wrappers expose
+  `active_requests` for drain; `active_streams` alone is not sufficient.
+- The dashboard writes no state directly. It forwards actions to the
+  controller on `127.0.0.1:8012`; first-version control is loopback-only and
+  intentionally has no login/token layer.
+
+Install and inspect:
+
+```bash
+cp config/lifecycle.example.json ~/.local/share/nim-openai/lifecycle.json
+scripts/nim-systemd.sh                          # installs units; enables controller when config exists
+systemctl --user status nim-lifecycle.service
+curl http://127.0.0.1:8012/api/models
+```
+
+A bulk install only enables the retained Kimi units. Additional
+`node__model` units are generated but left disabled; enabling them remains
+the lifecycle controller's job unless a single instance is explicitly
+selected on the command line.
+
+The dashboard's Playground model switch reads this API. Lifecycle endpoints:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/models` | desired state, actual phase, four node states and errors |
+| `POST` | `/api/models/action` | `{"model": "...", "action": "enable"\|"disable"}` |
+| `POST` | `/api/models/action` | `{"model": "...", "action": "retry", "node": "ph01"}` |
+| `GET` | `/api/operations/<id>` | progress for one accepted action |
+
+Router control is an internal endpoint, not part of the OpenAI API:
+`POST 127.0.0.1:8011/control/lifecycle` accepts the controller's model/node
+state and is loopback-only.
 
 Tests:
 
