@@ -594,3 +594,35 @@ def test_single_auth_failure_blocks_immediately(tmp_path, monkeypatch) -> None:
         assert node["attempts"] == 3
     finally:
         manager.stop()
+
+
+def test_restart_recycles_model_and_finishes(tmp_path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.start()
+    try:
+        manager.set_desired(KIMI, True)
+        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        starts = runtime.chrome_starts
+        stops = runtime.chrome_stops
+        operation = manager.restart(KIMI)
+        assert operation["action"] == "restart"
+        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        assert runtime.chrome_starts == starts + 4
+        assert runtime.chrome_stops >= stops + 4
+        model = manager.snapshot()["models"][0]
+        assert model["operation"] is None
+        assert (model.get("last_operation") or {}).get("action") == "restart"
+        with pytest.raises(ValueError, match="cooldown"):
+            manager.restart(KIMI)
+    finally:
+        manager.stop()
+
+
+def test_restart_requires_ready_model(tmp_path) -> None:
+    config = make_config(tmp_path)
+    manager = LifecycleManager(config, runtime=FakeRuntime(config))
+    with pytest.raises(ValueError, match="enable"):
+        manager.restart(KIMI)

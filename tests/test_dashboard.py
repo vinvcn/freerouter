@@ -631,6 +631,8 @@ def test_lifecycle_controls_are_rendered_and_forwarded(dash, monkeypatch) -> Non
             html = resp.read().decode("utf-8")
         assert 'data-model-lifecycle="${m.scope}"' in html
         assert "modelControlHTML" in html
+        assert 'data-control-action="restart"' in html
+        assert 'const canRestart = model.enabled && !active' in html
         assert "renderControl(data.control || {})" in html
         assert 'fetch("/api/control/models"' in html
         with urllib.request.urlopen(base + "/api/stats", timeout=5) as resp:

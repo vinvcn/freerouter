@@ -467,6 +467,10 @@ Rules:
 - Disable removes the model from routing first, waits for all in-flight
   requests (120s cap), then stops wrappers and closes only that model's tabs.
   Shared Chrome stops only when no desired model remains on that node.
+- Restart is a model-level drain → disable → enable cycle. It is accepted
+  only for a `ready` or `degraded` model with no active operation and has a
+  30-second cooldown. The dashboard freezes restart and enable/disable
+  controls while an operation is running.
 - Goal state, the current operation and retry state are persisted under
   `~/.local/share/nim-openai/lifecycle/`. The router keeps only runtime state;
   if the controller is offline, the data plane continues on its last state.
@@ -497,6 +501,7 @@ The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 |---|---|---|
 | `GET` | `/api/models` | desired state, actual phase, four node states and errors |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "enable"\|"disable"}` |
+| `POST` | `/api/models/action` | `{"model": "...", "action": "restart"}` |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "retry", "node": "ph01"}` |
 | `GET` | `/api/operations/<id>` | progress for one accepted action |
 

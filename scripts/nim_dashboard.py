@@ -1807,7 +1807,9 @@ function modelControlHTML(model, globalError) {
   const error = nodes.map(n => n.error).filter(Boolean)[0] || globalError || "";
   const blocked = nodes.some(n => n.phase === "blocked");
   const action = model.enabled ? "disable" : "enable";
-  const actionLabel = model.enabled ? "停用" : "启用";
+  const actionLabel = active ? "处理中…" : (model.enabled ? "停用" : "启用");
+  const canRestart = model.enabled && !active &&
+    ["ready", "degraded"].includes(model.phase);
   return `<div class="model-lifecycle-row" data-control-model="${esc(model.id)}">
     <div class="model-lifecycle-status"><span class="dot ${model.phase === "ready" ? "ok" :
       model.phase === "blocked" ? "down" :
@@ -1817,8 +1819,13 @@ function modelControlHTML(model, globalError) {
     <div class="control-actions">
       ${blocked && model.enabled ? `<button class="control-toggle" type="button"
         data-control-action="retry" data-control-model="${esc(model.id)}">重试</button>` : ""}
+      <button class="control-toggle restart" type="button"
+        data-control-action="restart" data-control-model="${esc(model.id)}"
+        title="${canRestart ? "停用后重新启用该模型" : "仅 ready / degraded 且无进行中操作时可重启"}"
+        ${canRestart ? "" : "disabled"}>重启</button>
       <button class="control-toggle ${action === "disable" ? "disable" : ""}" type="button"
-        data-control-action="${action}" data-control-model="${esc(model.id)}">${actionLabel}</button>
+        data-control-action="${action}" data-control-model="${esc(model.id)}"
+        ${active ? "disabled" : ""}>${actionLabel}</button>
     </div>
   </div>
   ${error ? `<p class="control-error">${esc(error)}</p>` : ""}`;
@@ -1850,6 +1857,7 @@ function renderControl(control) {
 }
 async function controlAction(model, action) {
   if (action === "disable" && !confirm(`确定停用 ${model}？将先等待在途请求，最多 120 秒。`)) return;
+  if (action === "restart" && !confirm(`确定重启 ${model}？会先停用再重新创建四个出口。`)) return;
   try {
     const response = await fetch("/api/control/models", {
       method: "POST",

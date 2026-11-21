@@ -149,6 +149,20 @@ The page JS posted `{"model":"playground/moonshotai/kimi-k3.1-pro","action":"ena
 to `/api/control/models` when the button was activated. The dashboard then
 forwards the action to the lifecycle controller.
 
+## Model restart action
+
+The controller now supports a model-level restart operation: drain and
+release the model, then re-enable it through the normal four-node readiness
+path. Restart is accepted only for a `ready` or `degraded` model with no
+other active operation, and has a 30-second backend cooldown. The dashboard
+shows a restart button in each model card, freezes it unless the model is
+ready/degraded and idle, and freezes enable/disable while an operation is
+running.
+
+Restart tests verify the full four-node recycle and the cooldown guard. It is
+not a workaround for upstream NVIDIA 500/504 responses; the controller only
+recreates local resources.
+
 ## Final review hardening
 
 The final review found and fixed these release-blocking details:
@@ -175,7 +189,7 @@ file carried `version: 1`.
 
 ## Automated checks
 
-`./scripts/check.sh` passes: `157 passed`, ruff clean.
+`./scripts/check.sh` passes: `159 passed`, ruff clean.
 
 ## Not covered
 

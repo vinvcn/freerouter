@@ -76,6 +76,8 @@ def _blank_model(desired: bool) -> dict[str, Any]:
         "last_operation": None,
         "ever_ready": False,
         "recovering": False,
+        "restart_pending": False,
+        "last_restart_ts": None,
         "updated_ts": time.time(),
     }
 
@@ -174,6 +176,12 @@ class LifecycleStore:
                         state["nodes"][node.id] = clean
                 state["ever_ready"] = bool(previous.get("ever_ready"))
                 state["recovering"] = bool(previous.get("recovering"))
+                state["restart_pending"] = bool(
+                    previous.get("restart_pending")
+                )
+                last_restart = previous.get("last_restart_ts")
+                if isinstance(last_restart, (int, float)):
+                    state["last_restart_ts"] = float(last_restart)
                 operation = previous.get("operation")
                 if isinstance(operation, dict) and operation.get("active"):
                     state["operation"] = {
@@ -299,6 +307,8 @@ class LifecycleManager:
                     "nodes": nodes,
                     "operation": state.get("operation"),
                     "last_operation": state.get("last_operation"),
+                    "restart_pending": bool(state.get("restart_pending")),
+                    "last_restart_ts": state.get("last_restart_ts"),
                     "updated_ts": state.get("updated_ts"),
                 })
         return {"ok": True, "now": time.time(), "models": models}
@@ -308,7 +318,12 @@ class LifecycleManager:
             raise KeyError(public_id)
         with self.store.lock:
             state = self.store.models[public_id]
-            if bool(state["desired"]) == bool(enabled):
+            was_restarting = bool(state.get("restart_pending"))
+            if was_restarting:
+                state["restart_pending"] = False
+            if bool(state["desired"]) == bool(enabled) and not (
+                was_restarting and not enabled
+            ):
                 previous = state.get("last_operation") or {}
                 return {
                     "id": previous.get("id") or f"op-{uuid.uuid4().hex[:10]}",
@@ -326,7 +341,10 @@ class LifecycleManager:
                 "active": True,
                 "started_ts": time.time(),
                 "finished_ts": None,
-                "message": "queued",
+                "message": (
+                    "restart cancelled; finishing disable"
+                    if was_restarting and not enabled else "queued"
+                ),
             }
             state["operation"] = operation
             if enabled:
@@ -350,6 +368,48 @@ class LifecycleManager:
                 state["ever_ready"] = False
                 state["recovering"] = False
             state["updated_ts"] = time.time()
+            self.store.save_desired()
+            self.store.save_status()
+        self._sync_router()
+        self._events[public_id].set()
+        return operation
+
+    def restart(self, public_id: str) -> dict[str, Any]:
+        if public_id not in self.models:
+            raise KeyError(public_id)
+        with self.store.lock:
+            state = self.store.models[public_id]
+            if not state["desired"]:
+                raise ValueError("enable the model before restarting it")
+            if state["phase"] not in {"ready", "degraded"}:
+                raise ValueError("model must be ready or degraded before restart")
+            operation = state.get("operation")
+            if isinstance(operation, dict) and operation.get("active"):
+                raise ValueError("model already has an active operation")
+            last_restart = state.get("last_restart_ts")
+            if isinstance(last_restart, (int, float)):
+                remaining = 30.0 - (time.time() - float(last_restart))
+                if remaining > 0:
+                    raise ValueError(
+                        f"restart cooldown active ({remaining:.0f}s remaining)"
+                    )
+            now = time.time()
+            state["restart_pending"] = True
+            state["last_restart_ts"] = now
+            state["desired"] = False
+            state["phase"] = "draining"
+            state["ever_ready"] = False
+            state["recovering"] = False
+            operation = {
+                "id": f"op-{uuid.uuid4().hex[:10]}",
+                "action": "restart",
+                "active": True,
+                "started_ts": now,
+                "finished_ts": None,
+                "message": "draining before restart",
+            }
+            state["operation"] = operation
+            state["updated_ts"] = now
             self.store.save_desired()
             self.store.save_status()
         self._sync_router()
@@ -999,17 +1059,29 @@ class LifecycleManager:
             for node in self.config.nodes
         ) and shared_error is None
         with self.store.lock:
-            self.store.models[public_id]["phase"] = (
-                "disabled" if all_disabled else "draining"
-            )
+            state = self.store.models[public_id]
+            restart_now = bool(all_disabled and state.get("restart_pending"))
+            state["phase"] = "disabled" if all_disabled else "draining"
             if shared_error and not all_disabled:
-                operation = self.store.models[public_id].get("operation")
+                operation = state.get("operation")
                 if isinstance(operation, dict):
                     operation["message"] = shared_error
-            self.store.models[public_id]["updated_ts"] = time.time()
+            if restart_now:
+                state["restart_pending"] = False
+                state["desired"] = True
+                state["ever_ready"] = False
+                state["recovering"] = False
+                state["phase"] = "preparing"
+                operation = state.get("operation")
+                if isinstance(operation, dict):
+                    operation["message"] = "re-enabling after restart"
+                self.store.save_desired()
+            state["updated_ts"] = time.time()
             self.store.save_status()
         self._sync_router()
-        if all_disabled:
+        if restart_now:
+            self._events[public_id].set()
+        elif all_disabled:
             self._finish_operation(public_id, message="disabled")
 
 
@@ -1040,6 +1112,8 @@ def create_controller_app(manager: LifecycleManager) -> Starlette:
         try:
             if action_name in {"enable", "disable"}:
                 operation = manager.set_desired(model, action_name == "enable")
+            elif action_name == "restart":
+                operation = manager.restart(model)
             elif action_name == "retry":
                 node = body.get("node")
                 operation = manager.retry(
