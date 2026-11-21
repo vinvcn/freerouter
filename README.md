@@ -522,7 +522,10 @@ double-counting).
 Each wrapper exposes `GET /metrics` — sliding-window token/throughput
 stats recorded in-process: token deltas are counted as stream chunks
 arrive, so TPS is live during generation, not only after a request
-finishes. One aggregator serves a realtime panel for every instance:
+finishes. Request totals count each accepted request once when it arrives;
+completion only updates its success/error status. In-flight requests remain
+included in request totals and are also shown separately as active streams.
+One aggregator serves a realtime panel for every instance:
 
 ```bash
 systemctl --user status nim-dashboard.service   # installed by nim-systemd.sh

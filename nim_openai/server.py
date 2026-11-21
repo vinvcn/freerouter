@@ -92,6 +92,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     metrics: Metrics = request.app.state.metrics
     started = time.perf_counter()
     is_stream = False
+    request_counted = False
 
     def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
         usage = usage or {}
@@ -103,6 +104,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         )
 
     def _finish(status: str, usage: dict[str, Any] | None = None, error: str | None = None) -> None:
+        if not request_counted:
+            return
         # Streamed requests report tokens incrementally via record_tokens,
         # so only non-stream (or untracked remainder) tokens go here.
         ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
@@ -124,12 +127,13 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             raise InvalidRequest(f"invalid JSON body: {exc}") from exc
         if not isinstance(body, dict):
             raise InvalidRequest("request body must be a JSON object")
-
         try:
             req = ChatRequest.model_validate(body)
         except ValidationError as exc:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
         validate_request(req)
+        metrics.record_start(stream=bool(req.stream))
+        request_counted = True
 
         backend: Backend = request.app.state.backend
         log.info(
@@ -143,12 +147,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
-            if is_stream:
-                metrics.record_start(stream=True)
             response = await backend.proxy_chat(body)
             if is_stream:
                 if isinstance(response, StreamingResponse):
-                    metrics.record_end(stream=False, status="ok", duration_s=time.perf_counter() - started)
+                    # The response is not complete until its body finishes.
+                    # Record the request once in tracked_stream's finally block.
                     original_stream = response.body_iterator
 
                     async def tracked_stream():
@@ -164,7 +167,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
                     response.body_iterator = tracked_stream()
                 else:
-                    _finish("error", error="upstream stream error")
+                    _finish("error", error=f"upstream HTTP {response.status_code}")
             else:
                 usage = None
                 raw = getattr(response, "body", None)
@@ -173,7 +176,14 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         usage = (json.loads(raw) or {}).get("usage")
                     except ValueError:
                         usage = None
-                _finish("ok", usage=usage)
+                _finish(
+                    "ok" if response.status_code < 400 else "error",
+                    usage=usage,
+                    error=(
+                        None if response.status_code < 400
+                        else f"upstream HTTP {response.status_code}"
+                    ),
+                )
             return response
 
         if not req.stream:
@@ -183,7 +193,6 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         is_stream = True
         handle = await backend.open_stream(req)
-        metrics.record_start(stream=True)
 
         async def event_stream():
             error_text: str | None = None

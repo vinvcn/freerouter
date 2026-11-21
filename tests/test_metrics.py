@@ -52,8 +52,11 @@ def test_request_counters_errors_and_duration(monkeypatch) -> None:
     monkeypatch.setattr(metrics_mod, "time", clock)
     m = Metrics()
 
+    m.record_start(stream=False)
+    assert m.snapshot()["requests_total"] == 1
     m.record_end(stream=False, status="ok", duration_s=1.5)
     clock.advance(2)
+    m.record_start(stream=False)
     m.record_end(
         stream=False,
         status="error",
@@ -76,11 +79,16 @@ def test_request_counters_errors_and_duration(monkeypatch) -> None:
 def test_active_stream_lifecycle() -> None:
     m = Metrics()
     m.record_start(stream=True)
+    started = m.snapshot()
+    assert started["active_streams"] == 1
+    assert started["requests_total"] == 1
+    assert started["windows"]["req_60s"] == 1
+    m.record_start(stream=False)  # non-stream: no active-stream change
     assert m.snapshot()["active_streams"] == 1
-    m.record_start(stream=False)  # non-stream: no counter change
-    assert m.snapshot()["active_streams"] == 1
+    assert m.snapshot()["requests_total"] == 2
     m.record_end(stream=True, status="ok", duration_s=1.0)
     assert m.snapshot()["active_streams"] == 0
+    assert m.snapshot()["requests_total"] == 2
     # Never dips below zero.
     m.record_end(stream=True, status="ok", duration_s=1.0)
     assert m.snapshot()["active_streams"] == 0
@@ -89,6 +97,7 @@ def test_active_stream_lifecycle() -> None:
 def test_stream_tokens_not_double_counted() -> None:
     m = Metrics()
     # Streams record tokens incrementally; record_end then carries none.
+    m.record_start(stream=True)
     m.record_tokens(prompt_delta=8, completion_delta=40, reasoning_delta=12)
     m.record_end(
         stream=True,

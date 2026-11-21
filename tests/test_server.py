@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any
 
 import httpx
 import pytest
+from starlette.responses import StreamingResponse
 
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
@@ -261,6 +264,69 @@ async def test_metrics_records_stream_incrementally() -> None:
     assert body["active_streams"] == 0
     # FakeHandle.usage (2 completion tokens) is picked up mid-stream.
     assert body["windows"]["tps_60s"] == pytest.approx(2 / 60, rel=1e-2)
+
+
+@pytest.mark.asyncio
+async def test_metrics_counts_stream_when_received_not_when_headers_arrive() -> None:
+    class SlowBackend(FakeBackend):
+        is_router = True
+
+        def routing_metrics(self) -> dict:
+            return {}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.slow_started = asyncio.Event()
+            self.slow_release = asyncio.Event()
+
+        async def proxy_chat(self, body):
+            async def stream():
+                self.slow_started.set()
+                await self.slow_release.wait()
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+
+    backend = SlowBackend()
+    app = create_app(Config(), backend=backend)
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }).encode()
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": payload}
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions", "query_string": b"",
+        "root_path": "", "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 123), "server": ("test", 80),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(backend.slow_started.wait(), timeout=2)
+    metrics = app.state.metrics.snapshot()
+    assert metrics["requests_total"] == 1
+    assert metrics["errors_total"] == 0
+    assert metrics["active_streams"] == 1
+    backend.slow_release.set()
+    await asyncio.wait_for(task, timeout=2)
+    metrics = app.state.metrics.snapshot()
+    assert metrics["requests_total"] == 1
+    assert metrics["errors_total"] == 0
+    assert metrics["active_streams"] == 0
 
 
 @pytest.mark.asyncio

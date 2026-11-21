@@ -3,9 +3,10 @@
 Tracks a bounded event history so the dashboard can compute live
 tokens-per-second over sliding windows. Streams record token deltas as
 they arrive (``record_tokens``), so TPS is live during generation, not
-only after a request finishes. Request-level events (``record_end``)
-carry status/duration/error and drive the request counters. All methods
-are thread-safe and cheap; no external state is involved.
+only after a request finishes. ``record_start`` counts a request when it
+is received; ``record_end`` records its completion status, duration and
+error without counting it again. All methods are thread-safe and cheap;
+no external state is involved.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ class Metrics:
         self._lock = threading.Lock()
         self._window = float(window_seconds)
         self._max_events = int(max_events)
-        # kind "tok": incremental token deltas; kind "req": request end.
+        # kind "tok": token deltas; "start": received request; "end": result.
         self._events: deque[dict[str, Any]] = deque()
         self._started = time.time()
         self._requests_total = 0
@@ -42,10 +43,16 @@ class Metrics:
     # -- recording ------------------------------------------------------
 
     def record_start(self, *, stream: bool) -> None:
-        if not stream:
-            return
+        """Count one accepted request, before any upstream work begins."""
         with self._lock:
-            self._active_streams += 1
+            self._requests_total += 1
+            if stream:
+                self._active_streams += 1
+            now = time.time()
+            self._events.append({
+                "kind": "start", "ts": now, "ctok": 0, "ptok": 0, "rtok": 0,
+            })
+            self._prune(now)
 
     def record_tokens(
         self,
@@ -89,7 +96,7 @@ class Metrics:
         reasoning_tokens: int = 0,
         error: str | None = None,
     ) -> None:
-        """Record one finished request.
+        """Finish a previously received request; never increment its count.
 
         For streamed requests pass zero token counts here when the
         tokens were already counted incrementally via ``record_tokens``.
@@ -99,7 +106,6 @@ class Metrics:
         with self._lock:
             if stream:
                 self._active_streams = max(0, self._active_streams - 1)
-            self._requests_total += 1
             if not ok:
                 self._errors_total += 1
                 self._last_error = error or status
@@ -108,7 +114,7 @@ class Metrics:
             self._completion_tokens_total += max(0, int(completion_tokens))
             self._events.append(
                 {
-                    "kind": "req",
+                    "kind": "end",
                     "ts": now,
                     "ok": ok,
                     "dur": max(0.0, float(duration_s)),
@@ -146,8 +152,9 @@ class Metrics:
                         continue
                     ctok += ev["ctok"]
                     ptok += ev["ptok"]
-                    if ev["kind"] == "req":
+                    if ev["kind"] == "start":
                         reqs += 1
+                    elif ev["kind"] == "end":
                         if not ev["ok"]:
                             errs += 1
                         durs.append(ev["dur"])
