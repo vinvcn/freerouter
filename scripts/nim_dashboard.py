@@ -1715,9 +1715,12 @@ function drawCells(panel, cells) {
       .map(l => ({...l, values: (l.values || []).filter(p => p[1] != null),
                   alwaysVisible: c.allowSingle}));
     const enough = c.allowSingle ? 1 : 2;
+    const ttftSamplePoints = Array.isArray(c.ttftPoints) &&
+      c.ttftPoints.length && !Array.isArray(c.ttftPoints[0])
+      ? c.ttftPoints
+      : (c.ttftPoints || []).flatMap(series => series.values || []);
     const comboHasPoints = c.chartType === "ttftCombo" && (
-      lines.some(l => l.values.length) ||
-      (Array.isArray(c.ttftPoints) ? c.ttftPoints : (c.ttftPoints || []).flatMap(s => s.values || [])).length);
+      lines.some(l => l.values.length) || ttftSamplePoints.length);
     cv.classList.toggle("is-empty", c.chartType === "ttftCombo"
       ? !comboHasPoints : !lines.some(l => l.values.length >= enough));
     cv.setAttribute("role", "img");
@@ -1867,8 +1870,8 @@ function renderAggregate(data) {
      chartType: "ttftCombo",
      ttftPoints: [
        {name: "全局 TTFT", values: (g.series || {}).ttft, color: "#d2a8ff", dash: []},
-       {name: "NIM TTFT", values: (nim.series || {}).ttft, color: NIM_COLOR, dash: [4, 3]},
-       {name: "Playground TTFT", values: (pg.series || {}).ttft, color: PG_COLOR, dash: [4, 3]},
+       {name: "NIM TTFT", values: (nim.series || {}).ttft, color: "#b392f0", dash: [4, 3]},
+       {name: "Playground TTFT", values: (pg.series || {}).ttft, color: "#e2c9ff", dash: [2, 3]},
      ],
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms，无样本不补零）`},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",

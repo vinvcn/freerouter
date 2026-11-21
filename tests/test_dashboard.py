@@ -623,6 +623,8 @@ def test_http_routes(dash) -> None:
             assert "drawTtftCombo(cv, lines, c.ttftPoints || [], opts)" in html
             assert "TPS + TTFT 趋势" in html
             assert "TTFT 实测" not in html
+            assert 'color: "#b392f0"' in html and 'color: "#e2c9ff"' in html
+            assert "ttftSamplePoints.length" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:
