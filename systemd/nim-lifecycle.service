@@ -1,0 +1,15 @@
+[Unit]
+Description=Declarative Playground model lifecycle controller
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai.lifecycle --config %h/.local/share/nim-openai/lifecycle.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
