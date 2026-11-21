@@ -34,7 +34,6 @@ def test_launcher_only_enables_verified_models(monkeypatch):
     monkeypatch.setenv("NIM_PLAYGROUND_PAGES", ",".join(m.public_id for m in PLAYGROUND_MODELS))
     assert [m.public_id for m in chrome.enabled_models()] == [
         "playground/moonshotai/kimi-k3.1-pro",
-        "playground/stepfun-ai/step-5-preview",
     ]
 
 
