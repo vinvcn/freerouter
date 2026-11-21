@@ -325,6 +325,18 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
         "inflight": {}, "overflow_routes": 3,
         "prompt_tokens_total": 10, "cached_tokens_total": 2,
         "routes_total": 5,
+        "probes": {
+            "nim/z-ai/glm-5.3-flash": {
+                "status": "healthy", "target": "@account-2",
+                "tps": 7.5, "ttft_ms": 420, "checked_age_s": 12,
+                "stale": False, "error": None,
+            },
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "status": "unhealthy", "target": "@ph01",
+                "tps": None, "ttft_ms": None, "checked_age_s": 18,
+                "stale": False, "error": "rate limited",
+            },
+        },
         "nim": {
             "configured": True, "accounts": 2,
             "models": ["nim/z-ai/glm-5.3-flash"],
@@ -361,8 +373,12 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
     assert glm["metrics"]["errors_24h"] == 1
     assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
+    assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
+    assert glm["probe"]["target"] == "@account-2"
     pg = providers["playground"]
     assert pg["models"][0]["leaves"][0]["id"] == "alpha"
+    assert pg["models"][0]["probe"]["status"] == "unhealthy"
+    assert pg["models"][0]["probe"]["error"] == "rate limited"
     assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
     assert stats["metrics"]["overflow_routes"] == 0  # baseline is not a delta
     assert stats["totals"]["api_accounts"] == 2
@@ -772,6 +788,10 @@ def test_http_routes(dash) -> None:
             assert "requestController.abort()" in html
             assert "未积累部分不计为零" in html
             assert "tps_window" in html and "requests_window" in html
+            # Unified-route probes add one fixed row and two columns.
+            assert "TPS 检测" in html and "TTFT" in html
+            assert "自动路由" in html
+            assert "probeRowHTML" in html and "updateProbeRow" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:

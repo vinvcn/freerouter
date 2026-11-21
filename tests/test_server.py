@@ -10,6 +10,7 @@ from starlette.responses import StreamingResponse
 
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
+from nim_openai.probe import probe_headers
 from nim_openai.server import create_app
 
 
@@ -348,3 +349,56 @@ async def test_metrics_records_request_error() -> None:
     assert body["errors_total"] == 1
     assert body["windows"]["err_60s"] == 1
     assert body["last_error"] == "upstream down"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("timeout", [30, 250])
+async def test_monitor_probe_is_excluded_from_business_metrics(
+    stream: bool, timeout: int,
+) -> None:
+    client, _ = make_client(Config(
+        nim_monitor_probe_key="probe-secret", nim_probe_timeout_s=timeout,
+    ))
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "probe"}],
+        "stream": stream,
+    }
+    headers = probe_headers(
+        "probe-secret", "internal-test-nonce", timeout=timeout,
+    )
+    async with client:
+        if stream:
+            async with client.stream(
+                "POST", "/v1/chat/completions", json=body, headers=headers,
+            ) as response:
+                await response.aread()
+        else:
+            response = await client.post(
+                "/v1/chat/completions", json=body, headers=headers,
+            )
+        assert response.status_code == 200
+        metrics = (await client.get("/metrics")).json()
+    assert metrics["requests_total"] == 0
+    assert metrics["errors_total"] == 0
+    assert metrics["prompt_tokens_total"] == 0
+    assert metrics["completion_tokens_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
+    client, _ = make_client()
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "spoof"}],
+    }
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions", json=body,
+            headers={"x-nim-monitor-probe": "1"},
+        )
+        assert response.status_code == 200
+        metrics = (await client.get("/metrics")).json()
+    assert metrics["requests_total"] == 1
+    assert metrics["completion_tokens_total"] == 2

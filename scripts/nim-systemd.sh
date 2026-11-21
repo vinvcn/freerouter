@@ -83,6 +83,14 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
     continue
   fi
+  # Router and wrapper both read this private instance env; never expose
+  # the credential through /v1/models, /metrics or the dashboard.
+  if ! sed -n 's/^NIM_MONITOR_PROBE_KEY=//p' "$env_file" | grep -q .; then
+    probe_key=$(/home/pc/.pyenv/versions/3.13.14/bin/python3 -c \
+      'import secrets; print(secrets.token_hex(32))')
+    (umask 077; printf '\nNIM_MONITOR_PROBE_KEY=%s\n' "$probe_key" >>"$env_file")
+  fi
+  chmod 0600 "$env_file"
   echo "enabling $name"
   if [[ "$name" == *"__"* ]]; then
     systemctl --user enable "nim-playground@$(systemd-escape "$name").service"

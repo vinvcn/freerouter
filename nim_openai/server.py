@@ -20,6 +20,7 @@ from .config import Config
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
 from .openapi import build_openapi
+from .probe import probe_credential_ttl, valid_probe_header
 
 
 log = logging.getLogger(__name__)
@@ -87,11 +88,22 @@ async def health_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(health, status_code=status)
 
 
+def backend_probe(request: Request) -> bool:
+    """Validate the wrapper's signed credential; a bare marker is not enough."""
+    cfg: Config = request.app.state.cfg
+    return valid_probe_header(
+        request.headers.get("x-nim-monitor-probe"),
+        cfg.nim_monitor_probe_key,
+        max_age=probe_credential_ttl(cfg.nim_probe_timeout_s),
+    )
+
+
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = f"req-{uuid.uuid4().hex[:12]}"
     metrics: Metrics = request.app.state.metrics
     started = time.perf_counter()
     is_stream = False
+    monitor_probe = False
     request_counted = False
 
     def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
@@ -104,7 +116,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         )
 
     def _finish(status: str, usage: dict[str, Any] | None = None, error: str | None = None) -> None:
-        if not request_counted:
+        if monitor_probe or not request_counted:
             return
         # Streamed requests report tokens incrementally via record_tokens,
         # so only non-stream (or untracked remainder) tokens go here.
@@ -132,8 +144,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         except ValidationError as exc:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
         validate_request(req)
-        metrics.record_start(stream=bool(req.stream))
-        request_counted = True
+        monitor_probe = backend_probe(request)
+        if not monitor_probe:
+            metrics.record_start(stream=bool(req.stream))
+            request_counted = True
+        is_stream = bool(req.stream)
 
         backend: Backend = request.app.state.backend
         log.info(
@@ -200,6 +215,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
             def _track_usage() -> None:
                 nonlocal seen_ptok, seen_ctok, seen_rtok
+                if monitor_probe:
+                    return
                 ptok, ctok, rtok = _usage_tokens(handle.usage)
                 if (ptok, ctok, rtok) != (seen_ptok, seen_ctok, seen_rtok):
                     metrics.record_tokens(
@@ -348,6 +365,9 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
         task: asyncio.Task[None] | None = None
         if freezer is not None:
             task = asyncio.create_task(freezer.watchdog())
+        startup = getattr(backend, "startup", None)
+        if startup is not None:
+            await startup()
         try:
             yield
         finally:

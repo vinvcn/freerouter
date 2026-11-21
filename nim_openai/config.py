@@ -49,6 +49,9 @@ class Config:
     # server behavior
     expose_reasoning: bool = True
     local_api_key: str | None = None
+    nim_monitor_probe_key: str | None = os.environ.get(
+        "NIM_MONITOR_PROBE_KEY"
+    )
     max_concurrency: int = 2
     proxy: str | None = None
     connect_timeout: float = 15.0
@@ -66,6 +69,17 @@ class Config:
     )
     # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
     router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
+    # One unified-model probe per model group. Probe traffic is excluded
+    # from business TPS/request/error counters.
+    nim_probe_interval_s: float = float(
+        os.environ.get("NIM_PROBE_INTERVAL_S", "300")
+    )
+    nim_probe_timeout_s: float = float(
+        os.environ.get("NIM_PROBE_TIMEOUT_S", "250")
+    )
+    nim_probe_max_tokens: int = int(
+        os.environ.get("NIM_PROBE_MAX_TOKENS", "100")
+    )
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False

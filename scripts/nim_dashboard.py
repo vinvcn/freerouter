@@ -808,6 +808,17 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     # -- hierarchy: provider → model → account / node --------------------
     nim_state = (routing or {}).get("nim") or {}
     models_state = nim_state.get("models_state") or {}
+    probes = (routing or {}).get("probes") or {}
+
+    def model_probe(model: str) -> dict:
+        return probes.get(model) or {
+            "status": "unknown",
+            "target": "–",
+            "tps": None,
+            "ttft_ms": None,
+            "checked_age_s": None,
+            "error": None,
+        }
 
     nim_models: list[dict] = []
     nim_scopes: list[str] = []
@@ -836,6 +847,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "id": model,
             "label": NIM_MODEL_LABELS.get(model, model),
             "scope": f"nim|{model}",
+            "probe": model_probe(model),
             **payload(model_scopes),
             "leaves": leaves,
         })
@@ -908,6 +920,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "id": model,
             "label": PLAYGROUND_MODEL_LABELS.get(model, model),
             "scope": f"playground|{model}",
+            "probe": model_probe(model),
             **payload(scopes, ["playground"]),
             "leaves": leaves,
         })
@@ -1078,6 +1091,17 @@ PAGE = """
   .account-table { min-width: 1080px; }
   .account-row[role="button"] { cursor: pointer; }
   .account-row[role="button"]:hover, .account-row[aria-expanded="true"] { background: #161b22; }
+  .probe-row td { background: #0e1721; border-bottom: 1px solid #30363d; }
+  .probe-row .name { font-weight: 600; }
+  .probe-target { color: #8b949e; font-size: 11px; }
+  .probe-age { color: #8b949e; font-size: 11px; }
+  .probe-status.healthy { color: #3fb950; }
+  .probe-status.unhealthy { color: #f85149; }
+  .probe-status.unknown { color: #8b949e; }
+  .probe-tps, .probe-ttft { color: #79c0ff; font-variant-numeric: tabular-nums;
+                            white-space: nowrap; }
+  .probe-error { max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+                 white-space: nowrap; }
   .account-detail td { padding: 14px 18px 16px; background: #0d1117;
                        border-bottom: 1px solid #21262d; }
   .account-detail .metrics { padding: 0; }
@@ -1688,6 +1712,8 @@ function modelHTML(m) {
         <thead><tr>
           <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理 · 实时</th>
           <th>TPS · <span data-window-label>5min</span></th>
+          <th>TPS 检测<br><span class="sub">上次采样</span></th>
+          <th>TTFT<br><span class="sub">ms</span></th>
           <th>请求 · <span data-window-label>5min</span></th><th>错误 · <span data-window-label>5min</span></th>
           <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS 趋势 · <span data-window-label>5min</span></th><th>最近错误</th>
         </tr></thead>
@@ -1803,11 +1829,19 @@ function fillProviderSummary(p) {
   set("reqs", `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`);
 }
 function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
+const ROW_COL = Object.freeze({
+  ACTIVE: 2, TPS: 3, PROBE_TPS: 4, TTFT: 5,
+  REQUESTS: 6, ERRORS: 7, TOKENS: 8, TREND: 9, LAST_ERROR: 10,
+});
+function rowMetricsHTML(m) {
+  const tokens = m.tokens_window || {input: 0, output: 0};
+  return {requests: fmtInt(m.requests_window), errors: fmtInt(m.errors_window),
+    tokens: `${fmtTokens(tokens.input)} / ${fmtTokens(tokens.output)}（${fmtTokens(tokSum(m))}）`};
+}
 function updateRowCells(tr, leaf, isNode) {
   const live = {...(leaf.metrics || {}), series: leaf.series};
   const inflight = live.inflight == null ? 0 : live.inflight;
   const st = leaf.state || {};
-  const t = live.tokens_window || {input: 0, output: 0};
   let nameCell, statusCell, errText;
   if (isNode) {
     nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
@@ -1826,9 +1860,9 @@ function updateRowCells(tr, leaf, isNode) {
   }
   const values = [nameCell, statusCell,
     `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}`,
-    fmt(live.tps_window), fmtInt(live.requests_window), fmtInt(live.errors_window),
-    `${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）`,
-    null, errText || "–"];
+    fmt(live.tps_window), "–", "–"];
+  const metrics = rowMetricsHTML(live);
+  values.push(metrics.requests, metrics.errors, metrics.tokens, null, errText || "–");
   const cells = tr.children;
   // Only rebuild a cell whose markup actually changed. Unchanged cells and
   // their text selections survive the one-second polling refresh.
@@ -1838,18 +1872,18 @@ function updateRowCells(tr, leaf, isNode) {
       if (cells[i].innerHTML !== values[i]) cells[i].innerHTML = values[i];
     }
   }
-  for (let i = 2; i < 7; i++) {
+  for (let i = ROW_COL.ACTIVE; i <= ROW_COL.TOKENS; i++) {
     setText(cells[i], values[i]);
   }
-  cells[5].classList.toggle("err", Boolean(live.errors_window));
-  setText(cells[8], values[8]);
-  cells[8].className = errText ? "err" : "sub";
+  cells[ROW_COL.ERRORS].classList.toggle("err", Boolean(live.errors_window));
+  setText(cells[ROW_COL.LAST_ERROR], values[ROW_COL.LAST_ERROR]);
+  cells[ROW_COL.LAST_ERROR].className = errText ? "err" : "sub";
   if (!isNode) {
     const open = state.openLeaf.has(leaf.scope);
     tr.setAttribute("aria-expanded", String(open));
     tr.setAttribute("aria-controls", detailId(leaf.scope));
   }
-  drawSpark(cells[7].querySelector("canvas.spark"), ((leaf.series || {}).tps || []).map(p => p[1]));
+  drawSpark(cells[ROW_COL.TREND].querySelector("canvas.spark"), ((leaf.series || {}).tps || []).map(p => p[1]));
 }
 function rowCellsHTML(leaf, isNode) {
   const live = {...(leaf.metrics || {}), series: leaf.series};
@@ -1878,11 +1912,76 @@ function rowCellsHTML(leaf, isNode) {
     <td>${statusCell}</td>
     <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
     <td class="tps">${fmt(live.tps_window)}</td>
+    <td class="probe-tps">–</td>
+    <td class="probe-ttft">–</td>
     <td>${fmtInt(live.requests_window)}</td>
     <td class="${live.errors_window ? "err" : ""}">${fmtInt(live.errors_window)}</td>
     <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
     <td><canvas class="spark" width="140" height="34"></canvas></td>
     <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>`;
+}
+function probePresentation(m) {
+  const p = m.probe || {};
+  const status = ["healthy", "unhealthy"].includes(p.status) ? p.status : "unknown";
+  return {
+    status,
+    label: status === "healthy" ? "正常" : status === "unhealthy" ? "异常" : "未验证",
+    age: p.checked_age_s == null ? "等待首次探测" : `探测于 ${fmtAge(p.checked_age_s)}`,
+    target: p.target && p.target !== "–" ? `本次 → ${esc(p.target)}` : "等待首次探测",
+    tps: p.tps == null ? "–" : fmt(p.tps),
+    ttft: p.ttft_ms == null ? "–" : Math.round(p.ttft_ms),
+    error: p.stale ? "探测数据已过期" : esc(p.error || ""),
+  };
+}
+function probeRowHTML(m) {
+  const p = probePresentation(m);
+  const dot = p.status === "healthy" ? "ok" : p.status === "unhealthy" ? "down" : "";
+  const metrics = m.metrics || {};
+  const row = rowMetricsHTML(metrics);
+  return `<tr class="probe-row" data-probe-scope="${esc(m.scope)}">
+    <td><span class="name"><span class="dot ${dot}"></span>自动路由</span><br>
+      <span class="sub probe-target">${p.target}</span></td>
+    <td><span class="probe-status">${p.label}</span><br>
+      <span class="sub probe-age">${p.age}</span></td>
+    <td class="active">–</td>
+    <td class="tps">${fmt(metrics.tps_window)}</td>
+    <td class="probe-tps">${p.tps}</td>
+    <td class="probe-ttft">${p.ttft}</td>
+    <td>${row.requests}</td>
+    <td class="${metrics.errors_window ? "err" : ""}">${row.errors}</td>
+    <td class="sub">${row.tokens}</td>
+    <td><canvas class="spark" width="140" height="34"></canvas></td>
+    <td class="${p.error ? "err" : "sub"} probe-error">${p.error || "–"}</td>
+  </tr>`;
+}
+function updateProbeRow(tr, m) {
+  const p = probePresentation(m);
+  const metrics = m.metrics || {};
+  const row = rowMetricsHTML(metrics);
+  const dot = tr.querySelector("td:first-child .dot");
+  if (dot) dot.className = `dot ${p.status === "healthy" ? "ok" : p.status === "unhealthy" ? "down" : ""}`;
+  const statusLabel = tr.querySelector(".probe-status");
+  if (statusLabel) {
+    statusLabel.textContent = p.label;
+    statusLabel.className = `probe-status ${p.status}`;
+  }
+  setText(tr.querySelector(".probe-age"), p.age);
+  setText(tr.querySelector(".probe-target"), p.target);
+  const cells = tr.children;
+  setText(cells[ROW_COL.TPS], fmt(metrics.tps_window));
+  setText(cells[ROW_COL.PROBE_TPS], p.tps);
+  setText(cells[ROW_COL.TTFT], p.ttft);
+  setText(cells[ROW_COL.REQUESTS], row.requests);
+  setText(cells[ROW_COL.ERRORS], row.errors);
+  cells[ROW_COL.ERRORS].classList.toggle("err", Boolean(metrics.errors_window));
+  setText(cells[ROW_COL.TOKENS], row.tokens);
+  setText(cells[ROW_COL.LAST_ERROR], p.error || "–");
+  cells[ROW_COL.LAST_ERROR].className = p.error ? "err probe-error" : "sub probe-error";
+  cells[ROW_COL.LAST_ERROR].title = p.error || "";
+  drawSpark(
+    tr.querySelector("canvas.spark"),
+    ((m.series || {}).tps || []).map(point => point[1]),
+  );
 }
 function leafRow(leaf, isNode) {
   const open = state.openLeaf.has(leaf.scope);
@@ -1907,11 +2006,12 @@ function fillAccountsTable(m) {
   const openLeaves = m.leaves.filter(l => state.openLeaf.has(l.scope));
   const rowsKey = JSON.stringify([m.scope, m.leaves.map(l => l.id), openLeaves.map(l => l.id), isNode]);
   if (body.dataset.rowsKey !== rowsKey) {
-    // Detail rows sit directly below their account row.
-    body.innerHTML =
+    // The auto-route probe is the unified model endpoint; fixed endpoints
+    // remain blank in the two probe columns.
+    body.innerHTML = probeRowHTML(m) +
       m.leaves.map(leaf => leafRow(leaf, isNode) +
         (openLeaves.includes(leaf) ?
-          `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="9"><div class="metrics"></div></td></tr>`
+          `<tr class="account-detail" id="${detailId(leaf.scope)}"><td colspan="11"><div class="metrics"></div></td></tr>`
           : "")).join("");
     body.dataset.rowsKey = rowsKey;
   }
@@ -1921,6 +2021,8 @@ function fillAccountsTable(m) {
     // Keep the row, cells and spark canvas stable across polling ticks.
     updateRowCells(tr, leaf, isNode);
   });
+  const probeRow = body.querySelector("tr.probe-row");
+  if (probeRow) updateProbeRow(probeRow, m);
   for (const leaf of openLeaves) {
     const panel = document.getElementById(detailId(leaf.scope));
     if (panel) drawCells(panel.querySelector(".metrics"), accountCells(leaf));

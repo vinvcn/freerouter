@@ -1,0 +1,205 @@
+"""Authenticated streaming measurements for unified-model health probes."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from typing import Any
+
+import httpx
+
+_PROBE_HEADER = "x-nim-monitor-probe"
+
+
+def empty_measurement() -> dict[str, Any]:
+    """Return a complete failed/unknown measurement without estimating values."""
+    return {
+        "ok": False,
+        "http_status": None,
+        "ttft_ms": None,
+        "completion_tokens": None,
+        "elapsed_ms": None,
+        "tps": None,
+        "error": None,
+    }
+
+
+def upstream_error_text(payload: Any, status: int) -> str:
+    """Return a bounded human-readable upstream error for probes and NIM."""
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:300]
+        if isinstance(error, str):
+            return error[:300]
+    return f"HTTP {status}"
+
+
+def probe_credential_ttl(timeout: float) -> float:
+    """One issuance/validation policy for the whole stream lifetime."""
+    return max(60.0, max(0.0, timeout) + 1.0)
+
+
+def probe_headers(secret: str, nonce: str, *, timeout: float) -> dict[str, str]:
+    """Authenticate one probe without changing its OpenAI request body."""
+    if not secret:
+        raise ValueError("instance has no NIM_MONITOR_PROBE_KEY")
+    expires = str(int(time.time() + probe_credential_ttl(timeout)))
+    signature = hmac.new(
+        secret.encode(), f"{nonce}.{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    return {_PROBE_HEADER: f"{nonce}.{expires}.{signature}"}
+
+
+def valid_probe_header(
+    value: str | None,
+    secret: str | None,
+    *,
+    max_age: float = 300.0,
+    now: float | None = None,
+) -> bool:
+    """Validate a short-lived signed credential shared with one wrapper."""
+    if not value or not secret:
+        return False
+    parts = value.split(".")
+    if len(parts) != 3:
+        return False
+    nonce, expires, signature = parts
+    try:
+        not_after = int(expires)
+    except ValueError:
+        return False
+    checked_at = time.time() if now is None else now
+    if not nonce or not_after < checked_at or not_after > checked_at + max_age:
+        return False
+    expected = hmac.new(
+        secret.encode(), f"{nonce}.{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    return secrets.compare_digest(signature, expected)
+
+
+def _delta_has_token(delta: Any) -> bool:
+    if not isinstance(delta, dict):
+        return False
+    for key in ("content", "reasoning_content", "reasoning"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return True
+    tool_calls = delta.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return False
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if isinstance(function, dict) and (
+            function.get("name") or function.get("arguments")
+        ):
+            return True
+    return False
+
+
+def _consume_event(
+    event: str,
+    result: dict[str, Any],
+    started: float,
+) -> bool:
+    """Consume one complete SSE event; return whether it contains [DONE]."""
+    done = False
+    for line in event.splitlines():
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if not raw:
+            continue
+        if raw == "[DONE]":
+            done = True
+            continue
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        usage = payload.get("usage") if isinstance(payload, dict) else None
+        if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+            result["completion_tokens"] = int(usage["completion_tokens"])
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if result["ttft_ms"] is not None or not isinstance(choices, list):
+            continue
+        if any(
+            _delta_has_token(
+                choice.get("delta") if isinstance(choice, dict) else None
+            )
+            for choice in choices
+        ):
+            result["ttft_ms"] = round((time.monotonic() - started) * 1000)
+    return done
+
+
+async def measure_stream(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+) -> dict[str, Any]:
+    """Run one streaming request and return its probe measurement."""
+    started = time.monotonic()
+    result = empty_measurement()
+    buffer = ""
+    done = False
+
+    async def consume_response() -> None:
+        nonlocal buffer, done
+        async with client.stream(
+            "POST", url, json=payload, headers=headers, timeout=timeout,
+        ) as response:
+            result["http_status"] = response.status_code
+            if response.status_code < 200 or response.status_code >= 300:
+                data = await response.aread()
+                try:
+                    body: Any = json.loads(data)
+                except ValueError:
+                    body = {"error": {"message": data.decode(errors="replace")[:400]}}
+                result["error"] = upstream_error_text(body, response.status_code)
+                return
+            async for chunk in response.aiter_bytes():
+                buffer += chunk.decode("utf-8", errors="replace")
+                buffer = buffer.replace("\r\n", "\n")
+                while "\n\n" in buffer:
+                    event, buffer = buffer.split("\n\n", 1)
+                    done = _consume_event(event, result, started) or done
+            if buffer:
+                done = _consume_event(buffer, result, started) or done
+
+    try:
+        async with asyncio.timeout(timeout) as deadline:
+            await consume_response()
+        result["ok"] = done
+        if not done and result["error"] is None:
+            result["error"] = "incomplete upstream stream: missing [DONE]"
+    except TimeoutError as exc:
+        result["error"] = (
+            f"probe exceeded total timeout of {timeout:g}s"
+            if deadline.expired() else f"TimeoutError: {exc}"[:300]
+        )
+    except Exception as exc:  # noqa: BLE001 - probes report transport failures
+        result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return _finish(result, started)
+
+
+def _finish(result: dict[str, Any], started: float) -> dict[str, Any]:
+    elapsed_s = max(time.monotonic() - started, 1e-6)
+    result["elapsed_ms"] = round(elapsed_s * 1000)
+    tokens = result["completion_tokens"]
+    result["tps"] = round(tokens / elapsed_s, 3) if tokens is not None else None
+    if result["ok"]:
+        result["error"] = None
+    else:
+        result["tps"] = None
+        result["ttft_ms"] = None
+    return result

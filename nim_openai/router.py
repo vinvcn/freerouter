@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,13 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .errors import OpenAIError
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
+from .probe import measure_stream, probe_headers
 
 log = logging.getLogger(__name__)
+
+_PROBE_PROMPT = (
+    "Count from 1 to 100, separated by commas, without any other text."
+)
 
 
 def _read_env(path: Path) -> dict[str, str]:
@@ -64,6 +70,8 @@ def discover_instances(directory: str) -> dict[str, dict[str, str]]:
             "node_id": node_id(instance, model) if model else instance,
             "model": env.get("NIM_PUBLIC_MODEL") or (model.public_id if model else ""),
             "url": f"http://127.0.0.1:{env.get('NIM_PORT', '')}",
+            # Never include this private credential in public model entries.
+            "probe_key": env.get("NIM_MONITOR_PROBE_KEY", ""),
         }
     return result
 
@@ -130,6 +138,11 @@ class RouterBackend:
         self._route_lock = asyncio.Lock()
         self._last_scan = time.time() - 15
         self._health_cache: dict[str, tuple[bool, float]] = {}
+        self._probe_dispatch: dict[str, float] = {}
+        self._probe_attempts: dict[str, asyncio.Task[None]] = {}
+        self._probes: dict[str, dict[str, Any]] = {}
+        self._probe_task: asyncio.Task[None] | None = None
+        self._probe_inflight: dict[str, int] = {}
         self._affinity: dict[tuple[str, str], tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}
         self._next: dict[str, int] = {}
@@ -210,8 +223,16 @@ class RouterBackend:
                     self._health_cache.pop(name, None)
         return {name for name in names if self._health_cache.get(name, (False, 0))[0]}
 
-    async def _select(self, body: dict[str, Any]) -> tuple[str, dict[str, str]]:
-        """Reuse healthy affinity; otherwise choose a healthy free node."""
+    def _load(self, name: str) -> int:
+        return self._inflight.get(name, 0) + self._probe_inflight.get(name, 0)
+
+    def _least_loaded(self, names: list[str]) -> str:
+        return min(names, key=lambda name: (self._load(name), name))
+
+    async def _select(
+        self, body: dict[str, Any], *, monitor_probe: bool = False
+    ) -> tuple[str, dict[str, str]]:
+        """Auto-route business traffic or a fresh, unrecorded probe session."""
         await self.refresh()
         model = str(body.get("model") or "")
         pinned = self._pinned_route(model)
@@ -250,13 +271,22 @@ class RouterBackend:
                     error_type="server_error",
                     code="no_healthy_instances",
                 )
+            if monitor_probe:
+                # A fresh session follows normal health/least-loaded policy,
+                # without consuming business slots, affinity or counters.
+                chosen = self._least_loaded(candidates)
+                self._probe_inflight[chosen] = self._probe_inflight.get(chosen, 0) + 1
+                log.info("monitor probe route model=%s instance=%s", model, chosen)
+                return chosen, self.instances[chosen]
             key = (model, session_key(body))
             sticky = self._affinity.get(key, (None, 0.0))[0]
             if sticky in candidates and self._inflight.get(sticky, 0) < 2:
                 chosen = sticky
                 self._sticky_routes += 1
             else:
-                free = [name for name in candidates if self._inflight.get(name, 0) < 2]
+                free = [
+                    name for name in candidates if self._inflight.get(name, 0) < 2
+                ]
                 if free:
                     chosen = min(free, key=lambda n: (self._inflight.get(n, 0), n))
                 else:
@@ -273,6 +303,224 @@ class RouterBackend:
                 model, chosen, self._inflight[chosen],
             )
             return chosen, self.instances[chosen]
+
+    def _probe_targets(self) -> list[tuple[str, str]]:
+        """One unified probe per enabled model, never per physical endpoint."""
+        playground = sorted({
+            entry["model"] for entry in self.instances.values()
+            if (
+                entry["model"]
+                and (model := model_by_public_id(entry["model"])) is not None
+                and model.enabled
+            )
+        })
+        nim = self.nim_pool.snapshot()
+        nim_models = sorted(nim.get("models") or []) if nim.get("configured") else []
+        return [("playground", model) for model in playground] + [
+            ("nim", model) for model in nim_models
+        ]
+
+    def _empty_probe_state(
+        self, provider: str, model: str, *, status: str = "unknown"
+    ) -> dict[str, Any]:
+        return {
+            "provider": provider,
+            "model": model,
+            "target": "–",
+            "status": status,
+            "checked_ts": None,
+            "tps": None,
+            "ttft_ms": None,
+            "completion_tokens": None,
+            "elapsed_ms": None,
+            "error": None,
+        }
+
+    async def _probe_model(self, provider: str, model: str) -> None:
+        """Run at most one complete, bounded attempt per model."""
+        running = self._probe_attempts.get(model)
+        if running is not None and not running.done():
+            return
+        task = asyncio.create_task(
+            self._probe_model_once(provider, model),
+            name=f"nim-model-probe:{model}",
+        )
+        self._probe_attempts[model] = task
+        try:
+            await task
+        finally:
+            if self._probe_attempts.get(model) is task:
+                self._probe_attempts.pop(model, None)
+
+    async def _probe_model_once(self, provider: str, model: str) -> None:
+        nonce = uuid.uuid4().hex
+        body = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": _PROBE_PROMPT,
+            }],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "max_tokens": self.cfg.nim_probe_max_tokens,
+        }
+        target = "–"
+        selected_name: str | None = None
+        self._probe_dispatch[model] = time.time()
+        try:
+            async with asyncio.timeout(max(0.001, self.cfg.nim_probe_timeout_s)):
+                if provider == "nim":
+                    account, result = await self.nim_pool.probe_model(
+                        model,
+                        body,
+                        session=nonce,
+                        timeout=self.cfg.nim_probe_timeout_s,
+                        max_tokens=self.cfg.nim_probe_max_tokens,
+                    )
+                    target = f"@{account}"
+                else:
+                    selected_name, inst = await self._select(
+                        body, monitor_probe=True
+                    )
+                    target = f"@{inst['node_id'] or selected_name}"
+                    result = await measure_stream(
+                        self._get_client(),
+                        url=inst["url"] + "/v1/chat/completions",
+                        payload=body,
+                        headers=probe_headers(
+                            inst["probe_key"], nonce,
+                            timeout=self.cfg.nim_probe_timeout_s,
+                        ),
+                        timeout=self.cfg.nim_probe_timeout_s,
+                    )
+            ok = bool(result.get("ok"))
+            state = self._empty_probe_state(
+                provider, model, status="healthy" if ok else "unhealthy"
+            )
+            state.update({
+                "target": target,
+                "checked_ts": time.time(),
+                "tps": result.get("tps") if ok else None,
+                "ttft_ms": result.get("ttft_ms") if ok else None,
+                "completion_tokens": (
+                    result.get("completion_tokens") if ok else None
+                ),
+                "elapsed_ms": result.get("elapsed_ms") if ok else None,
+                "error": None if ok else (result.get("error") or "probe failed"),
+            })
+            if ok:
+                log.info(
+                    "model probe model=%s target=%s tps=%s ttft_ms=%s",
+                    model, target, state["tps"], state["ttft_ms"],
+                )
+            else:
+                log.warning(
+                    "model probe failed model=%s target=%s: %s",
+                    model, target, state["error"],
+                )
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            state = self._empty_probe_state(provider, model, status="unhealthy")
+            state.update({
+                "target": target,
+                "checked_ts": time.time(),
+                "error": (
+                    "probe exceeded total timeout of "
+                    f"{self.cfg.nim_probe_timeout_s:g}s"
+                ),
+            })
+            log.warning("model probe failed model=%s: %s", model, state["error"])
+        except Exception as exc:  # noqa: BLE001 - expose probe failures
+            state = self._empty_probe_state(provider, model, status="unhealthy")
+            state.update({
+                "target": target,
+                "checked_ts": time.time(),
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            })
+            log.warning("model probe failed model=%s: %s", model, state["error"])
+        finally:
+            if selected_name is not None:
+                self._release_probe(selected_name)
+            self._probe_dispatch.pop(model, None)
+        self._probes[model] = state
+
+    async def probe_models(self) -> None:
+        """Probe each enabled unified model through its automatic route."""
+        # Refresh discovery once before selecting enabled models. Selection
+        # itself follows normal health checks and never records business use.
+        await self.refresh()
+        specs = self._probe_targets()
+        known = {model for _, model in specs}
+        self._probes = {
+            model: state for model, state in self._probes.items() if model in known
+        }
+        self._probe_attempts = {
+            model: attempt for model, attempt in self._probe_attempts.items()
+            if model in known
+        }
+        self._probe_dispatch = {
+            model: ts for model, ts in self._probe_dispatch.items() if model in known
+        }
+        for provider, model in specs:
+            self._probes.setdefault(
+                model, self._empty_probe_state(provider, model)
+            )
+        await asyncio.gather(
+            *(self._probe_model(provider, model) for provider, model in specs),
+            return_exceptions=False,
+        )
+
+    def _probe_snapshot(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        max_age = (
+            max(1.0, self.cfg.nim_probe_interval_s) * 2
+            + self.cfg.nim_probe_timeout_s
+        )
+        snapshot: dict[str, dict[str, Any]] = {}
+        for model, state in self._probes.items():
+            item = dict(state)
+            result_ts = item.get("checked_ts")
+            dispatch_ts = self._probe_dispatch.get(model)
+            # A dispatch marks the absence of a newer result; it must not
+            # refresh the age of a previous healthy/failed result.
+            age_ts = min(
+                (value for value in (result_ts, dispatch_ts) if value is not None),
+                default=None,
+            )
+            age = (
+                round(max(0.0, now - age_ts), 1) if age_ts is not None else None
+            )
+            stale = age_ts is not None and now - age_ts > max_age
+            item["checked_age_s"] = age
+            item["stale"] = stale
+            if stale:
+                item["status"] = "unknown"
+                item["tps"] = None
+                item["ttft_ms"] = None
+                item["error"] = "probe data expired"
+            snapshot[model] = item
+        return snapshot
+
+    async def _probe_loop(self) -> None:
+        interval = max(1.0, self.cfg.nim_probe_interval_s)
+        while True:
+            started = time.monotonic()
+            try:
+                await self.probe_models()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - keep probing after failures
+                log.exception("model probe cycle failed")
+            # An overlong cycle starts the next one immediately; never sleep
+            # for an unrelated one-second minimum or delay cancellation.
+            await asyncio.sleep(max(0.0, interval - (time.monotonic() - started)))
+
+    async def startup(self) -> None:
+        if self._probe_task is None or self._probe_task.done():
+            self._probe_task = asyncio.create_task(
+                self._probe_loop(), name="nim-model-probes"
+            )
 
     def _record_usage(self, payload: Any) -> None:
         usage = payload.get("usage") if isinstance(payload, dict) else None
@@ -306,6 +554,7 @@ class RouterBackend:
                 self._cached_tokens_total / self._prompt_tokens_total, 4
             ) if self._prompt_tokens_total else 0.0,
             "inflight": dict(self._inflight),
+            "probes": self._probe_snapshot(),
             "nim": self.nim_pool.snapshot(),
         }
 
@@ -360,6 +609,7 @@ class RouterBackend:
             }
             for name in self.instances:
                 self._inflight.setdefault(name, 0)
+                self._probe_inflight.setdefault(name, 0)
             self._last_scan = time.time()
 
     async def proxy_chat(self, body: dict[str, Any]) -> JSONResponse | StreamingResponse:
@@ -413,6 +663,9 @@ class RouterBackend:
         finally:
             self._release(name)
 
+    def _release_probe(self, name: str) -> None:
+        self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)
+
     def _release(self, name: str) -> None:
         self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
 
@@ -429,6 +682,13 @@ class RouterBackend:
         return JSONResponse(payload, status_code=status)
 
     async def close(self) -> None:
+        if self._probe_task is not None:
+            self._probe_task.cancel()
+            try:
+                await self._probe_task
+            except asyncio.CancelledError:
+                pass
+            self._probe_task = None
         await self.nim_pool.close()
         if self._client is not None:
             await self._client.aclose()
