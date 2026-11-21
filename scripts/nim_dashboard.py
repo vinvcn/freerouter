@@ -29,7 +29,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nim_openai.models import model_for_instance  # noqa: E402
 
-INSTANCES_DIR = os.path.expanduser("~/.local/share/nim-openai/instances")
+INSTANCES_DIR = os.path.expanduser(
+    os.environ.get("NIM_INSTANCES_DIR", "~/.local/share/nim-openai/instances")
+)
 PORT = int(os.environ.get("NIM_DASHBOARD_PORT", "8010"))
 POLL_INTERVAL_S = 1.0
 RESCAN_INTERVAL_S = 15.0
@@ -53,6 +55,9 @@ DEFAULT_MODEL = os.environ.get(
 DEFAULT_INSTANCE = os.environ.get(
     "NIM_ROUTER_DEFAULT_INSTANCE", "playground/moonshotai/kimi-k3.1-pro@ph01"
 )
+LIFECYCLE_URL = os.environ.get(
+    "NIM_LIFECYCLE_URL", "http://127.0.0.1:8012"
+)
 
 _lock = threading.Lock()
 # name -> {"config": {...}, "metrics": dict|None, "health": dict|None,
@@ -63,6 +68,7 @@ _pollers: dict[str, threading.Thread] = {}
 # Router metrics are stored separately from instance state to avoid
 # api_stats treating the router entry as a wrapper instance.
 router_state: dict = {"routing": None, "updated": 0.0}
+control_state: dict = {"ok": False, "models": [], "updated": 0.0, "error": None}
 router_history: deque = deque(maxlen=RAW_HISTORY_LEN)
 router_minutes: deque = deque(maxlen=MINUTE_HISTORY_LEN)
 _router_cum_valid = False
@@ -549,6 +555,26 @@ def router_poll_loop() -> None:
         time.sleep(POLL_INTERVAL_S)
 
 
+def control_poll_loop() -> None:
+    """Poll the lifecycle controller; observation must not mutate resources."""
+    while True:
+        now = time.time()
+        try:
+            payload = _fetch_json(f"{LIFECYCLE_URL}/api/models", timeout=2)
+            models = payload.get("models") if isinstance(payload, dict) else []
+            models = models if isinstance(models, list) else []
+            error = None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            models = []
+            error = f"{type(exc).__name__}: {exc}"
+        with _lock:
+            control_state["ok"] = error is None
+            control_state["models"] = models
+            control_state["error"] = error
+            control_state["updated"] = now
+        time.sleep(2)
+
+
 # -- discovery ----------------------------------------------------------
 
 def parse_env(path: str) -> dict[str, str]:
@@ -766,6 +792,11 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             for name, entry in sorted(state.items())
         ]
         routing = router_state.get("routing")
+        control = {
+            "ok": control_state["ok"],
+            "error": control_state["error"],
+            "models": list(control_state["models"]),
+        }
         # Pollers use the same lock: take one coherent, shallow history snapshot.
         history = (
             {scope: tuple(rows) for scope, rows in _scope_rows.items()},
@@ -834,6 +865,11 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
 
     pg_scopes: list[str] = []
     pg_groups: dict[str, list[dict]] = {}
+    control_models = {
+        str(model.get("id")): model
+        for model in control.get("models") or []
+        if isinstance(model, dict) and model.get("id")
+    }
     for inst in instances:
         m = inst["metrics"] or {}
         model = inst["config"].get("model", DEFAULT_MODEL)
@@ -858,6 +894,10 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "last_error_age_s": m.get("last_error_age_s"),
             "error": inst["error"],
         })
+    # A managed model keeps its card while disabled or preparing even though
+    # no wrapper instance exists yet.
+    for public_id in control_models:
+        pg_groups.setdefault(public_id, [])
     # Playground cache rate: only the router counts cached prompt tokens.
     pg_metrics = payload(pg_scopes, ["playground"])["metrics"]
     overflow_series = _overflow_series(now, window, history)
@@ -893,12 +933,17 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     pg_models = []
     for model, leaves in sorted(pg_groups.items()):
         scopes = [leaf["scope"] for leaf in leaves]
+        control_model = control_models.get(model)
         pg_models.append({
             "id": model,
-            "label": PLAYGROUND_MODEL_LABELS.get(model, model),
+            "label": (
+                control_model.get("label")
+                if control_model else PLAYGROUND_MODEL_LABELS.get(model, model)
+            ),
             "scope": f"playground|{model}",
             **payload(scopes, ["playground"]),
             "leaves": leaves,
+            "control": control_model,
         })
     providers.append({
         "id": "playground",
@@ -926,6 +971,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         "instances": instances,
         "global_tps_history": global_tps_history(instances, now),
         "router": routing,
+        "control": control,
         # Keep legacy live views bounded; window trends use the compact series.
         "router_history": list(overflow_history)[-HISTORY_LEN:],
         "metrics": global_metrics,
@@ -1051,6 +1097,32 @@ PAGE = """
   .provider-actions { display: flex; gap: 8px; justify-content: flex-end; }
   .provider.is-collapsed .provider-body { display: none; }
   .provider-body { margin-top: 12px; }
+  .model-lifecycle { padding: 0 18px 10px; }
+  .model-lifecycle-row { display: grid; grid-template-columns: minmax(260px, 1.5fr)
+                         minmax(280px, 2fr) auto; gap: 10px 16px; align-items: center;
+                         padding: 9px 12px; background: #0d1117;
+                         border: 1px solid #21262d; border-radius: 7px; }
+  .model-lifecycle-status { font-size: 13px; color: #c9d1d9; }
+  .model-lifecycle-status .sub { display: block; margin-top: 2px; }
+  .node-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .node-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px;
+               border: 1px solid #30363d; border-radius: 999px; color: #8b949e;
+               font-size: 11px; background: #0d1117; }
+  .node-chip.ready { border-color: #238636; color: #3fb950; }
+  .node-chip.observing, .node-chip.preparing, .node-chip.validating,
+  .node-chip.starting_wrapper, .node-chip.retry_wait { border-color: #9e6a03; color: #d29922; }
+  .node-chip.blocked { border-color: #da3633; color: #f85149; }
+  .control-actions { display: flex; gap: 6px; justify-content: flex-end; }
+  .control-toggle { min-width: 78px; padding: 5px 12px; border-radius: 6px;
+                    border: 1px solid #30363d; background: #161b22; color: #79c0ff;
+                    font: inherit; font-size: 12px; cursor: pointer; }
+  .control-toggle:hover:not(:disabled) { border-color: #58a6ff; color: #58a6ff; }
+  .control-toggle.disable { color: #ff7b72; border-color: #6e2a2a; }
+  .control-toggle:disabled { opacity: .45; cursor: wait; }
+  .control-error { margin: 0; padding: 0 18px 12px; color: #f85149; font-size: 12px; }
+  .model-lifecycle .control-error { padding: 6px 0 0; }
+  .control-offline { margin: 0; padding: 12px 18px 16px; color: #d29922; font-size: 13px; }
+  .dot.warn { background: #d29922; }
   .model-card { background: #10161f; border: 1px solid #30363d; border-radius: 8px;
                 margin-top: 14px; overflow: hidden; }
   .model-header { display: flex; align-items: flex-start; justify-content: space-between;
@@ -1123,6 +1195,8 @@ PAGE = """
     .model-header, .aggregate-table th, .aggregate-table td { padding-left: 12px;
                                                               padding-right: 12px; }
     .provider-heading { flex-direction: column; }
+    .model-lifecycle-row { grid-template-columns: 1fr; gap: 8px; }
+    .control-actions { justify-content: flex-start; }
   }
   /* Charts without data shrink to a compact strip instead of a tall blank box. */
   .metrics .trend.is-empty, .aggregate-trends .metrics .trend.is-empty { height: 64px; }
@@ -1653,17 +1727,19 @@ function modelHTML(m) {
   const isNode = m.leaves.length && m.leaves[0].kind === "node";
   const metricsOpen = state.openModelMetrics.has(m.scope);
   const accountsCollapsed = state.collapsedAccounts.has(m.scope);
+  const hasLeaves = m.leaves.length > 0;
   return `<article class="model-card" id="${sectionId("model", m.scope)}" data-model="${m.scope}">
     <div class="model-header">
-      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${m.leaves.length} ${isNode ? "个节点" : "个账号"}</p></div>
+      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : "个账号"}` : "受管模型"}</p></div>
       <div>
-        <button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
+        ${hasLeaves ? `<button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
                 data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
         <button class="expand accounts-toggle" type="button" aria-expanded="${!accountsCollapsed}"
-                data-accounts-toggle="${m.scope}">${accountsCollapsed ? "展开列表 ▸" : "收起列表 ▾"}</button>
+                data-accounts-toggle="${m.scope}">${accountsCollapsed ? "展开列表 ▸" : "收起列表 ▾"}</button>` : ""}
       </div>
     </div>
-    <div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
+    <div class="model-lifecycle" data-model-lifecycle="${m.scope}"></div>
+    ${hasLeaves ? `<div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
     <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
       <table class="account-table">
         <thead><tr>
@@ -1674,7 +1750,7 @@ function modelHTML(m) {
         </tr></thead>
         <tbody></tbody>
       </table>
-    </div>
+    </div>` : ""}
   </article>`;
 }
 function renderTopology(data) {
@@ -1686,6 +1762,106 @@ function renderTopology(data) {
   state.topology = sig;
   root.innerHTML = data.providers.map(providerHTML).join("");
   renderProviderNav(data.providers);
+}
+
+// -- lifecycle controls ---------------------------------------------------
+const CONTROL_PHASES = {
+  disabled: "已停用", preparing: "准备中", ready: "4/4 可用",
+  degraded: "降级运行", unavailable: "不可用 · 恢复中",
+  draining: "停用中", blocked: "阻塞，等待人工重试",
+};
+const NODE_PHASES = {
+  disabled: "已停用", idle: "等待", waiting: "等待", preparing: "准备资源",
+  starting_wrapper: "启动 wrapper", validating: "真实请求验收",
+  observing: "稳定观察", ready: "可用", retry_wait: "等待重试",
+  blocked: "阻塞",
+};
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[ch]);
+}
+function controlSig(control) {
+  return JSON.stringify((control.models || []).map(m => [
+    m.id, m.enabled, m.phase,
+    (m.operation || {}).id, (m.operation || {}).active,
+    (m.operation || {}).message,
+    (m.nodes || []).map(n => [n.id, n.phase, n.error, n.next_retry_ts]),
+  ]));
+}
+function modelControlHTML(model, globalError) {
+  const op = model.operation || {};
+  const active = Boolean(op.active);
+  const phase = CONTROL_PHASES[model.phase] || model.phase || "未知";
+  const nodes = model.nodes || [];
+  const chips = nodes.map(node => {
+    const cls = esc(node.phase || "waiting");
+    const label = NODE_PHASES[node.phase] || node.phase || "未知";
+    const detail = node.error ? `${node.id}: ${node.error}` : `${node.id}: ${label}`;
+    return `<span class="node-chip ${cls}" title="${esc(detail)}">
+      <span class="dot ${node.phase === "ready" ? "ok" :
+        node.phase === "blocked" ? "down" :
+        node.phase === "disabled" ? "" : "warn"}"></span>
+      ${esc(node.label || node.id)} · ${esc(label)}</span>`;
+  }).join("");
+  const error = nodes.map(n => n.error).filter(Boolean)[0] || globalError || "";
+  const blocked = nodes.some(n => n.phase === "blocked");
+  const action = model.enabled ? "disable" : "enable";
+  const actionLabel = model.enabled ? "停用" : "启用";
+  return `<div class="model-lifecycle-row" data-control-model="${esc(model.id)}">
+    <div class="model-lifecycle-status"><span class="dot ${model.phase === "ready" ? "ok" :
+      model.phase === "blocked" ? "down" :
+      model.phase === "disabled" ? "" : "warn"}"></span>${esc(phase)}
+      <span class="sub">${model.enabled ? "期望启用" : "期望停用"}${active && op.message ? " · " + esc(op.message) : ""}</span></div>
+    <div class="node-chips">${chips}</div>
+    <div class="control-actions">
+      ${blocked && model.enabled ? `<button class="control-toggle" type="button"
+        data-control-action="retry" data-control-model="${esc(model.id)}">重试</button>` : ""}
+      <button class="control-toggle ${action === "disable" ? "disable" : ""}" type="button"
+        data-control-action="${action}" data-control-model="${esc(model.id)}">${actionLabel}</button>
+    </div>
+  </div>
+  ${error ? `<p class="control-error">${esc(error)}</p>` : ""}`;
+}
+function renderControl(control) {
+  const slots = [...document.querySelectorAll("[data-model-lifecycle]")];
+  const byScope = new Map(
+    (control.models || []).map(model => [`playground|${model.id}`, model])
+  );
+  for (const slot of slots) {
+    const model = byScope.get(slot.dataset.modelLifecycle);
+    let sig, html;
+    if (!control || control.ok === false) {
+      const message = control && control.error ? control.error : "控制器未连接";
+      sig = `offline:${message}`;
+      html = `<p class="control-offline">生命周期控制器不可用：${esc(message)}</p>`;
+    } else if (!model) {
+      sig = "absent";
+      html = "";
+    } else {
+      sig = JSON.stringify(controlSig({models: [model]}));
+      html = modelControlHTML(model, control.error);
+    }
+    if (sig !== slot.dataset.sig) {
+      slot.innerHTML = html;
+      slot.dataset.sig = sig;
+    }
+  }
+}
+async function controlAction(model, action) {
+  if (action === "disable" && !confirm(`确定停用 ${model}？将先等待在途请求，最多 120 秒。`)) return;
+  try {
+    const response = await fetch("/api/control/models", {
+      method: "POST",
+      headers: {"content-type": "application/json"},
+      body: JSON.stringify({model, action}),
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    tick();
+  } catch (err) {
+    alert(`操作失败：${err.message || err}`);
+  }
 }
 
 // -- per-tick updates ------------------------------------------------------
@@ -1912,6 +2088,7 @@ function update(data) {
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
   renderTopology(data);
+  renderControl(data.control || {});
   for (const p of data.providers || []) {
     fillProviderSummary(p);
     for (const m of p.models) {
@@ -2045,6 +2222,8 @@ document.addEventListener("click", event => {
   if (mt) return toggleModelMetrics(mt.dataset.metricsToggle);
   const at = el.closest("[data-accounts-toggle]");
   if (at) return toggleAccounts(at.dataset.accountsToggle);
+  const ca = el.closest("[data-control-action]");
+  if (ca) return controlAction(ca.dataset.controlModel, ca.dataset.controlAction);
   const row = el.closest("tr.account-row[data-leaf-scope]");
   if (row && !el.closest("a")) return toggleLeaf(row.dataset.leafScope);
 });
@@ -2377,6 +2556,26 @@ def detail_page() -> str:
     )
 
 
+def control_action(payload: dict) -> tuple[int, dict]:
+    """Forward one dashboard action to the standalone lifecycle controller."""
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"{LIFECYCLE_URL}/api/models/action",
+        data=data,
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except (ValueError, OSError):
+            body = {"ok": False, "error": f"controller HTTP {exc.code}"}
+        return exc.code, body
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
@@ -2423,6 +2622,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:  # noqa: N802 (stdlib API)
+        path = urllib.parse.urlsplit(self.path).path
+        if path != "/api/control/models":
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("content-length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 1_000_000:
+            body = json.dumps({"ok": False, "error": "invalid body size"}).encode(
+                "utf-8"
+            )
+            status = 400
+        else:
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            if not isinstance(payload, dict):
+                body = json.dumps({"ok": False, "error": "object required"}).encode(
+                    "utf-8"
+                )
+                status = 400
+            else:
+                status, result = control_action(payload)
+                body = json.dumps(result).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def log_message(self, fmt: str, *args) -> None:  # silence request logs
         pass
 
@@ -2437,6 +2670,7 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=rescan_loop, daemon=True).start()
     threading.Thread(target=router_poll_loop, daemon=True).start()
+    threading.Thread(target=control_poll_loop, daemon=True).start()
     print(
         f"nim dashboard: http://127.0.0.1:{PORT} "
         f"(scanning {INSTANCES_DIR})",
