@@ -62,7 +62,7 @@ PLAYGROUND_MODELS: tuple[PlaygroundModel, ...] = (
         ),
         function_id="d64c848d-0a4b-400a-b780-75d603c6bc3a",
         upstream_model="stepfun-ai/step-5-preview",
-        enabled=True,
+        enabled=False,
     ),
 )
 

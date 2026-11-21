@@ -74,6 +74,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = parser.add_argument_group("server")
     s.add_argument("--no-reasoning", action="store_true")
     s.add_argument("--local-api-key", default=None)
+    s.add_argument(
+        "--allow-unverified-model",
+        action="store_true",
+        default=os.environ.get("NIM_ALLOW_UNVERIFIED_MODEL", "0").lower()
+        in {"1", "true", "yes"},
+        help=argparse.SUPPRESS,
+    )
+    s.add_argument(
+        "--monitor-probe-key",
+        default=os.environ.get("NIM_MONITOR_PROBE_KEY"),
+        help=argparse.SUPPRESS,  # supplied privately by the instance env
+    )
     s.add_argument("--max-concurrency", type=int, default=2)
     s.add_argument(
         "--proxy",
@@ -116,8 +128,11 @@ def main() -> None:
     if (
         args.backend == "playground" and registry_model is not None
         and not registry_model.enabled
+        and not args.allow_unverified_model
     ):
-        raise SystemExit(f"Playground model is not verified/enabled: {args.public_model}")
+        raise SystemExit(
+            f"Playground model is not verified/enabled: {args.public_model}"
+        )
 
     cfg = Config(
         backend=args.backend,
@@ -151,6 +166,8 @@ def main() -> None:
         nim_model=args.nim_model,
         expose_reasoning=not args.no_reasoning,
         local_api_key=args.local_api_key,
+        allow_unverified_model=args.allow_unverified_model,
+        nim_monitor_probe_key=args.monitor_probe_key,
         max_concurrency=args.max_concurrency,
         proxy=args.proxy,
         connect_timeout=args.connect_timeout,

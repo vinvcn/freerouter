@@ -495,6 +495,13 @@ A bulk install only enables the retained Kimi units. Additional
 the lifecycle controller's job unless a single instance is explicitly
 selected on the command line.
 
+Step 5 keeps its registry default `enabled=False`. A controller-managed
+wrapper receives `NIM_ALLOW_UNVERIFIED_MODEL=1` in its private env, so an
+explicit model enable can still start it and attach it to the lifecycle.
+The signed `NIM_MONITOR_PROBE_KEY` is generated per instance and used by
+both TPS probes and lifecycle validation, keeping those requests out of
+business request/TPS/error counters.
+
 The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 
 | Method | Path | Purpose |
@@ -565,6 +572,21 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `NIM_ROUTER_AFFINITY_TTL_S` changes the
   affinity expiry (default 300 s, aligned with idle page freezing).
   Explicit `@node` requests never fail over to another country.
+- **Model probes.** Every enabled unified model (not every fixed
+  `@node`/`@account`) is probed through automatic routing every 300 s.
+  The probe streams a fixed short prompt with `max_tokens=100` and a
+  250 s timeout. Its TPS is `usage.completion_tokens / total elapsed`;
+  TTFT is measured from dispatch to the first generated reasoning,
+  content or tool-call delta. The selected target is reported with the
+  result. Probe requests do not change affinity, route counters,
+  request/error totals or business TPS. Missing usage or a failed probe
+  leaves TPS/TTFT blank, and results older than two probe cycles plus
+  the 250 s timeout are treated as unknown.
+  `NIM_PROBE_INTERVAL_S`, `NIM_PROBE_TIMEOUT_S` and
+  `NIM_PROBE_MAX_TOKENS` override the defaults. `scripts/nim-systemd.sh`
+  provisions a private per-instance `NIM_MONITOR_PROBE_KEY` for signed
+  probe requests. Upgrade and restart wrappers before the router so a
+  running router reloads those credentials only after verification works.
 - `GET /v1/models` lists enabled model groups and `@node` aliases;
   `GET /health` returns each wrapper's health. Unknown names return
   `model_not_found`; a registered model without wrappers returns `no_instances`.
@@ -589,7 +611,10 @@ double-counting).
 Each wrapper exposes `GET /metrics` — sliding-window token/throughput
 stats recorded in-process: token deltas are counted as stream chunks
 arrive, so TPS is live during generation, not only after a request
-finishes. One aggregator serves a realtime panel for every instance:
+finishes. Request totals count each accepted request once when it arrives;
+completion only updates its success/error status. In-flight requests remain
+included in request totals and are also shown separately as active streams.
+One aggregator serves a realtime panel for every instance:
 
 ```bash
 systemctl --user status nim-dashboard.service   # installed by nim-systemd.sh
@@ -605,6 +630,10 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   (`NIM_DASHBOARD_PORT` to change).
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
+- Each model endpoint table starts with an **automatic route** probe row.
+  `TPS 检测` and `TTFT` show the latest unified-model probe values and
+  the selected `@node`/`@account`; fixed endpoint rows leave those two
+  columns blank because they are not probed individually.
 - **Terminal panel**: `scripts/nim_dashboard.py terminal` — curses UI
   reading the same aggregator data (no extra wrapper traffic). Keys:
   `↑/↓` or `j/k` select instance, `Enter/d` open details, `b/Esc` back,

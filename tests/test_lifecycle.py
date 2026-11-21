@@ -14,6 +14,7 @@ from nim_openai.lifecycle_runtime import (
     BaseRuntime,
     LifecycleConfig,
     LifecycleFailure,
+    LocalRuntime,
     ModelSpec,
     NodeSpec,
     load_config,
@@ -626,3 +627,20 @@ def test_restart_requires_ready_model(tmp_path) -> None:
     manager = LifecycleManager(config, runtime=FakeRuntime(config))
     with pytest.raises(ValueError, match="enable"):
         manager.restart(KIMI)
+
+
+def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> None:
+    config = make_config(tmp_path)
+    runtime = LocalRuntime(config)
+    node = config.nodes[0]
+    path = runtime.write_env(config.models[1], node)
+    values = dict(
+        line.split("=", 1)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["NIM_ALLOW_UNVERIFIED_MODEL"] == "1"
+    key = values["NIM_MONITOR_PROBE_KEY"]
+    assert len(key) == 64
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert runtime.probe_key(config.models[1], node) == key

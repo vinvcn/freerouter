@@ -25,6 +25,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
+from .probe import empty_measurement, upstream_error_text
 
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
@@ -111,6 +112,7 @@ class NimKeyPool:
         self._select_lock = asyncio.Lock()
         self._affinity: dict[str, tuple[int, float]] = {}
         self._leaves: dict[tuple[str, int], _Leaf] = {}
+        self._probe_inflight: dict[tuple[str, int], int] = {}
 
     # -- setup -----------------------------------------------------------
 
@@ -167,9 +169,27 @@ class NimKeyPool:
     def _leaf(self, model: str, index: int) -> _Leaf:
         return self._leaves.setdefault((model, index), _Leaf())
 
-    async def _auto_select(self, model: str, session: str) -> int:
+    def _load(self, model: str, index: int, *, monitor_probe: bool) -> int:
+        load = self._leaf(model, index).inflight
+        if monitor_probe:
+            load += self._probe_inflight.get((model, index), 0)
+        return load
+
+    def _least_loaded(self, model: str, *, monitor_probe: bool = False) -> int:
+        return min(
+            range(len(self.keys)),
+            key=lambda i: (self._load(model, i, monitor_probe=monitor_probe), i),
+        )
+
+    async def _auto_select(
+        self, model: str, session: str, *, count: bool = True
+    ) -> int:
         """Reuse the sticky account for this session, else least-loaded."""
         async with self._select_lock:
+            if not count:
+                # A unique monitor session measures the automatic selection
+                # without adding affinity or incrementing route counters.
+                return self._least_loaded(model, monitor_probe=True)
             now = time.monotonic()
             ttl = self.cfg.router_affinity_ttl_s
             self._affinity = {
@@ -183,13 +203,51 @@ class NimKeyPool:
                 index = sticky[0]
                 self._leaf(model, index).sticky += 1
             else:
-                index = min(
-                    range(len(self.keys)),
-                    key=lambda i: (self._leaf(model, i).inflight, i),
-                )
+                index = self._least_loaded(model)
                 self._leaf(model, index).routes += 1
                 self._affinity[key] = (index, now)
             return index
+
+    async def probe_model(
+        self,
+        model: str,
+        body: dict[str, Any],
+        *,
+        session: str,
+        timeout: float,
+        max_tokens: int,
+    ) -> tuple[str, dict[str, Any]]:
+        """Measure through automatic selection without affecting routing."""
+        from .probe import measure_stream
+
+        if not self.keys:
+            result = empty_measurement()
+            result["error"] = "no NIM API accounts configured"
+            return "–", result
+        probe_key: tuple[str, int] | None = None
+        try:
+            index = await self._auto_select(model, session, count=False)
+            probe_key = (model, index)
+            self._probe_inflight[probe_key] = (
+                self._probe_inflight.get(probe_key, 0) + 1
+            )
+            payload = dict(body)
+            payload["model"] = NIM_UPSTREAM_MODELS[model]
+            payload["stream"] = True
+            payload["max_tokens"] = max_tokens
+            result = await measure_stream(
+                self._get_client(),
+                url=NIM_UPSTREAM,
+                payload=payload,
+                headers={"authorization": f"Bearer {self.keys[index]}"},
+                timeout=timeout,
+            )
+            return self.accounts[index], result
+        finally:
+            if probe_key is not None:
+                self._probe_inflight[probe_key] = max(
+                    0, self._probe_inflight.get(probe_key, 0) - 1
+                )
 
     def _session(self, body: dict[str, Any]) -> str:
         # Imported lazily: router.py imports this module at load time.
@@ -216,21 +274,10 @@ class NimKeyPool:
         self, model: str, index: int, *, ok: bool, error: str | None
     ) -> None:
         leaf = self._leaf(model, index)
-        leaf.requests += 1
         if not ok:
             leaf.errors += 1
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
-
-    @staticmethod
-    def _error_text(payload: Any, status: int) -> str:
-        if isinstance(payload, dict):
-            err = payload.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                return str(err["message"])[:300]
-            if isinstance(err, str):
-                return err[:300]
-        return f"HTTP {status}"
 
     def _observe_sse(self, model: str, index: int, chunk: bytes) -> None:
         # Upstream usage events are complete JSON SSE events.
@@ -268,6 +315,7 @@ class NimKeyPool:
             index = pinned
         leaf = self._leaf(base, index)
         leaf.inflight += 1
+        leaf.requests += 1
         public_model = str(body.get("model") or base)
         payload = dict(body)
         payload["model"] = NIM_UPSTREAM_MODELS[base]
@@ -304,7 +352,7 @@ class NimKeyPool:
                     base,
                     index,
                     ok=False,
-                    error=self._error_text(result, status),
+                    error=upstream_error_text(result, status),
                 )
                 return JSONResponse(
                     self._restore_model(result, public_model), status_code=status
@@ -340,14 +388,16 @@ class NimKeyPool:
                 base,
                 index,
                 ok=ok,
-                error=None if ok else self._error_text(result, response.status_code),
+                error=None if ok else upstream_error_text(result, response.status_code),
             )
             return JSONResponse(
                 self._restore_model(result, public_model),
                 status_code=response.status_code,
             )
         except Exception as exc:  # noqa: BLE001 - count then re-raise
-            self._record_end(base, index, ok=False, error=repr(exc)[:300])
+            self._record_end(
+                base, index, ok=False, error=repr(exc)[:300],
+            )
             raise
         finally:
             self._release(base, index)

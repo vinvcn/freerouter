@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import shutil
+import subprocess
 from collections import deque
 import threading
 import time
@@ -323,6 +325,18 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
         "inflight": {}, "overflow_routes": 3,
         "prompt_tokens_total": 10, "cached_tokens_total": 2,
         "routes_total": 5,
+        "probes": {
+            "nim/z-ai/glm-5.3-flash": {
+                "status": "healthy", "target": "@account-2",
+                "tps": 7.5, "ttft_ms": 420, "checked_age_s": 12,
+                "stale": False, "error": None,
+            },
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "status": "unhealthy", "target": "@ph01",
+                "tps": None, "ttft_ms": None, "checked_age_s": 18,
+                "stale": False, "error": "rate limited",
+            },
+        },
         "nim": {
             "configured": True, "accounts": 2,
             "models": ["nim/z-ai/glm-5.3-flash"],
@@ -359,8 +373,12 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
     assert glm["metrics"]["errors_24h"] == 1
     assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
+    assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
+    assert glm["probe"]["target"] == "@account-2"
     pg = providers["playground"]
     assert pg["models"][0]["leaves"][0]["id"] == "alpha"
+    assert pg["models"][0]["probe"]["status"] == "unhealthy"
+    assert pg["models"][0]["probe"]["error"] == "rate limited"
     assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
     assert stats["metrics"]["overflow_routes"] == 0  # baseline is not a delta
     assert stats["totals"]["api_accounts"] == 2
@@ -371,12 +389,66 @@ def test_window_options_and_empty_window(dash) -> None:
     assert list(dash.WINDOW_OPTIONS) == [
         1, 10, 60, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800,
     ]
+    assert dash.WINDOW_OPTIONS[300] == "5min"
+    assert dash.WINDOW_OPTIONS[600] == "10min"
+    assert len(set(dash.WINDOW_OPTIONS.values())) == len(dash.WINDOW_OPTIONS)
     assert dash.DEFAULT_WINDOW_S == 300
     assert dash.chart_bucket_s(172800) == 1800
     empty = dash.scope_window(["missing"], 1000.0, 172800)
     assert empty["tps_window"] is None
     assert empty["requests_window"] == 0
     assert all(not points for points in empty["series"].values())
+
+
+@pytest.mark.parametrize("window", [1, 60, 300, 1800, 3600, 172800])
+def test_chart_buckets_use_stable_time_grid(dash, window: int) -> None:
+    now = 2_000_000.25
+    step = dash.chart_bucket_s(window)
+    origin = dash._bucket_origin(now, window, step)
+    assert origin % step == 0
+    assert origin <= now - window < origin + step
+    assert dash._bucket_origin(now + 0.5, window, step) == origin
+
+
+@pytest.mark.parametrize("window", [300, 1800])
+def test_raw_chart_buckets_do_not_move_between_refreshes(dash, window: int) -> None:
+    now = 2_000_000.25
+    dash._scope_rows["a"] = deque([
+        [now - 60, 10, 20, 5, 1, 0, 0],
+        [now - 59, 10, 20, 5, 1, 0, 0],
+    ])
+    before = dash._scope_buckets(["a"], now, window)
+    assert dash._scope_buckets(["a"], now + 0.5, window) == before
+    assert dash._scope_buckets(["a"], now + 2.5, window) == before
+
+
+def test_minute_chart_buckets_do_not_move_between_refreshes(dash) -> None:
+    now = 2_000_000.25
+    dash._scope_minutes["a"] = deque([
+        [int((now - 1800) // 60) * 60, 2, 20, 10, 5, 1, 0],
+    ])
+    before = dash._scope_buckets(["a"], now, 3600)
+    assert dash._scope_buckets(["a"], now + 0.5, 3600) == before
+    assert dash._scope_buckets(["a"], now + 2.5, 3600) == before
+
+
+def test_left_edge_never_merges_real_buckets_or_decays_tps(dash) -> None:
+    window = 3600
+    now = 2_000_000.25
+    dash._scope_started["edge"] = now - window - 120
+    for ts in (now - window + 1, now - window + 40):
+        dash._scope_minutes.setdefault("edge", deque()).append([
+            int(ts // 60) * 60, 0, 20, 10, 0, 1, 0,
+        ])
+    before = dash.scope_window(["edge"], now, window)
+    after = dash.scope_window(["edge"], now + 20, window)
+    second_bucket = before["series"]["requests_hourly"][1][0]
+    assert {r[0]: r[1:] for r in after["series"]["requests_hourly"]}[second_bucket] == [1, 0]
+    assert before["requests_window"] == after["requests_window"] == 2
+    for offset in (0, 1, 5, 20):
+        result = dash.scope_window(["edge"], now + offset, window)
+        tps = dict(result["series"]["tps"])[second_bucket]
+        assert tps == round(10 / dash.chart_bucket_s(window), 3)
 
 
 def test_scope_window_minutes_gauges_and_point_limit(dash) -> None:
@@ -396,10 +468,60 @@ def test_scope_window_minutes_gauges_and_point_limit(dash) -> None:
     assert result["tps_window"] == 0.05
     assert result["inflight"] == 5  # real-time gauge, not a sum of minute gauges
     assert result["series"]["active"][-1][1] == 7
-    assert all(len(points) <= dash.MAX_CHART_POINTS
+    assert all(len(points) <= dash.MAX_CHART_POINTS + 1
                for points in result["series"].values())
-    # The intersecting edge minute stays whole: no partial-window invention.
-    assert result["series"]["tokens_hourly"][0][1:] == [62, 93]
+    # The intersecting edge minute stays whole in its own off-canvas slot;
+    # genuine historical buckets retain their original values.
+    assert result["series"]["tokens_hourly"][0][1:] == [54, 81]
+    assert result["series"]["tokens_hourly"][1][1:] == [60, 90]
+    # A refresh inside the same absolute-time bucket changes nothing.
+    assert dash.scope_window("a", now + 1, 172800)["series"] == result["series"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_chart_clips_stale_edge_without_merging_history(dash) -> None:
+    page = dash.PAGE
+    begin = page.index("    const bucketS =", page.index("function drawCells("))
+    end = page.index("    const enough =", begin)
+    script = """
+let DATA={now:2000,window:{bucket_s:38}};
+function windowSeconds() { return 3600; }
+const c={points:[[-2000,54,81],[0,60,90],[38,60,90]],color:"blue"};
+""" + page[begin:end] + r"""
+const line=lines[0];
+if (line.values.length !== 2 || line.values[0][0] !== 0 || line.values[1][0] !== 38) {
+  throw new Error(`stale edge was merged instead of clipped: ${JSON.stringify(line.values)}`);
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
+def test_bucket_metric_semantics(dash) -> None:
+    now = 2_000_000.0
+    dash._scope_started["a"] = now - 300
+    dash._scope_rows["a"] = deque([
+        [now - 2, 10, 20, 5, 1, 0, 1],
+        [now - 1, 30, 60, 15, 2, 1, 3],
+    ])
+    result = dash.scope_window(["a"], now, 300)
+    series = result["series"]
+    bucket = int((now - 1) // 4) * 4
+    assert series["tps"] == [[bucket, 10.0]]
+    assert series["active"] == [[bucket, 3]]
+    assert series["cache"] == [[bucket, 25.0]]
+    assert series["tokens_hourly"] == [[bucket, 80, 40]]
+    assert series["requests_hourly"] == [[bucket, 3, 1]]
+    assert result["tokens_window"] == {"input": 80, "output": 40, "cached": 20}
+    assert result["requests_window"] == 3 and result["errors_window"] == 1
+
+
+def test_overflow_buckets_sum_new_routes(dash) -> None:
+    now = 2_000_000.0
+    dash.router_history.extend([
+        [now - 2, 0, None, 2],
+        [now - 1, 0, None, 3],
+    ])
+    assert dash._overflow_series(now, 300) == [[int((now - 1) // 4) * 4, 5]]
 
 
 def test_scope_window_cache_source_and_gauge_aggregation(dash) -> None:
@@ -411,7 +533,9 @@ def test_scope_window_cache_source_and_gauge_aggregation(dash) -> None:
     # A dedicated cache source must not inherit the node's 500 input tokens.
     assert result["cache_rate"] == 0.2
     assert result["tokens_window"] == {"input": 500, "output": 50, "cached": 0}
-    assert result["series"]["cache"] == [[3600, 20.0]]
+    cache = result["series"]["cache"]
+    assert len(cache) == 1 and cache[0][0] % dash.chart_bucket_s(3600) == 0
+    assert cache[0][1] == 20.0
     assert result["inflight"] is None  # stale raw gauges never leak into realtime
 
     dash._scope_rows["a"] = deque([
@@ -442,11 +566,127 @@ def test_scope_window_counter_reset_and_actual_coverage(dash, monkeypatch) -> No
     assert result["requests_window"] == 0
     assert result["tokens_window"]["input"] == 0
     assert result["inflight"] == 0
+    # A reset discards the old epoch; later samples count only new requests.
+    dash.record_scope_sample("reset", now + 1, {
+        "prompt_tokens": 2, "completion_tokens": 2, "cached_tokens": 0,
+        "requests": 1, "errors": 1,
+    }, 0)
+    result = dash.scope_window("reset", now + 1, 60)
+    assert result["requests_window"] == 1
+    assert result["errors_window"] == 1
+    # Each field still ignores a partial counter reset, never a negative delta.
+    dash.record_scope_sample("reset", now + 2, {
+        "prompt_tokens": 3, "completion_tokens": 3, "cached_tokens": 0,
+        "requests": 2, "errors": 0,
+    }, 0)
+    result = dash.scope_window("reset", now + 2, 60)
+    assert result["requests_window"] == 2
+    assert result["errors_window"] == 1
     monkeypatch.setattr(dash.time, "time", lambda: now + 100)
     stats = dash.api_stats(172800)
     assert stats["window"]["coverage_s"] == 101
     assert stats["window"]["bucket_s"] == 1800
     assert dash.api_stats("not-a-window")["window"]["seconds"] == 300
+
+
+def test_scope_window_uptime_reset_starts_new_counter_epoch(dash) -> None:
+    now = 10_000.0
+    counters = {
+        "prompt_tokens": 100, "completion_tokens": 50, "cached_tokens": 10,
+        "requests": 10, "errors": 2,
+    }
+    dash.record_scope_sample("restart", now - 1, counters, 1, source_uptime=100.0)
+    dash.record_scope_sample(
+        "restart", now, {key: 0 for key in counters}, 0, source_uptime=0.0,
+    )
+    dash.record_scope_sample("restart", now + 1, {
+        "prompt_tokens": 1, "completion_tokens": 1, "cached_tokens": 0,
+        "requests": 1, "errors": 1,
+    }, 0, source_uptime=1.0)
+    result = dash.scope_window("restart", now + 1, 60)
+    assert result["requests_window"] == 1
+    assert result["errors_window"] == 1
+    assert result["tokens_window"]["input"] == 1
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_aggregate_headlines_keep_provider_values_in_label_order(dash) -> None:
+    page = dash.PAGE
+    parts = []
+    for start, end in (
+        ("const fmt =", "function successRate("),
+        ("const tokSum =", "const inputPoints ="),
+        ("function cellHeadline(", "\nfunction renderAggregate("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    script = "\n".join(parts) + r"""
+const g={requests_window:3,errors_window:1,tps_window:30,inflight:3,cache_rate:0.3,overflow_routes:4,tokens_window:{input:200,output:100}};
+const nim={requests_window:1,errors_window:0,tps_window:10,inflight:1,cache_rate:0.1,tokens_window:{input:70,output:30}};
+const pg={requests_window:2,errors_window:1,tps_window:20,inflight:2,cache_rate:0.2,tokens_window:{input:130,output:70}};
+const expected={
+  tps:"30.00 / 10.00 / 20.00",
+  active:"3 / 1 / 2",
+  cache:"30.0% / 10.0% / 20.0%",
+  tokens:"300 / 100 / 200",
+  requests:"全局 3 / 1 · NIM 1 / 0 · Playground 2 / 1",
+};
+for (const [key,want] of Object.entries(expected)) {
+  const actual=cellHeadline(key,g,nim,pg);
+  if (actual !== want) throw new Error(`${key}: ${actual} !== ${want}`);
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_aggregate_series_colors_match_their_legends(dash) -> None:
+    page = dash.PAGE
+    parts = []
+    for start, end in (
+        ("const GLOBAL_COLOR =", "function fmtTokens("),
+        ("const inputPoints =", "const state ="),
+        ("function legendHTML(", "\nfunction cellHTML("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    render = page[page.index("  const tokenLinesAggregate ="):]
+    render = render[:render.index("  const cells =")]
+    script = "\n".join(parts) + "\n" + render + r"""
+const nim={series:{tokens_hourly:[[1000,70,30]],requests_hourly:[[1000,1,0]]}};
+const pg={series:{tokens_hourly:[[1000,130,70]],requests_hourly:[[1000,2,1]]}};
+const expectedTokens=[
+  ["NIM 输入",INPUT_COLOR],
+  ["NIM 输出",OUTPUT_COLOR],
+  ["Playground 输入",PG_INPUT_COLOR],
+  ["Playground 输出",PG_OUTPUT_COLOR],
+];
+const expectedRequests=[
+  ["NIM 非失败",SUCCESS_COLOR],
+  ["NIM 错误",ERR_COLOR],
+  ["Playground 非失败",PG_SUCCESS_COLOR],
+  ["Playground 错误",PG_ERR_COLOR],
+];
+for (const [lines,expected,legend] of [
+  [tokenLinesAggregate(),expectedTokens,comboLegend(true,true)],
+  [requestLinesAggregate(),expectedRequests,comboLegend(false,true)],
+]) {
+  if (lines.length !== expected.length) throw new Error("wrong series count");
+  lines.forEach((line,i) => {
+    const [name,color]=expected[i];
+    if (line.name !== name || line.color !== color) {
+      throw new Error(`${line.name}: ${line.color} does not match ${name}/${color}`);
+    }
+    if (!legend.includes(`background:${color}`) || !legend.includes(name)) {
+      throw new Error(`legend does not match ${name}/${color}: ${legend}`);
+    }
+    if (line.alpha != null && !legend.includes(`background:${color};opacity:${line.alpha}`)) {
+      throw new Error(`legend opacity does not match ${name}: ${legend}`);
+    }
+  });
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
 
 
 def test_overflow_uses_selected_window(dash) -> None:
@@ -498,7 +738,12 @@ def test_http_routes(dash) -> None:
             assert "堆叠柱状图" in html
             assert "const cumulative = Boolean(opts.cumulative);" in html
             assert "right = cumulative ? 52 : 18" in html
-            assert "累计 Tokens（右轴）" in html
+            assert "桶内输出 Tokens / 桶秒数" in html
+            assert "桶末各节点并发之和（非采样累加）" in html
+            assert "桶内缓存输入 / 总输入（按 Tokens 加权）" in html
+            assert "桶内新增转移次数之和" in html
+            assert "柱：桶内输入/输出 Tokens 之和" in html
+            assert "柱：桶内接收请求/失败之和" in html
             assert "comboLegend(true)" in html
             assert "comboLegend(false)" in html
             assert "ctx.setLineDash([6, 4])" in html
@@ -506,7 +751,7 @@ def test_http_routes(dash) -> None:
             assert "Math.floor(availableW * 0.72)" in html
             assert "Math.min(28, Math.max(1" in html
             assert "if (part.value <= 0)" in html
-            assert "累计请求（右轴）" in html
+            assert "柱：桶内接收请求/失败之和 · 线：累计（右轴）" in html
             assert "running += row.parts.reduce" in html
             assert 'if (c.chartType === "line") drawLines(cv, lines, opts);' in html
             assert 'fixedMax: 100, chartType: "line"' in html
@@ -531,13 +776,22 @@ def test_http_routes(dash) -> None:
             assert 'id="window-selector" aria-label="统一统计窗口"' in html
             assert html.count("<option value=") == 12
             assert '<option value="300" selected>5min</option>' in html
+            assert '<option value="600">10min</option>' in html
             assert '<option value="172800">48h</option>' in html
+            assert '已完成请求 / 错误' not in html
+            assert '请求 / 错误' in html
+            assert '已接收请求 / 其中失败；正在处理另列' in html
+            assert '全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)} · NIM ${fmtInt(nim.requests_window)} / ${fmtInt(nim.errors_window)} · Playground ${fmtInt(pg.requests_window)} / ${fmtInt(pg.errors_window)}' in html
             assert '<option value="900">' not in html
             assert "fetch(`/api/stats?window=${selectedWindow}`" in html
             assert 'localStorage.setItem("nim.statsWindow"' in html
             assert "requestController.abort()" in html
             assert "未积累部分不计为零" in html
             assert "tps_window" in html and "requests_window" in html
+            # Unified-route probes add one fixed row and two columns.
+            assert "TPS 检测" in html and "TTFT" in html
+            assert "自动路由" in html
+            assert "probeRowHTML" in html and "updateProbeRow" in html
 
         # detail page carries the same connection info
         with urllib.request.urlopen(base + "/instance/alpha", timeout=5) as resp:

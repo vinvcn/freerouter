@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any
 
 import httpx
 import pytest
+from starlette.responses import StreamingResponse
 
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
+from nim_openai.probe import probe_headers
 from nim_openai.server import create_app
 
 
@@ -264,6 +268,69 @@ async def test_metrics_records_stream_incrementally() -> None:
 
 
 @pytest.mark.asyncio
+async def test_metrics_counts_stream_when_received_not_when_headers_arrive() -> None:
+    class SlowBackend(FakeBackend):
+        is_router = True
+
+        def routing_metrics(self) -> dict:
+            return {}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.slow_started = asyncio.Event()
+            self.slow_release = asyncio.Event()
+
+        async def proxy_chat(self, body):
+            async def stream():
+                self.slow_started.set()
+                await self.slow_release.wait()
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+
+    backend = SlowBackend()
+    app = create_app(Config(), backend=backend)
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }).encode()
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": payload}
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions", "query_string": b"",
+        "root_path": "", "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 123), "server": ("test", 80),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(backend.slow_started.wait(), timeout=2)
+    metrics = app.state.metrics.snapshot()
+    assert metrics["requests_total"] == 1
+    assert metrics["errors_total"] == 0
+    assert metrics["active_streams"] == 1
+    backend.slow_release.set()
+    await asyncio.wait_for(task, timeout=2)
+    metrics = app.state.metrics.snapshot()
+    assert metrics["requests_total"] == 1
+    assert metrics["errors_total"] == 0
+    assert metrics["active_streams"] == 0
+
+
+@pytest.mark.asyncio
 async def test_metrics_records_request_error() -> None:
     client, _ = make_client(backend=FakeBackend(error=OpenAIError("upstream down")))
     async with client:
@@ -285,30 +352,68 @@ async def test_metrics_records_request_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_probe_is_excluded_from_business_metrics() -> None:
-    cfg = Config()
-    backend = FakeBackend()
-    app = create_app(cfg, backend=backend)
-    client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    )
-    payload = {
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("timeout", [30, 250])
+async def test_monitor_probe_is_excluded_from_business_metrics(
+    stream: bool, timeout: int,
+) -> None:
+    client, _ = make_client(Config(
+        nim_monitor_probe_key="probe-secret", nim_probe_timeout_s=timeout,
+    ))
+    body = {
         "model": "playground/moonshotai/kimi-k3.1-pro",
-        "messages": [{"role": "user", "content": "hi"}],
+        "messages": [{"role": "user", "content": "probe"}],
+        "stream": stream,
+    }
+    headers = probe_headers(
+        "probe-secret", "internal-test-nonce", timeout=timeout,
+    )
+    async with client:
+        if stream:
+            async with client.stream(
+                "POST", "/v1/chat/completions", json=body, headers=headers,
+            ) as response:
+                await response.aread()
+        else:
+            response = await client.post(
+                "/v1/chat/completions", json=body, headers=headers,
+            )
+        assert response.status_code == 200
+        metrics = (await client.get("/metrics")).json()
+    assert metrics["requests_total"] == 0
+    assert metrics["errors_total"] == 0
+    assert metrics["prompt_tokens_total"] == 0
+    assert metrics["completion_tokens_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
+    client, _ = make_client()
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "spoof"}],
     }
     async with client:
-        probe = await client.post(
-            "/v1/chat/completions",
-            json=payload,
-            headers={"x-nim-control-probe": "1"},
+        response = await client.post(
+            "/v1/chat/completions", json=body,
+            headers={"x-nim-monitor-probe": "1"},
         )
-        normal = await client.post("/v1/chat/completions", json=payload)
-    assert probe.status_code == 200
-    assert normal.status_code == 200
-    snapshot = app.state.metrics.snapshot()
-    assert snapshot["requests_total"] == 1
-    assert snapshot["errors_total"] == 0
-    assert snapshot["active_requests"] == 0
+        assert response.status_code == 200
+        metrics = (await client.get("/metrics")).json()
+    assert metrics["requests_total"] == 1
+    assert metrics["completion_tokens_total"] == 2
+
+
+class FakeRouterBackend(FakeBackend):
+    is_router = True
+
+    async def proxy_chat(self, body):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(
+            {"error": {"message": "disabled", "code": "model_disabled"}},
+            status_code=503,
+        )
 
 
 @pytest.mark.asyncio
@@ -316,7 +421,7 @@ async def test_open_stream_failure_does_not_steal_active_stream_slot() -> None:
     cfg = Config()
     backend = FakeBackend(error=RuntimeError("open failed"))
     app = create_app(cfg, backend=backend)
-    app.state.metrics.record_stream_start(counted=True)
+    app.state.metrics.record_start(stream=True)
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test",
     )
@@ -332,19 +437,7 @@ async def test_open_stream_failure_does_not_steal_active_stream_slot() -> None:
     assert response.status_code == 500
     snapshot = app.state.metrics.snapshot()
     assert snapshot["active_streams"] == 1
-    assert snapshot["active_requests"] == 0
-
-
-class FakeRouterBackend(FakeBackend):
-    is_router = True
-
-    async def proxy_chat(self, body):
-        from starlette.responses import JSONResponse
-
-        return JSONResponse(
-            {"error": {"message": "disabled", "code": "model_disabled"}},
-            status_code=503,
-        )
+    assert snapshot["active_requests"] == 1
 
 
 @pytest.mark.asyncio

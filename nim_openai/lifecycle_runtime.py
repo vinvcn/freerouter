@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -23,13 +24,14 @@ import httpx
 
 from .failures import Failure, classify_failure
 from .models import PlaygroundModel
+from .probe import probe_headers
 from .tabs import (
     close_model_tabs_sync,
     ensure_model_tab_sync,
     model_tab_health_sync,
 )
 
-PROBE_HEADER = {"x-nim-control-probe": "1"}
+
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ class LifecycleConfig:
             "NIM_CHROME_INSTANCE": node.chrome_instance,
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
+            "NIM_ALLOW_UNVERIFIED_MODEL": "1",
         }
 
 
@@ -170,6 +173,8 @@ class BaseRuntime:
         except OSError:
             pass
         values.update(self.config.env_for(model, node))
+        if not values.get("NIM_MONITOR_PROBE_KEY"):
+            values["NIM_MONITOR_PROBE_KEY"] = secrets.token_hex(32)
         body = "".join(
             f"{key}={value}\n" for key, value in sorted(values.items())
         )
@@ -177,8 +182,22 @@ class BaseRuntime:
             f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
         tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(0o600)
         os.replace(tmp, target)
         return target
+
+    def probe_key(self, model: ModelSpec, node: NodeSpec) -> str | None:
+        try:
+            lines = self.config.instance_dir(model, node).joinpath(
+                "env"
+            ).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            key, separator, value = line.partition("=")
+            if separator and key.strip() == "NIM_MONITOR_PROBE_KEY":
+                return value.strip() or None
+        return None
 
     def write_node_pages(self, node: NodeSpec, models: list[ModelSpec]) -> None:
         target = self.config.pages_file(node)
@@ -257,6 +276,21 @@ class BaseRuntime:
         seen_token = False
         done = False
         text_parts: list[str] = []
+        probe_key = self.probe_key(model, node)
+        if not probe_key:
+            raise LifecycleFailure(
+                classify_failure(
+                    None,
+                    "wrapper env has no NIM_MONITOR_PROBE_KEY; cannot isolate "
+                    "validation traffic",
+                    stage="validation",
+                ),
+            )
+        headers = probe_headers(
+            probe_key,
+            secrets.token_hex(8),
+            timeout=self.config.validation_timeout_s,
+        )
         try:
             timeout = httpx.Timeout(
                 self.config.validation_timeout_s,
@@ -264,7 +298,7 @@ class BaseRuntime:
             )
             with httpx.Client(trust_env=False, timeout=timeout) as client:
                 with client.stream(
-                    "POST", url, json=body, headers=PROBE_HEADER,
+                    "POST", url, json=body, headers=headers,
                 ) as response:
                     if response.status_code >= 400:
                         raw = response.read().decode("utf-8", errors="replace")

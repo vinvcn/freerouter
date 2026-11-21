@@ -49,6 +49,12 @@ class Config:
     # server behavior
     expose_reasoning: bool = True
     local_api_key: str | None = None
+    allow_unverified_model: bool = os.environ.get(
+        "NIM_ALLOW_UNVERIFIED_MODEL", "0"
+    ).lower() in {"1", "true", "yes"}
+    nim_monitor_probe_key: str | None = os.environ.get(
+        "NIM_MONITOR_PROBE_KEY"
+    )
     max_concurrency: int = 2
     proxy: str | None = None
     connect_timeout: float = 15.0
@@ -70,6 +76,17 @@ class Config:
     router_lifecycle_state: str = os.environ.get(
         "NIM_ROUTER_LIFECYCLE_STATE",
         "~/.local/share/nim-openai/lifecycle/router-state.json",
+    )
+    # One unified-model probe per model group. Probe traffic is excluded
+    # from business TPS/request/error counters.
+    nim_probe_interval_s: float = float(
+        os.environ.get("NIM_PROBE_INTERVAL_S", "300")
+    )
+    nim_probe_timeout_s: float = float(
+        os.environ.get("NIM_PROBE_TIMEOUT_S", "250")
+    )
+    nim_probe_max_tokens: int = int(
+        os.environ.get("NIM_PROBE_MAX_TOKENS", "100")
     )
 
     # idle page freeze (save CPU when no requests are in flight)
