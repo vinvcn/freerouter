@@ -109,3 +109,25 @@ def test_record_tokens_ignores_zero_deltas() -> None:
     m.record_tokens()
     assert m.snapshot()["requests_total"] == 0
     assert m.snapshot()["windows"]["tps_60s"] == 0.0
+
+
+def test_active_requests_include_non_stream_and_probe_exclusion() -> None:
+    m = Metrics()
+    m.record_start(stream=False)
+    assert m.snapshot()["active_requests"] == 1
+    assert m.snapshot()["active_streams"] == 0
+    m.record_end(stream=False, status="ok", duration_s=1.0)
+    assert m.snapshot()["active_requests"] == 0
+    assert m.snapshot()["requests_total"] == 1
+
+    m.record_start(stream=True, counted=False)
+    assert m.snapshot()["active_requests"] == 1
+    assert m.snapshot()["active_streams"] == 0
+    m.record_end(stream=True, status="error", duration_s=1.0,
+                 error="probe failure", counted=False)
+    snap = m.snapshot()
+    assert snap["active_requests"] == 0
+    assert snap["active_streams"] == 0
+    assert snap["requests_total"] == 1
+    assert snap["errors_total"] == 0
+    assert snap["last_error"] is None

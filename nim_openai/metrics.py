@@ -36,13 +36,22 @@ class Metrics:
         self._prompt_tokens_total = 0
         self._completion_tokens_total = 0
         self._active_streams = 0
+        self._active_requests = 0
         self._last_error: str | None = None
         self._last_error_ts: float | None = None
 
     # -- recording ------------------------------------------------------
 
-    def record_start(self, *, stream: bool) -> None:
-        if not stream:
+    def record_start(self, *, stream: bool, counted: bool = True) -> None:
+        """Track every request; observation probes never affect business data."""
+        with self._lock:
+            self._active_requests += 1
+            if stream and counted:
+                self._active_streams += 1
+
+    def record_stream_start(self, *, counted: bool = True) -> None:
+        """Mark an accepted request as streaming without double-counting it."""
+        if not counted:
             return
         with self._lock:
             self._active_streams += 1
@@ -88,17 +97,23 @@ class Metrics:
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
         error: str | None = None,
+        counted: bool = True,
     ) -> None:
         """Record one finished request.
 
         For streamed requests pass zero token counts here when the
         tokens were already counted incrementally via ``record_tokens``.
+        Request activity is always decremented; ``counted=False`` excludes
+        control-plane probes from all business counters and history.
         """
         now = time.time()
         ok = status == "ok"
         with self._lock:
-            if stream:
+            self._active_requests = max(0, self._active_requests - 1)
+            if stream and counted:
                 self._active_streams = max(0, self._active_streams - 1)
+            if not counted:
+                return
             self._requests_total += 1
             if not ok:
                 self._errors_total += 1
@@ -170,6 +185,7 @@ class Metrics:
                 "ok": True,
                 "uptime_s": round(now - self._started, 1),
                 "active_streams": self._active_streams,
+                "active_requests": self._active_requests,
                 "requests_total": self._requests_total,
                 "errors_total": self._errors_total,
                 "prompt_tokens_total": self._prompt_tokens_total,

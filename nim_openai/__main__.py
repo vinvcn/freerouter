@@ -39,6 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
         help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
     )
+    r.add_argument(
+        "--router-lifecycle-state",
+        default=os.environ.get(
+            "NIM_ROUTER_LIFECYCLE_STATE",
+            "~/.local/share/nim-openai/lifecycle/router-state.json",
+        ),
+        help="Last controller-published lifecycle state JSON",
+    )
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -158,6 +166,7 @@ def main() -> None:
         router_default=args.router_default,
         router_affinity_ttl_s=args.router_affinity_ttl_s,
         router_api_keys_file=args.router_api_keys_file,
+        router_lifecycle_state=args.router_lifecycle_state,
     )
 
     app = create_app(cfg)

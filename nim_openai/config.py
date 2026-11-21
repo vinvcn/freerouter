@@ -66,6 +66,11 @@ class Config:
     )
     # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
     router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
+    # Last controller-published model/node state, loaded after router restart.
+    router_lifecycle_state: str = os.environ.get(
+        "NIM_ROUTER_LIFECYCLE_STATE",
+        "~/.local/share/nim-openai/lifecycle/router-state.json",
+    )
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False

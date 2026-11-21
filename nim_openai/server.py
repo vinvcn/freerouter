@@ -92,6 +92,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     metrics: Metrics = request.app.state.metrics
     started = time.perf_counter()
     is_stream = False
+    is_probe = request.headers.get("x-nim-control-probe") == "1"
+    metrics.record_start(stream=False, counted=not is_probe)
 
     def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
         usage = usage or {}
@@ -114,6 +116,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             completion_tokens=ctok,
             reasoning_tokens=rtok,
             error=error,
+            counted=not is_probe,
         )
 
     try:
@@ -144,11 +147,10 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
             if is_stream:
-                metrics.record_start(stream=True)
+                metrics.record_stream_start(counted=not is_probe)
             response = await backend.proxy_chat(body)
             if is_stream:
                 if isinstance(response, StreamingResponse):
-                    metrics.record_end(stream=False, status="ok", duration_s=time.perf_counter() - started)
                     original_stream = response.body_iterator
 
                     async def tracked_stream():
@@ -167,13 +169,27 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     _finish("error", error="upstream stream error")
             else:
                 usage = None
+                error_text = None
                 raw = getattr(response, "body", None)
                 if isinstance(raw, (bytes, bytearray)):
                     try:
-                        usage = (json.loads(raw) or {}).get("usage")
+                        result = json.loads(raw) or {}
                     except ValueError:
-                        usage = None
-                _finish("ok", usage=usage)
+                        result = {}
+                    if isinstance(result, dict):
+                        usage = result.get("usage")
+                        if result.get("error") or response.status_code >= 400:
+                            error_text = json.dumps(
+                                result.get("error") or result,
+                                ensure_ascii=False,
+                            )[:500]
+                if error_text is None and response.status_code >= 400:
+                    error_text = f"HTTP {response.status_code}"
+                _finish(
+                    "error" if error_text else "ok",
+                    usage=usage,
+                    error=error_text,
+                )
             return response
 
         if not req.stream:
@@ -181,9 +197,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             _finish("ok", usage=result.get("usage"))
             return JSONResponse(result, headers={"x-request-id": request_id})
 
-        is_stream = True
         handle = await backend.open_stream(req)
-        metrics.record_start(stream=True)
+        is_stream = True
+        metrics.record_stream_start(counted=not is_probe)
 
         async def event_stream():
             error_text: str | None = None
@@ -191,6 +207,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
             def _track_usage() -> None:
                 nonlocal seen_ptok, seen_ctok, seen_rtok
+                if is_probe:
+                    return
                 ptok, ctok, rtok = _usage_tokens(handle.usage)
                 if (ptok, ctok, rtok) != (seen_ptok, seen_ctok, seen_rtok):
                     metrics.record_tokens(
@@ -234,6 +252,26 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         return _error_response(exc, request_id)
 
 
+async def lifecycle_control_endpoint(request: Request) -> JSONResponse:
+    backend: Backend = request.app.state.backend
+    if not getattr(backend, "is_router", False):
+        return JSONResponse({"ok": False, "error": "router backend required"}, 400)
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        backend.apply_lifecycle(payload)
+    except (TypeError, ValueError) as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, 400)
+    return JSONResponse(
+        {"ok": True, "lifecycle": backend.lifecycle_snapshot()},
+        headers={"cache-control": "no-store"},
+    )
+
+
 async def index_endpoint(request: Request) -> JSONResponse:
     cfg: Config = request.app.state.cfg
     return JSONResponse(
@@ -246,6 +284,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/v1/chat/completions",
                 "/healthz",
                 "/health",
+                "/control/lifecycle",
                 "/openapi.json",
                 "/docs",
                 "/redoc",
@@ -358,6 +397,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/healthz", health_endpoint, methods=["GET"]),
             Route("/health", health_endpoint, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
+            Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
             Route("/openapi.json", openapi_endpoint, methods=["GET"]),
             Route("/docs", docs_endpoint, methods=["GET"]),
             Route("/redoc", redoc_endpoint, methods=["GET"]),
