@@ -38,7 +38,7 @@ RAW_HISTORY_LEN = 1800  # exact per-second samples through 30 minutes
 MINUTE_HISTORY_LEN = 2881  # 48 hours plus the partially elapsed edge bucket
 MAX_CHART_POINTS = 96
 WINDOW_OPTIONS = {
-    1: "1s", 10: "10s", 60: "60s", 300: "5min", 600: "5min",
+    1: "1s", 10: "10s", 60: "60s", 300: "5min", 600: "10min",
     1800: "30min", 3600: "1h", 7200: "2h",
     21600: "6h", 43200: "12h", 86400: "24h", 172800: "48h",
 }
@@ -135,11 +135,22 @@ _scope_started: dict[str, float] = {}
 
 
 def record_scope_sample(
-    scope: str, now: float, cum: dict | None, inflight: int | None
+    scope: str, now: float, cum: dict | None, inflight: int | None,
+    source_uptime: float | None = None,
 ) -> None:
-    """Diff counters into short raw rows and compact long-window buckets."""
+    """Diff counters, rebasing when the source process has restarted."""
     _scope_started.setdefault(scope, now)
     rows = _scope_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
+    uptime_key = f"{scope}|uptime"
+    previous_uptime = _scope_cum.get(uptime_key)
+    restarted = (
+        source_uptime is not None and previous_uptime is not None
+        and source_uptime < previous_uptime[0]
+    )
+    if source_uptime is not None:
+        _scope_cum[uptime_key] = (source_uptime,)
+    if restarted:
+        _scope_cum.pop(scope, None)
     if cum is None:
         rows.append([now, None, None, None, None, None, inflight])
         return
@@ -348,8 +359,8 @@ def chart_bucket_s(window: float) -> float:
 
 
 def _bucket_origin(now: float, window: float, step: float) -> float:
-    """Start at the window edge; clamped samples guarantee at most 96 slots."""
-    return now - window
+    """Anchor chart slots to absolute time so refreshes cannot remix history."""
+    return int((now - window) // step) * step
 
 
 def _scope_buckets(
@@ -363,7 +374,6 @@ def _scope_buckets(
     step = chart_bucket_s(window)
     cut = now - window
     span = MINUTE_S if use_minutes else 1
-    origin = _bucket_origin(now, window, step)
     slots: dict[int, dict] = {}
     for scope in scopes:
         for row in reversed(source.get(scope) or ()):
@@ -373,10 +383,10 @@ def _scope_buckets(
             # Minute: [minute, inflight, ptok, ctok, cached, req, err].
             if not use_minutes and row[1] is None:
                 continue
-            # Keep the whole intersecting minute in the totals, but clamp its
-            # chart position to the window edge so it cannot create a 97th slot.
-            sample_at = max(cut, row[0])
-            ts = origin + int((sample_at - origin) // step) * step
+            # A minute can intersect the sliding edge while its real bucket
+            # predates the next absolute-time slot. Keep that edge separate;
+            # never merge it into a genuine historical bucket.
+            ts = int(row[0] // step) * step
             cell = slots.setdefault(
                 ts, {"latest": row[0], "gauges": {}, "sums": [0] * 5}
             )
@@ -404,15 +414,13 @@ def _overflow_series(
     span = MINUTE_S if use_minutes else 1
     cut = now - window
     step = chart_bucket_s(window)
-    origin = _bucket_origin(now, window, step)
     slots: dict[int, int] = {}
     for row in reversed(source):
         if row[0] + span <= cut:
             break
         if row[-1] is None:
             continue
-        sample_at = max(cut, row[0])
-        ts = origin + int((sample_at - origin) // step) * step
+        ts = int(row[0] // step) * step
         slots[ts] = slots.get(ts, 0) + row[-1]
     return [[ts, count] for ts, count in sorted(slots.items())]
 
@@ -421,7 +429,7 @@ def scope_window(
     scopes: list[str], now: float, window: float = DEFAULT_WINDOW_S,
     cache_from: list[str] | None = None, history: tuple | None = None,
 ) -> dict:
-    """Windowed totals plus at most 96 matching trend points per metric."""
+    """Windowed totals and stable, absolute-time buckets for every metric."""
     if isinstance(scopes, str):
         scopes = [scopes]
     scope_rows = history[0] if history else _scope_rows
@@ -435,9 +443,9 @@ def scope_window(
             cache_scopes, now, window, scope_rows, scope_minutes,
         )
     )
+
     ctok = ptok = cached = reqs = errs = 0
     tps, active, cache, tokens, requests = [], [], [], [], []
-    cut = now - window
     for ts, cell in sorted(slots.items()):
         p, c, ca, r, e = cell["sums"]
         ctok += c
@@ -445,8 +453,9 @@ def scope_window(
         cached += ca
         reqs += r
         errs += e
-        elapsed = min(window, max(1.0, cell["latest"] - max(cut, ts) + 1.0))
-        tps.append([ts, round(c / elapsed, 3)])
+        # Keep the stable-window contract; partial live buckets are handled
+        # separately from this historical trend.
+        tps.append([ts, round(c / chart_bucket_s(window), 3)])
         active.append([ts, sum(v or 0 for v in cell["gauges"].values())])
         tokens.append([ts, p, c])
         requests.append([ts, r, e])
@@ -526,7 +535,7 @@ def router_poll_loop() -> None:
                     "cached_tokens": routing.get("cached_tokens_total"),
                     "requests": routing.get("routes_total"),
                     "errors": 0,
-                }, None)
+                }, None, source_uptime=metrics.get("uptime_s"))
                 nim = routing.get("nim") or {}
                 for model in nim.get("models") or []:
                     model_state = (nim.get("models_state") or {}).get(model) or {}
@@ -541,6 +550,7 @@ def router_poll_loop() -> None:
                                 "errors": st.get("errors_total"),
                             },
                             int(st.get("inflight") or 0),
+                            source_uptime=metrics.get("uptime_s"),
                         )
             else:
                 record_scope_sample("playground", now, None, None)
@@ -654,6 +664,7 @@ def poll_loop(cfg: dict[str, str]) -> None:
                         "errors": metrics.get("errors_total"),
                     },
                     int(metrics.get("active_streams") or 0),
+                    source_uptime=metrics.get("uptime_s"),
                 )
         time.sleep(POLL_INTERVAL_S)
 
@@ -1208,6 +1219,8 @@ const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       ERR_COLOR = "#ff5c7a", BLUE = "#58a6ff", CACHE_COLOR = "#a3e635",
       OVERFLOW_COLOR = "#d29922", DEFAULT_WINDOW_S = 300,
       INPUT_COLOR = "#58a6ff", OUTPUT_COLOR = "#bc8cff", SUCCESS_COLOR = "#39d353",
+      PG_INPUT_COLOR = "#8b949e", PG_OUTPUT_COLOR = "#6e568f",
+      PG_SUCCESS_COLOR = "#8b949e", PG_ERR_COLOR = "#a85d68",
       CUMULATIVE_COLOR = "#f0f6fc";
 const fmt = v => v == null ? "–" : Number(v).toFixed(2);
 const fmtInt = v => v == null ? "–" : String(Math.round(v));
@@ -1219,9 +1232,12 @@ function fmtTokens(n) {
   return String(Math.round(n));
 }
 function fmtAge(s) { return s == null ? "" : `${Math.round(s)}s 前`; }
+const esc = value => String(value).replace(/[&<>"']/g, char => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
 function windowLabel() { return (DATA && DATA.window || {}).label || "5min"; }
 function windowSeconds() { return (DATA && DATA.window || {}).seconds || DEFAULT_WINDOW_S; }
-function trendLabel() { return `最近 ${windowLabel()} · 堆叠柱 · 每桶 ${(DATA && DATA.window || {}).bucket_s || 4}s`; }
+function trendLabel() { return `最近 ${windowLabel()} · 每桶 ${(DATA && DATA.window || {}).bucket_s || 4}s`; }
 function formatCoverage(s) {
   if (s < 60) return `${Math.floor(s)}s`;
   if (s < 3600) return `${Math.floor(s / 60)}min`;
@@ -1243,19 +1259,20 @@ function tokenLines(m, name = "") {
           {name: `${name}输出`, values: outputPoints(m), color: OUTPUT_COLOR}];
 }
 function comboLegend(token, aggregate = false) {
+  const muted = aggregate ? 0.48 : null;
   return legendHTML(token ? [[INPUT_COLOR, aggregate ? "NIM 输入" : "输入"],
     [OUTPUT_COLOR, aggregate ? "NIM 输出" : "输出"],
-    ["#8b949e", aggregate ? "Playground 输入" : ""],
-    ["#6e568f", aggregate ? "Playground 输出" : ""],
+    [PG_INPUT_COLOR, aggregate ? "Playground 输入" : "", muted],
+    [PG_OUTPUT_COLOR, aggregate ? "Playground 输出" : "", muted],
     [CUMULATIVE_COLOR, "累计（右轴）"]].filter(item => item[1])
-    : [[SUCCESS_COLOR, aggregate ? "NIM 成功" : "成功"],
+    : [[SUCCESS_COLOR, aggregate ? "NIM 非失败" : "非失败"],
       [ERR_COLOR, aggregate ? "NIM 错误" : "错误"],
-      ["#8b949e", aggregate ? "Playground 成功" : ""],
-      ["#a85d68", aggregate ? "Playground 错误" : ""],
+      [PG_SUCCESS_COLOR, aggregate ? "Playground 非失败" : "", muted],
+      [PG_ERR_COLOR, aggregate ? "Playground 错误" : "", muted],
       [CUMULATIVE_COLOR, "累计（右轴）"]].filter(item => item[1]));
 }
 function requestLines(m, name = "") {
-  return [{name: `${name}成功`, values: reqPoints(m), color: SUCCESS_COLOR},
+  return [{name: `${name}非失败`, values: reqPoints(m), color: SUCCESS_COLOR},
           {name: `${name}错误`, values: errPoints(m), color: ERR_COLOR}];
 }
 
@@ -1506,8 +1523,8 @@ function drawSpark(canvas, values, color) {
 
 // -- cell builders --------------------------------------------------------
 function legendHTML(items) {
-  return items.map(([color, text]) =>
-    `<span><i class="legend-line" style="background:${color}"></i>${text}</span>`
+  return items.map(([color, text, alpha]) =>
+    `<span><i class="legend-line" style="background:${color}${alpha == null ? "" : `;opacity:${alpha}`}"></i>${text}</span>`
   ).join("");
 }
 function cellHTML(c) {
@@ -1526,12 +1543,12 @@ function nimCells(m, level) {
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartLabel: trendLabel()},
+     points: (m.series || {}).tps, color: BLUE, chartLabel: `${trendLabel()} · 桶内输出 Tokens / 桶秒数`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
-     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末并发`},
+     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
      points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
-     chartLabel: `最近 ${windowLabel()} · 折线 · 0–100%`},
+     chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
     {label: "满载转移", value: "–", sub: "NIM API 不提供此指标",
      points: [], color: OVERFLOW_COLOR, empty: "不适用", chartType: "line",
      chartLabel: "不适用 · 账号间不自动转移"},
@@ -1539,38 +1556,37 @@ function nimCells(m, level) {
      sub: `输入 ${fmtTokens(m.tokens_window && m.tokens_window.input)} · 输出 ${fmtTokens(m.tokens_window && m.tokens_window.output)}`,
      lines: tokenLines(m), legend: comboLegend(true),
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶 Tokens · 线：累计 Tokens（右轴）`},
+     chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`,
-     sub: level === "account" ? ((m.requests_window || 0) > 0 ? "按真实请求统计" : "已配置 · 暂无流量")
-          : `成功率 ${successRate(m)}`,
+     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；正在处理另列`,
      lines: requestLines(m), legend: comboLegend(false),
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶请求 · 线：累计请求（右轴）`},
+     chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
 }
 function pgCells(m, level) {
   const who = level === "model" ? "模型" : "提供者";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartLabel: trendLabel()},
+     points: (m.series || {}).tps, color: BLUE, chartLabel: `${trendLabel()} · 桶内输出 Tokens / 桶秒数`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
-     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末并发`},
+     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
      points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
-     chartLabel: `最近 ${windowLabel()} · 折线 · 0–100%`},
+     chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
     {label: `满载转移 · ${windowLabel()}`, value: fmtInt(m.overflow_routes), sub: "窗口内新增次数",
      points: overflowPoints(m), color: OVERFLOW_COLOR, currentFmt: fmtInt, chartType: "line",
-     chartLabel: `最近 ${windowLabel()} · 折线 · 每桶新增次数`},
+     chartLabel: `${trendLabel()} · 桶内新增转移次数之和`},
     {label: `Tokens · ${windowLabel()}`, value: fmtTokens(tokSum(m)),
      sub: `输入 ${fmtTokens(m.tokens_window && m.tokens_window.input)} · 输出 ${fmtTokens(m.tokens_window && m.tokens_window.output)}`,
      lines: tokenLines(m), legend: comboLegend(true),
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶 Tokens · 线：累计 Tokens（右轴）`},
+     chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`,
-     sub: `成功率 ${successRate(m)}`,
+     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；正在处理另列`,
      lines: requestLines(m), legend: comboLegend(false),
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶请求 · 线：累计请求（右轴）`},
+     chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
 }
 function drawCells(panel, cells) {
@@ -1591,11 +1607,14 @@ function drawCells(panel, cells) {
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
+    const bucketS = (DATA.window || {}).bucket_s || 1;
+    const chartStart = Math.floor((DATA.now - windowSeconds()) / bucketS) * bucketS;
     const opts = {fixedMax: c.fixedMax, emptyText: c.empty, currentFmt: c.currentFmt,
                   cumulative: c.cumulative,
-                  windowStart: DATA.now - windowSeconds(), windowEnd: DATA.now};
+                  windowStart: chartStart, windowEnd: chartStart + windowSeconds()};
     const lines = (c.lines || [{values: c.points || [], color: c.color}])
-      .map(l => ({...l, values: (l.values || []).filter(p => p[1] != null),
+      .map(l => ({...l, values: (l.values || []).filter(p =>
+                  p[1] != null && p[0] >= chartStart && p[0] < chartStart + windowSeconds()),
                   alwaysVisible: c.allowSingle}));
     const enough = c.allowSingle ? 1 : 2;
     cv.classList.toggle("is-empty", !lines.some(l => l.values.length >= enough));
@@ -1708,7 +1727,7 @@ function cellHeadline(key, g, nim, pg) {
   if (key === "cache") return `${fmtPct(g.cache_rate)} / ${fmtPct(nim.cache_rate)} / ${fmtPct(pg.cache_rate)}`;
   if (key === "overflow") return `${fmtInt(g.overflow_routes)}（仅 Playground）`;
   if (key === "tokens") return `${fmtTokens(tokSum(g))} / ${fmtTokens(tokSum(nim))} / ${fmtTokens(tokSum(pg))}`;
-  return `${fmtInt(g.requests_window)} / ${fmtInt(nim.requests_window)} / ${fmtInt(pg.requests_window)}`;
+  return `全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)} · NIM ${fmtInt(nim.requests_window)} / ${fmtInt(nim.errors_window)} · Playground ${fmtInt(pg.requests_window)} / ${fmtInt(pg.errors_window)}`;
 }
 function renderAggregate(data) {
   const byId = {};
@@ -1733,33 +1752,40 @@ function renderAggregate(data) {
   ];
   const tokenLinesAggregate = () => [nim, pg].flatMap((m, i) =>
     tokenLines(m, `${i === 0 ? "NIM" : "Playground"} `)
-      .map(line => i ? {...line, alpha: 0.48} : line));
+      .map(line => i ? {
+        ...line, alpha: 0.48,
+        color: line.name.endsWith("输入") ? PG_INPUT_COLOR : PG_OUTPUT_COLOR,
+      } : line));
   const requestLinesAggregate = () => [nim, pg].flatMap((m, i) =>
     requestLines(m, `${i === 0 ? "NIM" : "Playground"} `)
-      .map(line => i ? {...line, alpha: 0.48} : line));
+      .map(line => i ? {
+        ...line, alpha: 0.48,
+        color: line.name.endsWith("非失败") ? PG_SUCCESS_COLOR : PG_ERR_COLOR,
+      } : line));
   const cells = [
     {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
      lines: lines("tps"), legend,
-     chartLabel: `${trendLabel()} · tokens / 秒`},
+     chartLabel: `${trendLabel()} · 桶内输出 Tokens / 桶秒数`},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
      lines: lines("active"), legend,
-     chartLabel: `${trendLabel()} · 桶末并发`},
+     chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
      lines: lines("cache"), legend, fixedMax: 100, chartType: "line",
-     chartLabel: `最近 ${windowLabel()} · 折线 · 0–100%`},
+     chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
     {label: `满载转移 · ${windowLabel()}`, value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
      lines: [{name: "Playground", values: overflowPoints(g), color: OVERFLOW_COLOR}],
      legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
      currentFmt: fmtInt, chartType: "line",
-     chartLabel: `最近 ${windowLabel()} · 折线 · 每桶新增次数`},
+     chartLabel: `${trendLabel()} · 桶内新增转移次数之和`},
     {label: `Tokens · ${windowLabel()}`, value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
      lines: tokenLinesAggregate(), legend: comboLegend(true, true),
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶 Tokens · 线：累计 Tokens（右轴）`},
-    {label: `请求 / 错误 · ${windowLabel()}`, value: cellHeadline("requests", g, nim, pg), sub: "全局 / NIM API / Playground",
+     chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
+    {label: `请求 / 错误 · ${windowLabel()}`, value: cellHeadline("requests", g, nim, pg),
+     sub: "每组：已接收请求 / 其中失败；正在处理另列",
      lines: requestLinesAggregate(), legend: comboLegend(false, true),
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
-     chartLabel: `最近 ${windowLabel()} · 柱：每桶请求 · 线：累计请求（右轴）`},
+     chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
   drawCells(document.getElementById("aggregate-cells"), cells);
 }
