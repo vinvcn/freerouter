@@ -118,35 +118,15 @@ Register the wrapper as a custom OpenAI-compatible provider in
 ```
 
 The installed `nimlocal_ph1` provider uses the unified router at
-`http://127.0.0.1:8011/v1`. Its additional Step entry is intentionally limited
-to the verified surface (text input/output, `reasoning_content`, and
-`max_tokens`); it does not declare unsupported reasoning-effort variants or
-copy Kimi's unverified context limit. The configuration's default model is
-unchanged. Config changes reload automatically.
-
-```jsonc
-"playground/stepfun-ai/step-5-preview": {
-  "name": "Step 5 Preview (Playground)",
-  "capabilities": {
-    "tools": false,
-    "input": ["text"],
-    "output": ["text"],
-    "reasoning": { "supported": true }
-  },
-  "compatibility": {
-    "reasoningField": "reasoning_content",
-    "requireReasoning": false,
-    "maxTokensField": "max_tokens",
-    "streamUsage": true
-  }
-}
-```
+`http://127.0.0.1:8011/v1`. Its default model is unchanged. Step 5 is disabled
+in the model registry by default; the lifecycle controller can opt it in
+explicitly. While disabled, the router hides Step 5 and rejects calls with
+`model_disabled`. Config changes reload automatically.
 
 Pick a configured model in `/models`, or select one for a single run:
 
 ```bash
 opencode run --model nimlocal_ph1/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
-opencode run --model nimlocal_ph1/playground/stepfun-ai/step-5-preview "Reply exactly OK."
 ```
 
 Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
@@ -319,6 +299,9 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_CDP_WS_FILE` | shared Chrome's CDP WebSocket file |
 | `NIM_PLAYGROUND_PAGES` | optional comma-separated enabled public model ids for the launcher |
 | `NIM_PLAYGROUND_PAGES_FILE` | controller-managed JSON allow-list for tabs on this node (default `<instance>/playground-models.json`) |
+| `NIM_MONITOR_PROBE_KEY` | private signed-probe credential shared by router and wrapper |
+| `NIM_ALLOW_UNVERIFIED_MODEL` | `1` lets the lifecycle controller start a registry-disabled model |
+| `NIM_LIFECYCLE_MANAGED` | `1` marks a controller-owned wrapper env; bulk pruning preserves it |
 
 ### Public model names and multi-model topology
 
@@ -331,16 +314,18 @@ model aliases or cross-model/provider failover are retained.
 |---|---|---|
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
 | `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
-| `playground/stepfun-ai/step-5-preview` | controller-managed; initially disabled | 7911 / 7912 / 7913 / 7914 |
+| `playground/stepfun-ai/step-5-preview` | disabled by default; controller opt-in | 7911 / 7912 / 7913 / 7914 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
 `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
-`nim_openai/models.py`. On 2026-11-19, Step passed page/CAPTCHA verification
-and live non-stream/SSE requests through its wrapper and router on all four
-nodes. Each model page must use a dedicated browser context, including when
-the broker automatically recreates a missing page; creating model pages in
-the shared default context caused hydration failures.
+`nim_openai/models.py`. Step was previously verified but is disabled in the
+registry by default. A controller-managed Step wrapper opts in with
+`NIM_ALLOW_UNVERIFIED_MODEL=1`; its env also carries
+`NIM_LIFECYCLE_MANAGED=1`, so bulk installers prune only unmanaged Step units.
+Each model page must use a dedicated browser context, including when the
+broker automatically recreates a missing page; creating model pages in the
+shared default context caused hydration failures.
 
 GLM's page and CAPTCHA passed, but both the initial minimal Build API request
 and a later controlled retry returned a real `504 Gateway Timeout` from the
@@ -350,9 +335,9 @@ isolated `ph01` request succeeds.
 
 Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
 `NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
-its own CDP connection, TokenBroker and two-request semaphore. A loaded model
-set is 4 nodes × 3 models × 2 = 24 in-flight slots; beyond that, requests queue
-inside wrappers rather than immediately returning 503.
+its own CDP connection, TokenBroker and two-request semaphore. Each active
+model adds 4 nodes × 2 in-flight slots; beyond that, requests queue inside
+wrappers rather than immediately returning 503.
 
 Current Chrome-owning instances:
 
@@ -376,7 +361,9 @@ autostart). Account has `Linger=yes`.
 
 ```bash
 scripts/nim-systemd.sh                          # install units + start retained Kimi only
-scripts/nim-systemd.sh ph01__step-5-preview    # explicitly install/enable one extra wrapper
+scripts/nim-systemd.sh --prune-disabled        # prune manually installed disabled-model units
+# Enable Step through the lifecycle API/dashboard; the controller creates its
+# unit and preserves it with NIM_LIFECYCLE_MANAGED=1.
 systemctl --user status 'nim-openai@*' 'nim-ph-chrome@*'
 ```
 

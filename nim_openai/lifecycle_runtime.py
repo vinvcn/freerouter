@@ -147,6 +147,7 @@ class LifecycleConfig:
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
             "NIM_ALLOW_UNVERIFIED_MODEL": "1",
+            "NIM_LIFECYCLE_MANAGED": "1",
         }
 
 

@@ -640,6 +640,7 @@ def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> Non
         if "=" in line
     )
     assert values["NIM_ALLOW_UNVERIFIED_MODEL"] == "1"
+    assert values["NIM_LIFECYCLE_MANAGED"] == "1"
     key = values["NIM_MONITOR_PROBE_KEY"]
     assert len(key) == 64
     assert path.stat().st_mode & 0o777 == 0o600

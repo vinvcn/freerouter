@@ -189,7 +189,7 @@ file carried `version: 1`.
 
 ## Automated checks
 
-`./scripts/check.sh` passes: `159 passed`, ruff clean.
+`./scripts/check.sh` passes: `211 passed`, ruff clean.
 
 ## Not covered
 
