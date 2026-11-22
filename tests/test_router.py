@@ -398,6 +398,12 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
     pool = NimKeyPool(cfg, ["k1", "k2", "k3"])
     assert pool.resolve("nim/z-ai/glm-5.3-flash") == ("nim/z-ai/glm-5.3-flash", None)
     assert pool.resolve("nim/z-ai/glm-5.3-flash@account-2") == ("nim/z-ai/glm-5.3-flash", 1)
+    assert pool.resolve("nim/moonshotai/kimi-k3.1-pro") == (
+        "nim/moonshotai/kimi-k3.1-pro", None,
+    )
+    assert pool.resolve("nim/moonshotai/kimi-k3.1-pro@account-3") == (
+        "nim/moonshotai/kimi-k3.1-pro", 2,
+    )
     assert pool.resolve("playground/moonshotai/kimi-k3.1-pro") is None
     # removed upstream models belong to no pool and fall through
     assert pool.resolve("nim/deepseek-ai/deepseek-v4.1-flash") is None
@@ -410,6 +416,13 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
         empty.resolve("nim/z-ai/glm-5.3-flash")
     assert exc.value.status_code == 404
     assert "model_not_found" in exc.value.to_dict()["error"]["code"]
+
+
+def test_nim_model_registry_maps_public_ids_to_upstream() -> None:
+    assert nim_pool.NIM_UPSTREAM_MODELS["nim/moonshotai/kimi-k3.1-pro"] == (
+        "moonshotai/kimi-k3.1-pro"
+    )
+    assert set(nim_pool.NIM_MODEL_LABELS) == set(nim_pool.NIM_MODELS)
 
 
 @pytest.mark.asyncio
@@ -653,11 +666,16 @@ async def test_models_and_health_include_nim_pool(tmp_path, monkeypatch) -> None
     assert ids[0] == "playground/moonshotai/kimi-k3.1-pro"
     assert "nim/z-ai/glm-5.3-flash" in ids
     assert "nim/z-ai/glm-5.3-flash@account-2" in ids
-    assert len(ids) == 1 + 1 + 1 * 3  # instance + generic + 1 model x (1 + 2 pins)
+    assert "nim/moonshotai/kimi-k3.1-pro" in ids
+    assert "nim/moonshotai/kimi-k3.1-pro@account-2" in ids
+    assert len(ids) == 1 + 1 + 2 * 3  # instance + generic + 2 models x (1 + 2 pins)
     r = await client.get("/health")
     nim = r.json()["nim"]
     assert nim["configured"] is True and nim["accounts"] == 2
-    assert nim["models"] == ["nim/z-ai/glm-5.3-flash"]
+    assert nim["models"] == [
+        "nim/z-ai/glm-5.3-flash",
+        "nim/moonshotai/kimi-k3.1-pro",
+    ]
     await client.aclose()
     await backend.close()
 
@@ -836,13 +854,20 @@ async def test_probes_use_unified_models_without_business_counters(
     assert set(probes) == {
         "playground/moonshotai/kimi-k3.1-pro",
         "nim/z-ai/glm-5.3-flash",
+        "nim/moonshotai/kimi-k3.1-pro",
     }
     pg = probes["playground/moonshotai/kimi-k3.1-pro"]
     nim = probes["nim/z-ai/glm-5.3-flash"]
+    kimi = probes["nim/moonshotai/kimi-k3.1-pro"]
     assert pg["status"] == "healthy" and pg["target"] == "@ph01"
     assert nim["status"] == "healthy" and nim["target"] == "@account-1"
-    assert pg["tps"] == nim["tps"] == 40.0
-    assert pg["ttft_ms"] == nim["ttft_ms"] == 320
+    assert kimi["status"] == "healthy" and kimi["target"] == "@account-1"
+    assert pg["tps"] == nim["tps"] == kimi["tps"] == 40.0
+    assert pg["ttft_ms"] == nim["ttft_ms"] == kimi["ttft_ms"] == 320
+    nim_models = {
+        call["payload"]["model"] for call in calls if call["url"] == NIM_URL
+    }
+    assert nim_models == {"z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"}
     assert all(call["payload"]["stream"] is True for call in calls)
     assert all(call["payload"]["max_tokens"] == 100 for call in calls)
     assert all(
@@ -866,8 +891,8 @@ async def test_probes_use_unified_models_without_business_counters(
         "probe" not in call["payload"]["messages"][0]["content"]
         for call in calls
     )
-    assert len(nim_selections) == 1
-    assert nim_selections[0][2] is False and nim_selections[0][1]
+    assert len(nim_selections) == 2
+    assert all(selected[2] is False and selected[1] for selected in nim_selections)
     assert all("authorization" not in call["headers"] or call["url"] == NIM_URL
                for call in calls)
     assert all(pg_load or nim_load for pg_load, nim_load in capacity_samples)
@@ -877,15 +902,20 @@ async def test_probes_use_unified_models_without_business_counters(
     assert routing["routes_total"] == 0
     assert routing["sticky_routes"] == 0
     assert sum(routing["inflight"].values()) == 0
-    nim_state = backend.nim_pool.snapshot()["models_state"]["nim/z-ai/glm-5.3-flash"]
-    assert nim_state["routes_total"] == 0
-    assert nim_state["sticky_routes"] == 0
-    assert nim_state["inflight"] == 0
+    models_state = backend.nim_pool.snapshot()["models_state"]
+    assert set(models_state) == {
+        "nim/z-ai/glm-5.3-flash",
+        "nim/moonshotai/kimi-k3.1-pro",
+    }
+    for nim_state in models_state.values():
+        assert nim_state["routes_total"] == 0
+        assert nim_state["sticky_routes"] == 0
+        assert nim_state["inflight"] == 0
+        assert all(
+            account["requests_total"] == 0 and account["errors_total"] == 0
+            for account in nim_state["accounts"].values()
+        )
     assert sum(backend.nim_pool._probe_inflight.values()) == 0
-    assert all(
-        account["requests_total"] == 0 and account["errors_total"] == 0
-        for account in nim_state["accounts"].values()
-    )
     await client.aclose()
     await backend.close()
 

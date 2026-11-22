@@ -104,6 +104,12 @@ def dash(monkeypatch, tmp_path):
     return mod
 
 
+def test_nim_registry_models_have_dashboard_labels(dash) -> None:
+    from nim_openai.nim_pool import NIM_MODELS
+
+    assert set(dash.NIM_MODEL_LABELS) == set(NIM_MODELS)
+
+
 def test_parse_env_strips_quotes_and_comments(dash) -> None:
     text = (
         "# comment\n"

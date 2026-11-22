@@ -31,12 +31,17 @@ from .sse import SseTokenDetector
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
 # 2026-11-16 and was dropped by decision; add replacements here.
-NIM_MODELS: tuple[str, ...] = ("nim/z-ai/glm-5.3-flash",)
+NIM_MODELS: tuple[str, ...] = (
+    "nim/z-ai/glm-5.3-flash",
+    "nim/moonshotai/kimi-k3.1-pro",
+)
 NIM_UPSTREAM_MODELS: dict[str, str] = {
     "nim/z-ai/glm-5.3-flash": "z-ai/glm-5.3-flash",
+    "nim/moonshotai/kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
 }
 NIM_MODEL_LABELS: dict[str, str] = {
     "nim/z-ai/glm-5.3-flash": "GLM 5.3 Flash",
+    "nim/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro · NIM",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
 
