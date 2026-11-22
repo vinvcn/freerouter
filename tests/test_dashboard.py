@@ -816,6 +816,10 @@ def test_http_routes(dash) -> None:
             assert "t0 === t1 ? left + plotW / 2" in html
             assert "shortTime(ts, t1 - t0 <= 180)" in html
             assert "drawStackedBars(cv, lines, opts)" in html
+            assert html.count("showChartTooltip(canvas, event,") == 6
+            assert 'canvas.onmouseleave = () => hideChartTooltip(canvas)' in html
+            assert 'role", "tooltip"' in html
+            assert 'drawSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps)' in html
             assert "const next = base + part.value" in html
             assert "Math.max(0, r[1] - r[2])" in html
             assert "堆叠柱状图" in html
@@ -877,7 +881,7 @@ def test_http_routes(dash) -> None:
             assert "probeRowHTML" in html and "updateProbeRow" in html
             assert "__TTFT_CHARTS__" not in html
             assert 'chartType: "ttftCombo"' in html
-            assert 'data-right-axis", "TTFT ms"' in html
+            assert 'data-right-axis", "TTFT ms / s"' in html
             assert "ttftSeries[0]" in html
             assert 'c.lines || [{name: "TPS"' in html
             assert "drawTtftCombo(cv, lines, c.ttftPoints || [], opts)" in html

@@ -1281,6 +1281,11 @@ PAGE = """
   .probe-status.healthy { color: #3fb950; }
   .probe-status.unhealthy { color: #f85149; }
   .probe-status.unknown { color: #8b949e; }
+  .chart-tooltip { position: fixed; z-index: 100; max-width: min(360px, calc(100vw - 16px));
+                   padding: 6px 9px; border: 1px solid #484f58; border-radius: 6px;
+                   background: #161b22; color: #e6edf3; box-shadow: 0 4px 16px #0008;
+                   font-size: 12px; line-height: 1.45; white-space: pre-line;
+                   pointer-events: none; }
   .probe-tps, .probe-ttft { color: #79c0ff; font-variant-numeric: tabular-nums;
                             white-space: nowrap; }
   .probe-error { max-width: 220px; overflow: hidden; text-overflow: ellipsis;
@@ -1433,6 +1438,12 @@ const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       CUMULATIVE_COLOR = "#f0f6fc";
 const fmt = v => v == null ? "–" : Number(v).toFixed(2);
 const fmtInt = v => v == null ? "–" : String(Math.round(v));
+function fmtTtftMs(ms) {
+  if (ms == null) return "–";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const seconds = ms / 1000;
+  return `${seconds >= 10 ? seconds.toFixed(1) : seconds.toFixed(2)} s`;
+}
 const fmtPct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
 function fmtTokens(n) {
   if (n == null) return "–";
@@ -1517,7 +1528,38 @@ function prepare(canvas) {
 }
 function drawEmpty(canvas, text) {
   const {ctx} = prepare(canvas);
+  hideChartTooltip(canvas);
+  canvas.onmousemove = null;
+  canvas.onmouseleave = null;
   ctx.fillText(text || "暂无趋势数据", 4, 18);
+}
+let chartTooltip = null;
+let chartTooltipOwner = null;
+function hideChartTooltip(canvas) {
+  if (canvas) canvas.title = "";
+  if (canvas && chartTooltipOwner !== canvas) return;
+  if (chartTooltip) chartTooltip.hidden = true;
+  chartTooltipOwner = null;
+}
+function showChartTooltip(canvas, event, text) {
+  if (!chartTooltip) {
+    chartTooltip = document.createElement("div");
+    chartTooltip.className = "chart-tooltip";
+    chartTooltip.setAttribute("role", "tooltip");
+    document.body.appendChild(chartTooltip);
+  }
+  chartTooltipOwner = canvas;
+  chartTooltip.textContent = text;
+  chartTooltip.hidden = false;
+  canvas.title = text;
+  const margin = 8, offset = 14;
+  const rect = chartTooltip.getBoundingClientRect();
+  const left = Math.max(margin, Math.min(window.innerWidth - rect.width - margin,
+    event.clientX + offset));
+  const top = Math.max(margin, Math.min(window.innerHeight - rect.height - margin,
+    event.clientY + offset));
+  chartTooltip.style.left = `${left}px`;
+  chartTooltip.style.top = `${top}px`;
 }
 function shortTime(ts, withSeconds = false) {
   return new Date(ts * 1000).toLocaleTimeString("zh-CN", {
@@ -1541,7 +1583,12 @@ function drawLines(canvas, lines, opts = {}) {
     .map(l => ({name: l.name, color: l.color, alwaysVisible: l.alwaysVisible,
                 pts: (l.values || []).filter(p => p[1] != null)}))
     .filter(l => l.pts.length > 1 || (l.alwaysVisible && l.pts.length > 0));
-  if (!clean.length) { drawEmpty(canvas, opts.emptyText); return; }
+  if (!clean.length) {
+    hideChartTooltip(canvas);
+    drawEmpty(canvas, opts.emptyText);
+    return;
+  }
+  hideChartTooltip(canvas);
   const {ctx, w, h} = prepare(canvas);
   let t0 = Infinity, t1 = -Infinity, max = opts.fixedMax || 0;
   for (const l of clean) {
@@ -1595,9 +1642,10 @@ function drawLines(canvas, lines, opts = {}) {
     }
     if (!nearest) return;
     const series = nearest.label ? `${nearest.label} · ` : "";
-    canvas.title = `${shortDateTime(nearest.point[0])} · ${series}${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`;
+    showChartTooltip(canvas, event,
+      `${shortDateTime(nearest.point[0])} · ${series}${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`);
   };
-  canvas.onmouseleave = () => { canvas.title = ""; };
+  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 function drawStackedBars(canvas, lines, opts = {}) {
   const cumulative = Boolean(opts.cumulative);
@@ -1611,7 +1659,12 @@ function drawStackedBars(canvas, lines, opts = {}) {
     ts, parts: sources.map(l => ({name: l.name, color: l.color, alpha: l.alpha,
       value: l.values.get(ts) || 0})),
   })).filter(row => row.parts.some(p => p.value > 0));
-  if (!rows.length) { drawEmpty(canvas, opts.emptyText); return; }
+  if (!rows.length) {
+    hideChartTooltip(canvas);
+    drawEmpty(canvas, opts.emptyText);
+    return;
+  }
+  hideChartTooltip(canvas);
   const {ctx, w, h} = prepare(canvas);
   let t0 = rows[0].ts, t1 = rows[rows.length - 1].ts, max = opts.fixedMax || 0;
   let running = 0, cumulativeMax = 0;
@@ -1698,7 +1751,8 @@ function drawStackedBars(canvas, lines, opts = {}) {
         if (!nearest || d < nearest.d) nearest = {d, point: p};
       }
       if (nearest) {
-        canvas.title = `${shortDateTime(nearest.point[0])} · 全局累计 ${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1].toFixed(2))}`;
+        showChartTooltip(canvas, event,
+          `${shortDateTime(nearest.point[0])} · 全局累计 ${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1].toFixed(2))}`);
         return;
       }
     }
@@ -1707,27 +1761,49 @@ function drawStackedBars(canvas, lines, opts = {}) {
       const d = Math.abs(bar.x - pos.x);
       if (!nearest || d < nearest.d) nearest = {d, bar};
     }
-    if (!nearest) return;
+    if (!nearest) {
+      hideChartTooltip(canvas);
+      return;
+    }
     const {ts, part} = nearest.bar;
     const value = opts.currentFmt ? opts.currentFmt(part.value) : Number(part.value.toFixed(2));
-    canvas.title = `${shortDateTime(ts)} · ${part.name ? `${part.name} · ` : ""}${value}`;
+    showChartTooltip(canvas, event,
+      `${shortDateTime(ts)} · ${part.name ? `${part.name} · ` : ""}${value}`);
   };
-  canvas.onmouseleave = () => { canvas.title = ""; };
+  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 function drawSpark(canvas, values, color) {
-  const pts = (values || []).filter(v => v != null);
-  if (pts.length < 2) return;
+  const points = (values || []).filter(p => Array.isArray(p) && p[1] != null);
+  hideChartTooltip(canvas);
+  canvas.onmousemove = null;
+  canvas.onmouseleave = null;
+  if (points.length < 2) {
+    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
   const ctx = canvas.getContext("2d");
   const w = canvas.width, h = canvas.height;
+  const pts = points.map(p => p[1]);
+  const t0 = points[0][0], t1 = points[points.length - 1][0];
+  const x = ts => t0 === t1 ? w / 2 : (ts - t0) / (t1 - t0) * (w - 2) + 1;
   ctx.clearRect(0, 0, w, h);
   const max = Math.max(1e-9, ...pts);
   ctx.beginPath();
-  pts.forEach((v, i) => {
-    const x = (i / (pts.length - 1)) * (w - 2) + 1;
-    const y = h - 2 - (v / max) * (h - 6);
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  points.forEach((point, i) => {
+    const y = h - 2 - (point[1] / max) * (h - 6);
+    i ? ctx.lineTo(x(point[0]), y) : ctx.moveTo(x(point[0]), y);
   });
   ctx.strokeStyle = color || BLUE; ctx.lineWidth = 1.5; ctx.stroke();
+  canvas.onmousemove = event => {
+    const pos = chartPoint(canvas, event);
+    let nearest = points[0];
+    for (const point of points) {
+      if (Math.abs(x(point[0]) - pos.x) < Math.abs(x(nearest[0]) - pos.x)) nearest = point;
+    }
+    showChartTooltip(canvas, event,
+      `${shortDateTime(nearest[0])} · TPS ${fmt(nearest[1])} tokens/s`);
+  };
+  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 
 __TTFT_CHARTS__
@@ -1755,7 +1831,7 @@ function nimCells(m, level) {
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
      points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: (m.series || {}).ttft,
-     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
      points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
@@ -1783,7 +1859,7 @@ function pgCells(m, level) {
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
      points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: (m.series || {}).ttft,
-     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
      points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
@@ -1917,9 +1993,9 @@ function modelHTML(m) {
           <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理 · 实时</th>
           <th>TPS · <span data-window-label>5min</span></th>
           <th>TPS 检测<br><span class="sub">上次采样</span></th>
-          <th>TTFT<br><span class="sub">ms</span></th>
+          <th>TTFT<br><span class="sub">ms / s</span></th>
           <th>请求 · <span data-window-label>5min</span></th><th>错误 · <span data-window-label>5min</span></th>
-          <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS + TTFT 趋势 · <span data-window-label>5min</span><br><span class="sub">左 tokens/s · 右 ms</span></th><th>最近错误</th>
+          <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS + TTFT 趋势 · <span data-window-label>5min</span><br><span class="sub">左 tokens/s · 右 ms / s</span></th><th>最近错误</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -2097,14 +2173,14 @@ function renderAggregate(data) {
       } : line));
   const cells = [
     {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
-     lines: lines("tps"), legend: legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     lines: lines("tps"), legend: legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartType: "ttftCombo",
      ttftPoints: [
        {name: "全局 TTFT", values: (g.series || {}).ttft, color: "#d2a8ff", dash: []},
        {name: "NIM TTFT", values: (nim.series || {}).ttft, color: "#b392f0", dash: [4, 3]},
        {name: "Playground TTFT", values: (pg.series || {}).ttft, color: "#e2c9ff", dash: [2, 3]},
      ],
-     chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms，无样本不补零）`},
+     chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
     {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
@@ -2242,7 +2318,7 @@ function probePresentation(m) {
     age: p.checked_age_s == null ? "等待首次探测" : `探测于 ${fmtAge(p.checked_age_s)}`,
     target: p.target && p.target !== "–" ? `本次 → ${esc(p.target)}` : "等待首次探测",
     tps: p.tps == null ? "–" : fmt(p.tps),
-    ttft: p.ttft_ms == null ? "–" : Math.round(p.ttft_ms),
+    ttft: fmtTtftMs(p.ttft_ms),
     error: p.stale ? "探测数据已过期" : esc(p.error || ""),
   };
 }
@@ -2291,10 +2367,7 @@ function updateProbeRow(tr, m) {
   setText(cells[ROW_COL.LAST_ERROR], p.error || "–");
   cells[ROW_COL.LAST_ERROR].className = p.error ? "err probe-error" : "sub probe-error";
   cells[ROW_COL.LAST_ERROR].title = p.error || "";
-  drawSpark(
-    tr.querySelector("canvas.spark"),
-    ((m.series || {}).tps || []).map(point => point[1]),
-  );
+  drawSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps);
 }
 function leafRow(leaf, isNode) {
   const open = state.openLeaf.has(leaf.scope);

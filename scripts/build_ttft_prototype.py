@@ -238,7 +238,7 @@ def build(html: str, captured: dict) -> str:
   <aside class="prototype-banner" aria-label="原型说明">
     <div><strong>TTFT 数据口径原型 · 模拟数据</strong><br>
       <span class="sub">TPS 与 TTFT 趋势均为模拟数据；非趋势数值取自页面快照。不连接、不修改 8010。</span><br>
-      <span class="sub">柱 = TPS（左轴 tokens/s） · <span class="ttft-value">紫色折线 = TTFT（右轴 ms）</span> · 探针仍单独列出</span></div>
+      <span class="sub">柱 = TPS（左轴 tokens/s） · <span class="ttft-value">紫色折线 = TTFT（右轴 ms / s）</span> · 探针仍单独列出</span></div>
     <span>worktree <strong>ttft-metrics</strong> · <a href="#ttft-definition">查看口径</a></span>
   </aside>
   <div id="overview\"""",
@@ -246,13 +246,13 @@ def build(html: str, captured: dict) -> str:
     html = replace_exact(
         html,
         "<th>TTFT<br><span class=\"sub\">ms</span></th>",
-        "<th>TTFT 检测<br><span class=\"sub\">上次采样 · ms</span></th>",
+        "<th>TTFT 检测<br><span class=\"sub\">上次采样 · ms / s</span></th>",
     )
     html = replace_exact(
         html,
         "<th>TPS 趋势 · <span data-window-label>5min</span></th>",
         """<th>TPS + TTFT 趋势 · <span data-window-label>5min</span><br>
-          <span class="sub">左 tokens/s · 右 ms</span></th>""",
+          <span class="sub">左 tokens/s · 右 ms / s</span></th>""",
     )
     html = replace_exact(
         html, "<main>\n  <aside class=\"prototype-banner\"",
@@ -277,7 +277,7 @@ def build(html: str, captured: dict) -> str:
     html = replace_exact(
         html, "const fmtPct = v => v == null ? \"–\" : (100 * v).toFixed(1) + \"%\";",
         """const fmtPct = v => v == null ? "–" : (100 * v).toFixed(1) + "%";
-const fmtTtft = m => !m || m.ttft_ms == null ? "–" : String(Math.round(m.ttft_ms));
+const fmtTtft = m => !m || m.ttft_ms == null ? "–" : fmtTtftMs(m.ttft_ms);
 const fmtTtftSamples = m => !m || !m.ttft_samples ? "无样本" : `${m.ttft_samples} 条成功流式`;""",
     )
     html = replace_exact(
@@ -292,7 +292,7 @@ const fmtTtftSamples = m => !m || !m.ttft_samples ? "无样本" : `${m.ttft_samp
             'points: (m.series || {}).tps, color: BLUE, chartLabel: `${trendLabel()} · 桶内输出 Tokens / 桶秒数`',
             '''points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: (m.series || {}).ttft,
-     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms"]]),
+     legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`''',
         )
         html = html[:start] + block + html[end:]
@@ -313,7 +313,7 @@ const fmtTtftSamples = m => !m || !m.ttft_samples ? "无样本" : `${m.ttft_samp
     html = replace_exact(
         html,
         '  const legend = legendHTML([[NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]);',
-        '  const legend = legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms"]]);',
+        '  const legend = legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]);',
     )
     html = replace_exact(
         html,
@@ -325,7 +325,7 @@ const fmtTtftSamples = m => !m || !m.ttft_samples ? "无样本" : `${m.ttft_samp
        {name: "NIM TTFT", values: (nim.series || {}).ttft, color: NIM_COLOR, dash: [4, 3]},
        {name: "Playground TTFT", values: (pg.series || {}).ttft, color: PG_COLOR, dash: [4, 3]},
      ],
-     chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms，无样本不补零）`},''',
+     chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},''',
     )
     chart_js = Path(__file__).with_name("ttft_charts.js").read_text()
     html = replace_exact(

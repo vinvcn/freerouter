@@ -2,6 +2,15 @@
 // A TTFT point is [timestamp, milliseconds, sample_count]. Missing samples are
 // omitted, never converted to zero. Callers may pass one point list or several
 // named series; both forms are normalized here.
+function drawTtftEmpty(canvas) {
+  hideChartTooltip(canvas);
+  const {ctx, w, h} = prepare(canvas);
+  ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("无数据", w / 2, h / 2);
+  ctx.textBaseline = "alphabetic";
+}
+
 function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
   const tps = (tpsSeries || []).map(series => ({
     ...series, values: (series.values || []).filter(point => point[1] != null),
@@ -14,23 +23,32 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
     color: "#d2a8ff", dash: [], ...series,
     values: (series.values || []).filter(point => point[1] != null && point[2] > 0),
   })).filter(series => series.values.length);
-  canvas.setAttribute("data-right-axis", "TTFT ms");
+  canvas.setAttribute("data-right-axis", "TTFT ms / s");
   canvas.setAttribute("data-ttft-points", String(ttft.reduce((sum, s) => sum + s.values.length, 0)));
   canvas.setAttribute("data-tps-nonzero", String(tps.reduce((sum, s) =>
     sum + s.values.filter(point => point[1] > 0).length, 0)));
-  if (!tps.length && !ttft.length) { drawEmpty(canvas, "暂无 TPS / TTFT 样本"); return; }
+  canvas.setAttribute("data-tps-bars", "0");
+  hideChartTooltip(canvas);
+  canvas.onmousemove = null;
+  canvas.onmouseleave = null;
+  if (!ttft.length && (!tps.length || canvas.dataset.tpsNonzero === "0")) {
+    drawTtftEmpty(canvas);
+    return;
+  }
   const {ctx, w, h} = prepare(canvas);
-  const left = w < 300 ? 34 : 48, right = w < 300 ? 42 : 64, top = 18, bottom = 28;
+  const compact = w < 300;
+  const left = compact ? 34 : 48, right = compact ? 42 : 64, top = 18, bottom = 28;
   const plotW = Math.max(20, w - left - right), plotH = Math.max(20, h - top - bottom);
   const t0 = opts.windowStart ?? Math.min(...[...tps, ...ttft].map(s => s.values[0][0]));
   const t1 = opts.windowEnd ?? Math.max(...[...tps, ...ttft].map(s => s.values.at(-1)[0]));
   const tpsMax = Math.max(1, ...tps.flatMap(s => s.values.map(p => p[1])));
   const ttftMax = Math.max(1, ...ttft.flatMap(s => s.values.map(p => p[1])));
+  const ttftUnit = ttftMax >= 1000 ? "s" : "ms";
   const x = ts => t0 === t1 ? left + plotW / 2 : left + (ts - t0) / (t1 - t0) * plotW;
   const yTps = value => top + plotH - value / tpsMax * plotH;
   const yTtft = value => top + plotH - value / ttftMax * plotH;
-  const compact = w < 300;
-  ctx.font = "11px sans-serif"; ctx.lineWidth = 1; ctx.strokeStyle = "#21262d";
+  const tickFont = compact ? "9px sans-serif" : "11px sans-serif";
+  ctx.font = tickFont; ctx.lineWidth = 1; ctx.strokeStyle = "#21262d";
   for (let i = 0; i <= 4; i++) {
     const yy = top + plotH * i / 4;
     ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(w - right, yy); ctx.stroke();
@@ -38,13 +56,16 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
     ctx.fillStyle = "#8b949e"; ctx.textAlign = "left";
     ctx.fillText(Number((tpsMax * (4 - i) / 4).toFixed(1)), 4, yy + 4);
     ctx.fillStyle = "#d2a8ff"; ctx.textAlign = "right";
-    ctx.fillText(String(Math.round(ttftMax * (4 - i) / 4)), w - 4, yy + 4);
+    const ttftValue = ttftMax * (4 - i) / 4;
+    ctx.fillText(ttftUnit === "s" ? fmtTtftMs(ttftValue).replace(/ s$/, "")
+      : String(Math.round(ttftValue)), w - 4, yy + 4);
   }
-  ctx.font = "10px sans-serif";
+  ctx.font = compact ? "9px sans-serif" : "10px sans-serif";
   ctx.fillStyle = "#8b949e"; ctx.textAlign = "left";
   ctx.fillText(compact ? "TPS · t/s" : "TPS · tokens/s", 4, 10);
-  ctx.fillStyle = "#d2a8ff"; ctx.textAlign = "right"; ctx.fillText("TTFT · ms", w - 4, 10);
-  ctx.font = "11px sans-serif"; ctx.fillStyle = "#8b949e"; ctx.textAlign = "center";
+  ctx.fillStyle = "#d2a8ff"; ctx.textAlign = "right";
+  ctx.fillText(`TTFT · ${ttftUnit}`, w - right, 10);
+  ctx.font = tickFont; ctx.fillStyle = "#8b949e"; ctx.textAlign = "center";
   for (let i = 0; i <= (compact ? 1 : 3); i++) {
     const ts = t0 + (t1 - t0) * i / (compact ? 1 : 3);
     const label = t1 - t0 > 43200 ? shortDateTime(ts) : shortTime(ts, t1 - t0 <= 180);
@@ -84,25 +105,28 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
     tps.some(series => series.values.some(point => point[0] === ts && point[1] > 0))
   ).length));
   if (canvas.dataset.tpsNonzero === "0") {
-    ctx.fillStyle = "#8b949e"; ctx.font = "11px sans-serif"; ctx.textAlign = "center";
-    ctx.fillText("TPS 0 · 窗口内无输出 tokens（左轴固定为 1）", left + plotW / 2, top + plotH - 5);
+    ctx.fillStyle = "#8b949e"; ctx.font = tickFont; ctx.textAlign = "center";
+    ctx.fillText(compact ? "TPS 0" : "TPS 0 · 窗口内无输出 tokens", left + plotW / 2, top + plotH - 5);
   }
   canvas.onmousemove = event => {
     const pos = chartPoint(canvas, event);
     let nearest = null;
     for (const series of [...tps, ...ttft]) {
       for (const point of series.values) {
-        const d = Math.abs(x(point[0]) - pos.x);
+        const isTtft = point.length >= 3;
+        const pointY = isTtft ? yTtft(point[1]) : yTps(point[1]);
+        const d = Math.hypot(x(point[0]) - pos.x, pointY - pos.y);
         if (!nearest || d < nearest.d) nearest = {d, point, name: series.name};
       }
     }
     if (!nearest) return;
     const isTtft = nearest.point.length >= 3;
-    const value = isTtft ? `${Math.round(nearest.point[1])} ms · ${nearest.point[2]} 条样本`
+    const value = isTtft ? `${fmtTtftMs(nearest.point[1])} · ${nearest.point[2]} 条样本`
       : `${Number(nearest.point[1]).toFixed(2)} tokens/s`;
-    canvas.title = `${shortDateTime(nearest.point[0])} · ${nearest.name || "TPS"} · ${value}`;
+    showChartTooltip(canvas, event,
+      `${shortDateTime(nearest.point[0])} · ${nearest.name || "TPS"} · ${value}`);
   };
-  canvas.onmouseleave = () => { canvas.title = ""; };
+  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 
 function drawTtftSpark(canvas, tpsPoints, ttftPoints, metrics) {
@@ -110,6 +134,7 @@ function drawTtftSpark(canvas, tpsPoints, ttftPoints, metrics) {
   canvas.height = canvas.clientHeight || 48;
   drawTtftCombo(canvas, [{name: "TPS", values: tpsPoints || [], color: BLUE}],
     [{name: "TTFT", values: ttftPoints || [], color: "#d2a8ff"}]);
+  if (canvas.onmousemove) return;
   canvas.title = !metrics || metrics.ttft_ms == null ? "TTFT：无样本"
-    : `TTFT 窗口均值 ${Math.round(metrics.ttft_ms)} ms · ${metrics.ttft_samples} 条成功流式`;
+    : `TTFT 窗口均值 ${fmtTtftMs(metrics.ttft_ms)} · ${metrics.ttft_samples} 条成功流式`;
 }
