@@ -34,14 +34,27 @@ NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 NIM_MODELS: tuple[str, ...] = (
     "nim/z-ai/glm-5.3-flash",
     "nim/moonshotai/kimi-k3.1-pro",
+    "nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nim/nvidia/nemotron-3-ultra-550b-a55b",
+    "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "nim/google/gemma-4-31b-it",
+    "nim/minimaxai/minimax-m3.1-flash",
+    "nim/mistralai/mistral-large-4-1t-a52b",
 )
 NIM_UPSTREAM_MODELS: dict[str, str] = {
-    "nim/z-ai/glm-5.3-flash": "z-ai/glm-5.3-flash",
-    "nim/moonshotai/kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    model: model.removeprefix("nim/") for model in NIM_MODELS
 }
 NIM_MODEL_LABELS: dict[str, str] = {
     "nim/z-ai/glm-5.3-flash": "GLM 5.3 Flash",
     "nim/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro · NIM",
+    "nim/nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
+    "nim/nvidia/nemotron-3.5-lightning-30b-a3b": "Nemotron 3.5 Lightning 30B A3B",
+    "nim/nvidia/nemotron-3-ultra-550b-a55b": "Nemotron 3 Ultra 550B A55B",
+    "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": "Nemotron 3 Nano Omni 30B A3B Reasoning",
+    "nim/google/gemma-4-31b-it": "Gemma 4 31B IT",
+    "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
+    "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
 
@@ -511,7 +524,7 @@ class NimKeyPool:
         }
 
     def model_entries(self) -> list[dict[str, Any]]:
-        """``/v1/models`` entries: both models plus pinned aliases."""
+        """``/v1/models`` entries: registered models plus pinned aliases."""
         if not self.keys:
             return []
         entries: list[dict[str, Any]] = []

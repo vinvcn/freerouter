@@ -404,6 +404,9 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
     assert pool.resolve("nim/moonshotai/kimi-k3.1-pro@account-3") == (
         "nim/moonshotai/kimi-k3.1-pro", 2,
     )
+    for model in nim_pool.NIM_MODELS:
+        assert pool.resolve(model) == (model, None)
+        assert pool.resolve(f"{model}@account-3") == (model, 2)
     assert pool.resolve("playground/moonshotai/kimi-k3.1-pro") is None
     # removed upstream models belong to no pool and fall through
     assert pool.resolve("nim/deepseek-ai/deepseek-v4.1-flash") is None
@@ -419,9 +422,19 @@ def test_pool_resolve_routes_and_pins(tmp_path) -> None:
 
 
 def test_nim_model_registry_maps_public_ids_to_upstream() -> None:
-    assert nim_pool.NIM_UPSTREAM_MODELS["nim/moonshotai/kimi-k3.1-pro"] == (
-        "moonshotai/kimi-k3.1-pro"
-    )
+    expected = {
+        "nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nim/nvidia/nemotron-3-ultra-550b-a55b",
+        "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nim/google/gemma-4-31b-it",
+        "nim/minimaxai/minimax-m3.1-flash",
+        "nim/mistralai/mistral-large-4-1t-a52b",
+    }
+    assert expected <= set(nim_pool.NIM_MODELS)
+    assert set(nim_pool.NIM_UPSTREAM_MODELS) == set(nim_pool.NIM_MODELS)
+    for model in nim_pool.NIM_MODELS:
+        assert nim_pool.NIM_UPSTREAM_MODELS[model] == model.removeprefix("nim/")
     assert set(nim_pool.NIM_MODEL_LABELS) == set(nim_pool.NIM_MODELS)
 
 
@@ -668,14 +681,15 @@ async def test_models_and_health_include_nim_pool(tmp_path, monkeypatch) -> None
     assert "nim/z-ai/glm-5.3-flash@account-2" in ids
     assert "nim/moonshotai/kimi-k3.1-pro" in ids
     assert "nim/moonshotai/kimi-k3.1-pro@account-2" in ids
-    assert len(ids) == 1 + 1 + 2 * 3  # instance + generic + 2 models x (1 + 2 pins)
+    for model in nim_pool.NIM_MODELS:
+        assert model in ids
+        assert f"{model}@account-2" in ids
+    # One instance + its generic alias + models x (base + two pinned aliases).
+    assert len(ids) == 1 + 1 + len(nim_pool.NIM_MODELS) * 3
     r = await client.get("/health")
     nim = r.json()["nim"]
     assert nim["configured"] is True and nim["accounts"] == 2
-    assert nim["models"] == [
-        "nim/z-ai/glm-5.3-flash",
-        "nim/moonshotai/kimi-k3.1-pro",
-    ]
+    assert nim["models"] == list(nim_pool.NIM_MODELS)
     await client.aclose()
     await backend.close()
 
@@ -853,8 +867,7 @@ async def test_probes_use_unified_models_without_business_counters(
     probes = backend.routing_metrics()["probes"]
     assert set(probes) == {
         "playground/moonshotai/kimi-k3.1-pro",
-        "nim/z-ai/glm-5.3-flash",
-        "nim/moonshotai/kimi-k3.1-pro",
+        *nim_pool.NIM_MODELS,
     }
     pg = probes["playground/moonshotai/kimi-k3.1-pro"]
     nim = probes["nim/z-ai/glm-5.3-flash"]
@@ -867,7 +880,7 @@ async def test_probes_use_unified_models_without_business_counters(
     nim_models = {
         call["payload"]["model"] for call in calls if call["url"] == NIM_URL
     }
-    assert nim_models == {"z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"}
+    assert nim_models == set(nim_pool.NIM_UPSTREAM_MODELS.values())
     assert all(call["payload"]["stream"] is True for call in calls)
     assert all(call["payload"]["max_tokens"] == 100 for call in calls)
     assert all(
@@ -891,7 +904,7 @@ async def test_probes_use_unified_models_without_business_counters(
         "probe" not in call["payload"]["messages"][0]["content"]
         for call in calls
     )
-    assert len(nim_selections) == 2
+    assert len(nim_selections) == len(nim_pool.NIM_MODELS)
     assert all(selected[2] is False and selected[1] for selected in nim_selections)
     assert all("authorization" not in call["headers"] or call["url"] == NIM_URL
                for call in calls)
@@ -903,10 +916,7 @@ async def test_probes_use_unified_models_without_business_counters(
     assert routing["sticky_routes"] == 0
     assert sum(routing["inflight"].values()) == 0
     models_state = backend.nim_pool.snapshot()["models_state"]
-    assert set(models_state) == {
-        "nim/z-ai/glm-5.3-flash",
-        "nim/moonshotai/kimi-k3.1-pro",
-    }
+    assert set(models_state) == set(nim_pool.NIM_MODELS)
     for nim_state in models_state.values():
         assert nim_state["routes_total"] == 0
         assert nim_state["sticky_routes"] == 0

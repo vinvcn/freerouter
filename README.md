@@ -317,6 +317,13 @@ model aliases or cross-model/provider failover are retained.
 | `playground/stepfun-ai/step-5-preview` | disabled by default; controller opt-in | 7911 / 7912 / 7913 / 7914 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 | `nim/moonshotai/kimi-k3.1-pro` | official NIM API pool | router only |
+| `nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | official NIM API pool | router only |
+| `nim/nvidia/nemotron-3.5-lightning-30b-a3b` | official NIM API pool | router only |
+| `nim/nvidia/nemotron-3-ultra-550b-a55b` | official NIM API pool | router only |
+| `nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` | official NIM API pool | router only |
+| `nim/google/gemma-4-31b-it` | official NIM API pool | router only |
+| `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
+| `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
 `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in

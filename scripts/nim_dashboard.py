@@ -127,6 +127,13 @@ def record_router_sample(routing: dict | None, now: float) -> None:
 NIM_MODEL_LABELS = {
     "nim/z-ai/glm-5.3-flash": "GLM 5.3 Flash",
     "nim/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro · NIM",
+    "nim/nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B A12B",
+    "nim/nvidia/nemotron-3.5-lightning-30b-a3b": "Nemotron 3.5 Lightning 30B A3B",
+    "nim/nvidia/nemotron-3-ultra-550b-a55b": "Nemotron 3 Ultra 550B A55B",
+    "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": "Nemotron 3 Nano Omni 30B A3B Reasoning",
+    "nim/google/gemma-4-31b-it": "Gemma 4 31B IT",
+    "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
+    "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
 }
 PLAYGROUND_MODEL_LABELS = {
     "playground/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
@@ -1418,7 +1425,6 @@ PAGE = """
     </p>
     <p class="sub">Base URL：<code>__ROUTER_V1__</code> · API Key 填 <code>dummy</code> ·
       默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；NIM API 模型
-      <code>nim/z-ai/glm-5.3-flash</code>、<code>nim/moonshotai/kimi-k3.1-pro</code>
       自动选 API 账号（最少占用 + 会话粘连）；模型名加 <code>@account-N</code>（如
       <code>nim/z-ai/glm-5.3-flash@account-2</code>）固定账号；Playground 模型名加
       <code>@node</code>（如 <code>__DEFAULT_INSTANCE__</code>）固定节点；未知名称返回
