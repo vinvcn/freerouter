@@ -73,9 +73,9 @@ class Config:
     # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
     router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
     # Last controller-published model/node state, loaded after router restart.
+    # Empty keeps library/tests isolated; the CLI supplies the production path.
     router_lifecycle_state: str = os.environ.get(
-        "NIM_ROUTER_LIFECYCLE_STATE",
-        "~/.local/share/nim-openai/lifecycle/router-state.json",
+        "NIM_ROUTER_LIFECYCLE_STATE", ""
     )
     # One unified-model probe per model group. Probe traffic is excluded
     # from business TPS/request/error counters.

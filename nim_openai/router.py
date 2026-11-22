@@ -155,17 +155,22 @@ class RouterBackend:
         self._lifecycle: dict[str, dict[str, Any]] = {}
         self._lifecycle_managed = False
         self._failure_state: dict[str, dict[str, Any]] = {}
-        state_path = Path(cfg.router_lifecycle_state).expanduser()
-        if state_path.exists():
-            try:
-                saved = json.loads(state_path.read_text(encoding="utf-8"))
-                if not isinstance(saved, dict):
-                    raise ValueError("lifecycle state must be an object")
-                self.apply_lifecycle(saved)
-            except (OSError, ValueError) as exc:
-                # A published state file is authoritative, even when corrupt.
-                self._lifecycle_managed = True
-                log.warning("ignored corrupt lifecycle state %s: %s", state_path, exc)
+        if cfg.router_lifecycle_state:
+            state_path = Path(cfg.router_lifecycle_state).expanduser()
+            if state_path.exists():
+                try:
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict):
+                        raise ValueError("lifecycle state must be an object")
+                    self.apply_lifecycle(saved)
+                except (OSError, ValueError) as exc:
+                    # A published state file is authoritative, even corrupt.
+                    self._lifecycle_managed = True
+                    log.warning(
+                        "ignored corrupt lifecycle state %s: %s",
+                        state_path,
+                        exc,
+                    )
         keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
         self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
         if self.nim_pool.keys:
