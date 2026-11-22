@@ -1821,11 +1821,6 @@ const NODE_PHASES = {
   observing: "稳定观察", ready: "可用", retry_wait: "等待重试",
   blocked: "阻塞",
 };
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, ch => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[ch]);
-}
 function controlSig(control) {
   return JSON.stringify((control.models || []).map(m => [
     m.id, m.enabled, m.phase,

@@ -917,3 +917,18 @@ def test_lifecycle_controls_are_rendered_and_forwarded(dash, monkeypatch) -> Non
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_overview_page_javascript_parses(dash, tmp_path) -> None:
+    html = dash.overview_page()
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    target = tmp_path / "dashboard.js"
+    target.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        ["node", "--check", str(target)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
