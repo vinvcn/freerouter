@@ -118,35 +118,15 @@ Register the wrapper as a custom OpenAI-compatible provider in
 ```
 
 The installed `nimlocal_ph1` provider uses the unified router at
-`http://127.0.0.1:8011/v1`. Its additional Step entry is intentionally limited
-to the verified surface (text input/output, `reasoning_content`, and
-`max_tokens`); it does not declare unsupported reasoning-effort variants or
-copy Kimi's unverified context limit. The configuration's default model is
+`http://127.0.0.1:8011/v1`. Step 5 is disabled in the model registry, so the
+router rejects it with `model_not_found`; legacy provider entries must be
+removed from client configuration. The configuration's default model is
 unchanged. Config changes reload automatically.
-
-```jsonc
-"playground/stepfun-ai/step-5-preview": {
-  "name": "Step 5 Preview (Playground)",
-  "capabilities": {
-    "tools": false,
-    "input": ["text"],
-    "output": ["text"],
-    "reasoning": { "supported": true }
-  },
-  "compatibility": {
-    "reasoningField": "reasoning_content",
-    "requireReasoning": false,
-    "maxTokensField": "max_tokens",
-    "streamUsage": true
-  }
-}
-```
 
 Pick a configured model in `/models`, or select one for a single run:
 
 ```bash
 opencode run --model nimlocal_ph1/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
-opencode run --model nimlocal_ph1/playground/stepfun-ai/step-5-preview "Reply exactly OK."
 ```
 
 Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
@@ -330,16 +310,17 @@ model aliases or cross-model/provider failover are retained.
 |---|---|---|
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
 | `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
-| `playground/stepfun-ai/step-5-preview` | enabled on all four nodes | 7911 / 7912 / 7913 / 7914 |
+| `playground/stepfun-ai/step-5-preview` | disabled: rollout removed; no wrappers or units | retired |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
 `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
-`nim_openai/models.py`. On 2026-11-19, Step passed page/CAPTCHA verification
-and live non-stream/SSE requests through its wrapper and router on all four
-nodes. Each model page must use a dedicated browser context, including when
-the broker automatically recreates a missing page; creating model pages in
-the shared default context caused hydration failures.
+`nim_openai/models.py`. Step was previously verified, but its rollout has been
+retired: the registry entry is disabled, generated units are pruned, and the
+installer refuses to enable that instance. Each model page must use a dedicated
+browser context, including when the broker automatically recreates a missing
+page; creating model pages in the shared default context caused hydration
+failures.
 
 GLM's page and CAPTCHA passed, but both the initial minimal Build API request
 and a later controlled retry returned a real `504 Gateway Timeout` from the
@@ -349,9 +330,9 @@ isolated `ph01` request succeeds.
 
 Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
 `NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
-its own CDP connection, TokenBroker and two-request semaphore. A loaded model
-set is 4 nodes × 3 models × 2 = 24 in-flight slots; beyond that, requests queue
-inside wrappers rather than immediately returning 503.
+its own CDP connection, TokenBroker and two-request semaphore. Each active
+model adds 4 nodes × 2 in-flight slots; beyond that, requests queue inside
+wrappers rather than immediately returning 503.
 
 Current Chrome-owning instances:
 
@@ -374,7 +355,7 @@ autostart). Account has `Linger=yes`.
 
 ```bash
 scripts/nim-systemd.sh                          # install/enable + restart all instances
-scripts/nim-systemd.sh ph01__step-5-preview    # only the selected wrapper
+scripts/nim-systemd.sh --prune-disabled         # remove disabled-model units only
 systemctl --user status 'nim-openai@*' 'nim-ph-chrome@*'
 ```
 
