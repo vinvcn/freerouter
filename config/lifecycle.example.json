@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "runtime": "systemd",
+  "data_root": "~/.local/share/nim-openai",
+  "runtime_root": "~/.local/share/nim-openai",
+  "repo_root": "/home/pc/projects/intercept_nvidia_nim_web",
+  "router_url": "http://127.0.0.1:8011",
+  "control_host": "127.0.0.1",
+  "control_port": 8012,
+  "poll_interval_s": 5,
+  "settle_s": 60,
+  "drain_timeout_s": 120,
+  "validation_timeout_s": 150,
+  "retry_delays_s": [300, 900, 1800],
+  "nodes": [
+    {
+      "id": "ph01",
+      "label": "PH-01",
+      "chrome_instance": "kimi-k3.1-pro-ph01",
+      "cdp_port": 9333,
+      "proxy": "http://127.0.0.1:17897"
+    },
+    {
+      "id": "vietnam01",
+      "label": "Vietnam-01",
+      "chrome_instance": "kimi-k3.1-pro-vietnam01",
+      "cdp_port": 9334,
+      "proxy": "http://127.0.0.1:17898"
+    },
+    {
+      "id": "malaysia01",
+      "label": "Malaysia-01",
+      "chrome_instance": "kimi-k3.1-pro-malaysia01",
+      "cdp_port": 9335,
+      "proxy": "http://127.0.0.1:17899"
+    },
+    {
+      "id": "thailand01",
+      "label": "Thailand-01",
+      "chrome_instance": "kimi-k3.1-pro-thailand01",
+      "cdp_port": 9336,
+      "proxy": "http://127.0.0.1:17900"
+    }
+  ],
+  "models": [
+    {
+      "public_id": "playground/moonshotai/kimi-k3.1-pro",
+      "instance_slug": "kimi-k3.1-pro",
+      "label": "Kimi K3.1 Pro",
+      "page_url": "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground",
+      "page_url_substr": "build.nvidia.com/moonshotai/kimi-k3_1-pro",
+      "instance_style": "retained",
+      "initial_enabled": true,
+      "ports": {
+        "ph01": 8000,
+        "vietnam01": 8001,
+        "malaysia01": 8002,
+        "thailand01": 8003
+      }
+    },
+    {
+      "public_id": "playground/stepfun-ai/step-5-preview",
+      "instance_slug": "step-5-preview",
+      "label": "Step 5 Preview",
+      "page_url": "https://build.nvidia.com/stepfun-ai/step-5-preview/playground",
+      "page_url_substr": "build.nvidia.com/stepfun-ai/step-5-preview",
+      "instance_style": "node_model",
+      "initial_enabled": false,
+      "ports": {
+        "ph01": 7911,
+        "vietnam01": 7912,
+        "malaysia01": 7914,
+        "thailand01": 7913
+      }
+    }
+  ]
+}

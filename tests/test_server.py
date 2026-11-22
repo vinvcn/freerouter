@@ -444,3 +444,60 @@ async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
         metrics = (await client.get("/metrics")).json()
     assert metrics["requests_total"] == 1
     assert metrics["completion_tokens_total"] == 2
+
+
+class FakeRouterBackend(FakeBackend):
+    is_router = True
+
+    async def proxy_chat(self, body, *, started=None):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(
+            {"error": {"message": "disabled", "code": "model_disabled"}},
+            status_code=503,
+        )
+
+
+@pytest.mark.asyncio
+async def test_open_stream_failure_does_not_steal_active_stream_slot() -> None:
+    cfg = Config()
+    backend = FakeBackend(error=RuntimeError("open failed"))
+    app = create_app(cfg, backend=backend)
+    app.state.metrics.record_start(stream=True)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+    assert response.status_code == 500
+    snapshot = app.state.metrics.snapshot()
+    assert snapshot["active_streams"] == 1
+    assert snapshot["active_requests"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_non_stream_error_counts_as_error() -> None:
+    app = create_app(Config(backend="router"), backend=FakeRouterBackend())
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 503
+    snapshot = app.state.metrics.snapshot()
+    assert snapshot["requests_total"] == 1
+    assert snapshot["errors_total"] == 1
+    assert "model_disabled" in (snapshot["last_error"] or "")

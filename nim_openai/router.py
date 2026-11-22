@@ -20,6 +20,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
+from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
 from .probe import measure_stream, probe_headers
@@ -151,6 +152,25 @@ class RouterBackend:
         self._overflow_routes = 0
         self._prompt_tokens_total = 0
         self._cached_tokens_total = 0
+        self._lifecycle: dict[str, dict[str, Any]] = {}
+        self._lifecycle_managed = False
+        self._failure_state: dict[str, dict[str, Any]] = {}
+        if cfg.router_lifecycle_state:
+            state_path = Path(cfg.router_lifecycle_state).expanduser()
+            if state_path.exists():
+                try:
+                    saved = json.loads(state_path.read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict):
+                        raise ValueError("lifecycle state must be an object")
+                    self.apply_lifecycle(saved)
+                except (OSError, ValueError) as exc:
+                    # A published state file is authoritative, even corrupt.
+                    self._lifecycle_managed = True
+                    log.warning(
+                        "ignored corrupt lifecycle state %s: %s",
+                        state_path,
+                        exc,
+                    )
         keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
         self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
         if self.nim_pool.keys:
@@ -167,6 +187,92 @@ class RouterBackend:
                 ),
             )
         return self._client
+
+    def apply_lifecycle(self, payload: dict[str, Any]) -> None:
+        """Replace controller-owned model/node availability state."""
+        models = payload.get("models")
+        if not isinstance(models, dict):
+            raise ValueError("models must be an object")
+        if "version" in payload or "managed" in payload:
+            self._lifecycle_managed = True
+        previous = self._lifecycle
+        clean: dict[str, dict[str, Any]] = {}
+        for public_id, value in models.items():
+            if not isinstance(public_id, str) or not isinstance(value, dict):
+                continue
+            state = str(value.get("state") or "disabled")
+            raw_nodes = value.get("nodes")
+            nodes: dict[str, bool] = {}
+            if isinstance(raw_nodes, dict):
+                for name, node_value in raw_nodes.items():
+                    if isinstance(node_value, str):
+                        nodes[str(name)] = node_value == "ready"
+                    else:
+                        nodes[str(name)] = bool(node_value)
+            clean[public_id] = {"state": state, "nodes": nodes}
+            old_nodes = (previous.get(public_id) or {}).get("nodes") or {}
+            for instance, ready in nodes.items():
+                if ready and not bool(old_nodes.get(instance)):
+                    # A validated/recovered node starts with a clean streak.
+                    self._failure_state.pop(instance, None)
+        self._lifecycle = clean
+
+    def lifecycle_snapshot(self) -> dict[str, Any]:
+        return json.loads(json.dumps(self._lifecycle))
+
+    def _lifecycle_state(self, model: str) -> dict[str, Any] | None:
+        base = model.partition("@")[0]
+        return self._lifecycle.get(base)
+
+    def _route_allowed(self, model: str, instance: str) -> bool:
+        state = self._lifecycle_state(model)
+        if state is None:
+            return not self._lifecycle_managed
+        return bool(state.get("nodes", {}).get(instance, False))
+
+    def _assert_model_available(self, model: str) -> None:
+        state = self._lifecycle_state(model)
+        if state is None:
+            if not self._lifecycle_managed:
+                return
+            raise OpenAIError(
+                f"The model `{model}` is disabled.",
+                status_code=503,
+                error_type="server_error",
+                code="model_disabled",
+            )
+        status = str(state.get("state") or "disabled")
+        if status in {"ready", "degraded"}:
+            return
+        codes = {
+            "disabled": ("model_disabled", "The model is disabled."),
+            "preparing": ("model_not_ready", "The model is preparing."),
+            "draining": ("model_draining", "The model is draining."),
+            "unavailable": (
+                "model_unavailable",
+                "The model is temporarily unavailable.",
+            ),
+            "blocked": (
+                "model_unavailable",
+                "The model is blocked and needs manual retry.",
+            ),
+        }
+        code, message = codes.get(status, codes["unavailable"])
+        raise OpenAIError(
+            f"{message} `{model}`",
+            status_code=503,
+            error_type="server_error",
+            code=code,
+        )
+
+    def _assert_node_available(self, model: str, instance: str) -> None:
+        if not self._route_allowed(model, instance):
+            raise OpenAIError(
+                f"No healthy local instances are available for `{model}`.",
+                status_code=503,
+                error_type="server_error",
+                code="no_healthy_instances",
+            )
 
     def _pinned_route(self, model: str) -> tuple[str, dict[str, str]] | None:
         public_id, separator, pin = model.partition("@")
@@ -191,6 +297,81 @@ class RouterBackend:
         if len(candidates) == 1:
             return candidates[0]
         raise _not_found(model)
+
+    def _note_route_result(
+        self,
+        name: str,
+        ok: bool,
+        *,
+        status_code: int | None = None,
+        error: str | None = None,
+        stage: str = "request",
+    ) -> None:
+        now = time.time()
+        state = self._failure_state.setdefault(
+            name,
+            {
+                "signature": None,
+                "category": None,
+                "detail": None,
+                "consecutive": 0,
+                "failure_times": [],
+                "failure_started_ts": None,
+                "last_failure_ts": None,
+                "last_success_ts": None,
+            },
+        )
+        if ok:
+            state.update(
+                signature=None,
+                category=None,
+                detail=None,
+                consecutive=0,
+                failure_times=[],
+                failure_started_ts=None,
+                last_success_ts=now,
+            )
+            return
+        failure = classify_failure(status_code, error, stage=stage)
+        if state["signature"] != failure.signature:
+            state["failure_times"] = []
+        times = [
+            float(value)
+            for value in (state.get("failure_times") or [])
+            if now - float(value) <= 600
+        ]
+        times.append(now)
+        state["failure_times"] = times[-3:]
+        state["signature"] = failure.signature
+        state["category"] = failure.category
+        state["detail"] = failure.detail
+        state["consecutive"] = len(times)
+        state["failure_started_ts"] = times[0]
+        state["last_failure_ts"] = now
+
+    def _failure_snapshot(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        result: dict[str, dict[str, Any]] = {}
+        for name, state in self._failure_state.items():
+            result[name] = {
+                **state,
+                "last_failure_age_s": (
+                    round(now - state["last_failure_ts"], 1)
+                    if state.get("last_failure_ts")
+                    else None
+                ),
+                "last_success_age_s": (
+                    round(now - state["last_success_ts"], 1)
+                    if state.get("last_success_ts")
+                    else None
+                ),
+                "failure_age_s": (
+                    round(now - state["failure_started_ts"], 1)
+                    if state.get("failure_started_ts")
+                    else None
+                ),
+            }
+        return result
 
     async def _healthy_instances(self, names: list[str]) -> set[str]:
         """Probe candidates in parallel; cache successes, not failures."""
@@ -235,8 +416,10 @@ class RouterBackend:
         """Auto-route business traffic or a fresh, unrecorded probe session."""
         await self.refresh()
         model = str(body.get("model") or "")
+        self._assert_model_available(model)
         pinned = self._pinned_route(model)
         if pinned is not None:
+            self._assert_node_available(model, pinned[0])
             return pinned
         if "@" in model:
             raise _not_found(model)
@@ -249,9 +432,16 @@ class RouterBackend:
             }
             registered = sorted(
                 name for name, entry in self.instances.items()
-                if entry["model"] == model
+                if entry["model"] == model and self._route_allowed(model, name)
             )
             if not registered:
+                if self._lifecycle_state(model) is not None:
+                    raise OpenAIError(
+                        f"No healthy local instances are available for `{model}`.",
+                        status_code=503,
+                        error_type="server_error",
+                        code="no_healthy_instances",
+                    )
                 if model_by_public_id(model) is not None:
                     raise OpenAIError(
                         f"No local instances are available for `{model}`.",
@@ -311,7 +501,14 @@ class RouterBackend:
             if (
                 entry["model"]
                 and (model := model_by_public_id(entry["model"])) is not None
-                and model.enabled
+                and (
+                    model.enabled
+                    or (
+                        (control := self._lifecycle_state(entry["model"]))
+                        is not None
+                        and control.get("state") in {"ready", "degraded"}
+                    )
+                )
             )
         })
         nim = self.nim_pool.snapshot()
@@ -530,7 +727,8 @@ class RouterBackend:
         details = usage.get("prompt_tokens_details") or {}
         self._cached_tokens_total += int(details.get("cached_tokens") or 0)
 
-    def _observe_sse(self, chunk: bytes) -> None:
+    def _observe_sse(self, chunk: bytes) -> str | None:
+        error: str | None = None
         for block in chunk.split(b"\n\n"):
             if not block.startswith(b"data:"):
                 continue
@@ -538,9 +736,13 @@ class RouterBackend:
             if raw == b"[DONE]":
                 continue
             try:
-                self._record_usage(json.loads(raw))
+                payload = json.loads(raw)
             except (ValueError, AttributeError, TypeError):
                 continue
+            if isinstance(payload, dict) and payload.get("error"):
+                error = json.dumps(payload["error"], ensure_ascii=False)[:500]
+            self._record_usage(payload)
+        return error
 
     def routing_metrics(self) -> dict[str, Any]:
         return {
@@ -554,6 +756,8 @@ class RouterBackend:
                 self._cached_tokens_total / self._prompt_tokens_total, 4
             ) if self._prompt_tokens_total else 0.0,
             "inflight": dict(self._inflight),
+            "lifecycle": self.lifecycle_snapshot(),
+            "instance_failures": self._failure_snapshot(),
             "probes": self._probe_snapshot(),
             "nim": self.nim_pool.snapshot(),
         }
@@ -567,11 +771,25 @@ class RouterBackend:
         for public_id, instances in sorted(groups.items()):
             if not public_id:
                 continue
+            control = self._lifecycle.get(public_id)
+            if control is None and self._lifecycle_managed:
+                continue
+            if control is not None and control.get("state") not in {
+                "ready", "degraded",
+            }:
+                continue
+            ready_instances = [
+                (name, entry)
+                for name, entry in instances
+                if self._route_allowed(public_id, name)
+            ]
+            if not ready_instances:
+                continue
             entries.append({
                 "id": public_id, "object": "model", "created": 0,
                 "owned_by": "playground",
             })
-            for _, entry in instances:
+            for _, entry in ready_instances:
                 entries.append({
                     "id": f"{public_id}@{entry['node_id']}",
                     "object": "model", "created": 0,
@@ -632,32 +850,73 @@ class RouterBackend:
             try:
                 cm = client.stream("POST", url, json=payload)
                 upstream = await cm.__aenter__()
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    self._note_route_result(
+                        name, False, error=f"{type(exc).__name__}: {exc}",
+                        stage="stream_connect",
+                    )
                 self._release(name)
                 raise
             if upstream.status_code >= 400:
-                self._release(name)
-                return await self._forward_error(cm, upstream)
+                return await self._forward_error(cm, upstream, name)
 
             async def stream():
+                error_text = None
+                completed = False
                 try:
                     async for chunk in upstream.aiter_bytes():
                         if "@" in model:
                             chunk = _restore_stream_model(chunk, model)
-                        self._observe_sse(chunk)
+                        sse_error = self._observe_sse(chunk)
+                        if sse_error and error_text is None:
+                            error_text = sse_error
                         yield chunk
+                    completed = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    error_text = f"{type(exc).__name__}: {exc}"
+                    raise
                 finally:
                     await cm.__aexit__(None, None, None)
                     self._release(name)
+                    if error_text is not None:
+                        self._note_route_result(
+                            name, False, error=error_text, stage="stream",
+                        )
+                    elif completed:
+                        self._note_route_result(name, True, stage="stream")
 
             return StreamingResponse(stream(), media_type="text/event-stream")
         try:
             response = await client.post(url, json=payload)
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                self._note_route_result(
+                    name, False, error=f"{type(exc).__name__}: {exc}",
+                    stage="request",
+                )
+            self._release(name)
+            raise
+        try:
             try:
                 result: Any = response.json()
             except ValueError:
                 result = {"error": {"message": response.text[:400]}}
             self._record_usage(result)
+            error_text = None
+            if response.status_code >= 400:
+                error_text = json.dumps(result, ensure_ascii=False)[:500]
+            elif isinstance(result, dict) and result.get("error"):
+                error_text = json.dumps(result, ensure_ascii=False)[:500]
+            self._note_route_result(
+                name,
+                error_text is None,
+                status_code=response.status_code,
+                error=error_text,
+                stage="request",
+            )
             if "@" in model and isinstance(result, dict) and "model" in result:
                 result = dict(result)
                 result["model"] = model
@@ -671,16 +930,27 @@ class RouterBackend:
     def _release(self, name: str) -> None:
         self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
 
-    async def _forward_error(self, cm: Any, upstream: Any) -> JSONResponse:
+    async def _forward_error(
+        self, cm: Any, upstream: Any, name: str,
+    ) -> JSONResponse:
         try:
             data = await upstream.aread()
             status = upstream.status_code
+            text = data.decode(errors="replace")
             try:
                 payload: Any = json.loads(data)
             except ValueError:
-                payload = {"error": {"message": data.decode(errors="replace")[:400]}}
+                payload = {"error": {"message": text[:400]}}
+            self._note_route_result(
+                name,
+                False,
+                status_code=status,
+                error=text[:500],
+                stage="stream_request",
+            )
         finally:
             await cm.__aexit__(None, None, None)
+            self._release(name)
         return JSONResponse(payload, status_code=status)
 
     async def close(self) -> None:

@@ -49,6 +49,9 @@ class Config:
     # server behavior
     expose_reasoning: bool = True
     local_api_key: str | None = None
+    allow_unverified_model: bool = os.environ.get(
+        "NIM_ALLOW_UNVERIFIED_MODEL", "0"
+    ).lower() in {"1", "true", "yes"}
     nim_monitor_probe_key: str | None = os.environ.get(
         "NIM_MONITOR_PROBE_KEY"
     )
@@ -69,6 +72,11 @@ class Config:
     )
     # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
     router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
+    # Last controller-published model/node state, loaded after router restart.
+    # Empty keeps library/tests isolated; the CLI supplies the production path.
+    router_lifecycle_state: str = os.environ.get(
+        "NIM_ROUTER_LIFECYCLE_STATE", ""
+    )
     # One unified-model probe per model group. Probe traffic is excluded
     # from business TPS/request/error counters.
     nim_probe_interval_s: float = float(

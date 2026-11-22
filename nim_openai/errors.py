@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 
@@ -69,11 +70,36 @@ class UpstreamError(OpenAIError):
     error_type = "upstream_error"
 
 
+def _upstream_body_summary(body: str) -> str:
+    """Extract one human-readable line from SSE or JSON gateway errors."""
+    text = body.strip()
+    if text.startswith("data:"):
+        text = text[5:].strip()
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("detail", "cause", "message"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value[:500]
+        error = payload.get("error")
+        if isinstance(error, str) and error:
+            return error[:500]
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:500]
+    return body.strip()[:500]
+
+
 class UpstreamHTTPError(UpstreamError):
     def __init__(self, upstream_status: int, body: str) -> None:
         self.upstream_status = upstream_status
         self.body = body
-        message = f"upstream HTTP {upstream_status}: {body[:500]}"
+        message = (
+            f"upstream HTTP {upstream_status}: "
+            f"{_upstream_body_summary(body)}"
+        )
         super().__init__(message)
 
     def is_token_error(self) -> bool:
@@ -82,7 +108,7 @@ class UpstreamHTTPError(UpstreamError):
 
     def is_capacity_error(self) -> bool:
         """Transient gateway/backend capacity failure before streaming starts."""
-        return self.upstream_status in (429, 500, 502, 503, 504)
+        return self.upstream_status in (429, 500, 502, 503, 504, 529)
 
     def is_client_error(self) -> bool:
         return self.upstream_status == 400 and not self.is_token_error()

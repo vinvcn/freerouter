@@ -37,6 +37,7 @@ class Metrics:
         self._prompt_tokens_total = 0
         self._completion_tokens_total = 0
         self._active_streams = 0
+        self._active_requests = 0
         self._ttft_ms_total = 0.0
         self._ttft_samples_total = 0
         self._last_error: str | None = None
@@ -44,9 +45,16 @@ class Metrics:
 
     # -- recording ------------------------------------------------------
 
-    def record_start(self, *, stream: bool) -> None:
-        """Count one accepted request, before any upstream work begins."""
+    def record_start(self, *, stream: bool, counted: bool = True) -> None:
+        """Count one accepted request and track all accepted work.
+
+        ``counted=False`` keeps drain accounting but excludes control-plane
+        probes from business request/TPS history.
+        """
         with self._lock:
+            self._active_requests += 1
+            if not counted:
+                return
             self._requests_total += 1
             if stream:
                 self._active_streams += 1
@@ -98,11 +106,14 @@ class Metrics:
         reasoning_tokens: int = 0,
         ttft_s: float | None = None,
         error: str | None = None,
+        counted: bool = True,
     ) -> None:
         """Finish a previously received request; never increment its count.
 
         For streamed requests pass zero token counts here when the
         tokens were already counted incrementally via ``record_tokens``.
+        Request activity is always decremented; ``counted=False`` excludes
+        control-plane probes from all business counters and history.
         """
         now = time.time()
         ok = status == "ok"
@@ -111,8 +122,11 @@ class Metrics:
             if ok and stream and ttft_s is not None else None
         )
         with self._lock:
-            if stream:
+            self._active_requests = max(0, self._active_requests - 1)
+            if stream and counted:
                 self._active_streams = max(0, self._active_streams - 1)
+            if not counted:
+                return
             if not ok:
                 self._errors_total += 1
                 self._last_error = error or status
@@ -194,6 +208,7 @@ class Metrics:
                 "ok": True,
                 "uptime_s": round(now - self._started, 1),
                 "active_streams": self._active_streams,
+                "active_requests": self._active_requests,
                 "requests_total": self._requests_total,
                 "errors_total": self._errors_total,
                 "prompt_tokens_total": self._prompt_tokens_total,

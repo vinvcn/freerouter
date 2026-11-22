@@ -928,3 +928,94 @@ def test_http_routes(dash) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_lifecycle_controls_are_rendered_and_forwarded(dash, monkeypatch) -> None:
+    dash.control_state.update({
+        "ok": True,
+        "error": None,
+        "models": [{
+            "id": "playground/moonshotai/kimi-k3.1-pro",
+            "label": "Kimi K3.1 Pro",
+            "enabled": True,
+            "phase": "degraded",
+            "nodes": [
+                {"id": "ph01", "label": "PH-01", "phase": "ready", "error": None},
+                {"id": "vietnam01", "label": "VN-01", "phase": "blocked",
+                 "error": "captcha stuck"},
+            ],
+            "operation": None,
+        }, {
+            "id": "playground/stepfun-ai/step-5-preview",
+            "label": "Step 5 Preview",
+            "enabled": False,
+            "phase": "disabled",
+            "nodes": [
+                {"id": "ph01", "label": "PH-01", "phase": "disabled", "error": None},
+            ],
+            "operation": None,
+        }],
+    })
+    seen: list[dict] = []
+
+    def fake_action(payload):
+        seen.append(payload)
+        return 202, {"ok": True, "operation": {"id": "op-1"}}
+
+    monkeypatch.setattr(dash, "control_action", fake_action)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'data-model-lifecycle="${m.scope}"' in html
+        assert "modelControlHTML" in html
+        assert 'data-control-action="restart"' in html
+        assert 'const canRestart = model.enabled && !active' in html
+        assert "renderControl(data.control || {})" in html
+        assert 'fetch("/api/control/models"' in html
+        with urllib.request.urlopen(base + "/api/stats", timeout=5) as resp:
+            stats = json.load(resp)
+        assert stats["control"]["models"][0]["phase"] == "degraded"
+        playground = next(
+            p for p in stats["providers"] if p["id"] == "playground"
+        )
+        models = {m["id"]: m for m in playground["models"]}
+        step = models["playground/stepfun-ai/step-5-preview"]
+        assert step["leaves"] == []
+        assert step["control"]["phase"] == "disabled"
+        kimi = models["playground/moonshotai/kimi-k3.1-pro"]
+        assert kimi["control"]["phase"] == "degraded"
+
+        request = urllib.request.Request(
+            base + "/api/control/models",
+            data=json.dumps({"model": "x", "action": "disable"}).encode(),
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            result = json.load(resp)
+            assert resp.status == 202
+        assert result["ok"] is True
+        assert seen == [{"model": "x", "action": "disable"}]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_overview_page_javascript_parses(dash, tmp_path) -> None:
+    html = dash.overview_page()
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    target = tmp_path / "dashboard.js"
+    target.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        ["node", "--check", str(target)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

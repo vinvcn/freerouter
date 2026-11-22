@@ -39,6 +39,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
         help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
     )
+    r.add_argument(
+        "--router-lifecycle-state",
+        default=os.environ.get(
+            "NIM_ROUTER_LIFECYCLE_STATE",
+            "~/.local/share/nim-openai/lifecycle/router-state.json",
+        ),
+        help="Last controller-published lifecycle state JSON",
+    )
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -66,6 +74,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = parser.add_argument_group("server")
     s.add_argument("--no-reasoning", action="store_true")
     s.add_argument("--local-api-key", default=None)
+    s.add_argument(
+        "--allow-unverified-model",
+        action="store_true",
+        default=os.environ.get("NIM_ALLOW_UNVERIFIED_MODEL", "0").lower()
+        in {"1", "true", "yes"},
+        help=argparse.SUPPRESS,
+    )
     s.add_argument(
         "--monitor-probe-key",
         default=os.environ.get("NIM_MONITOR_PROBE_KEY"),
@@ -113,8 +128,11 @@ def main() -> None:
     if (
         args.backend == "playground" and registry_model is not None
         and not registry_model.enabled
+        and not args.allow_unverified_model
     ):
-        raise SystemExit(f"Playground model is not verified/enabled: {args.public_model}")
+        raise SystemExit(
+            f"Playground model is not verified/enabled: {args.public_model}"
+        )
 
     cfg = Config(
         backend=args.backend,
@@ -148,6 +166,7 @@ def main() -> None:
         nim_model=args.nim_model,
         expose_reasoning=not args.no_reasoning,
         local_api_key=args.local_api_key,
+        allow_unverified_model=args.allow_unverified_model,
         nim_monitor_probe_key=args.monitor_probe_key,
         max_concurrency=args.max_concurrency,
         proxy=args.proxy,
@@ -164,6 +183,7 @@ def main() -> None:
         router_default=args.router_default,
         router_affinity_ttl_s=args.router_affinity_ttl_s,
         router_api_keys_file=args.router_api_keys_file,
+        router_lifecycle_state=args.router_lifecycle_state,
     )
 
     app = create_app(cfg)

@@ -1149,3 +1149,239 @@ async def test_total_probe_deadline_includes_selection(
     assert state["tps"] is None and state["ttft_ms"] is None
     assert not router._probe_attempts
     assert not router._probe_dispatch
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_control_hides_and_rejects_models(tmp_path, monkeypatch) -> None:
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, {})
+    disabled = {
+        "models": {
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "state": "disabled",
+                "nodes": {"kimi-k3.1-pro-ph01": "unavailable"},
+            }
+        }
+    }
+    response = await client.post("/control/lifecycle", json=disabled)
+    assert response.status_code == 200
+    models = await client.get("/v1/models")
+    assert models.json()["data"] == []
+    call = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert call.status_code == 503
+    assert call.json()["error"]["code"] == "model_disabled"
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_ready_only_exposes_ready_nodes(tmp_path, monkeypatch) -> None:
+    make_instance(tmp_path, "ph01__step-5-preview", 7911)
+    make_instance(tmp_path, "vietnam01__step-5-preview", 7912)
+    keys = tmp_path / "keys.env"
+    keys.write_text("NIM_API_KEYS=\n", encoding="utf-8")
+    backend = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(keys),
+    ))
+    backend._health_cache = {
+        name: (True, time.monotonic()) for name in backend.instances
+    }
+    payload = {
+        "models": {
+            "playground/stepfun-ai/step-5-preview": {
+                "state": "ready",
+                "nodes": {
+                    "ph01__step-5-preview": "ready",
+                    "vietnam01__step-5-preview": "unavailable",
+                },
+            }
+        }
+    }
+    backend.apply_lifecycle(payload)
+    chosen, _ = await backend._select({
+        "model": "playground/stepfun-ai/step-5-preview",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert chosen == "ph01__step-5-preview"
+    with pytest.raises(OpenAIError) as exc:
+        await backend._select({
+            "model": "playground/stepfun-ai/step-5-preview@vietnam01",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    assert exc.value.code == "no_healthy_instances"
+    entry_ids = [m["id"] for m in await backend.models()]
+    assert "playground/stepfun-ai/step-5-preview@vietnam01" not in entry_ids
+    await backend.close()
+
+
+def test_failure_signature_counts_same_error_and_resets_on_success(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    name = "kimi-k3.1-pro-ph01"
+    for _ in range(3):
+        router._note_route_result(
+            name, False, status_code=502, error="could not mint hCaptcha token",
+        )
+    failure = router.routing_metrics()["instance_failures"][name]
+    assert failure["consecutive"] == 3
+    assert failure["category"] == "captcha"
+    assert failure["signature"] == "captcha"
+    router._note_route_result(name, True)
+    failure = router.routing_metrics()["instance_failures"][name]
+    assert failure["consecutive"] == 0
+    assert failure["last_success_age_s"] is not None
+
+
+@pytest.mark.asyncio
+async def test_router_loads_last_lifecycle_state_file(tmp_path) -> None:
+    make_instance(tmp_path, "ph01__step-5-preview", 7911)
+    state_file = tmp_path / "router-state.json"
+    state_file.write_text(json.dumps({
+        "models": {
+            "playground/stepfun-ai/step-5-preview": {
+                "state": "disabled",
+                "nodes": {"ph01__step-5-preview": "unavailable"},
+            }
+        }
+    }), encoding="utf-8")
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+        router_lifecycle_state=str(state_file),
+    ))
+    assert await router.models() == []
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            "model": "playground/stepfun-ai/step-5-preview",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    assert exc.value.code == "model_disabled"
+    await router.close()
+
+
+@pytest.mark.asyncio
+async def test_draining_model_returns_draining_code(tmp_path, monkeypatch) -> None:
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, {})
+    backend.apply_lifecycle({
+        "models": {
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "state": "draining",
+                "nodes": {"kimi-k3.1-pro-ph01": "unavailable"},
+            }
+        }
+    })
+    r = await client.post("/v1/chat/completions", json={
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "model_draining"
+    await client.aclose()
+    await backend.close()
+
+
+def test_failure_window_expires_even_when_signature_is_unchanged(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    name = "kimi-k3.1-pro-ph01"
+    router._failure_state[name] = {
+        "signature": "captcha",
+        "category": "captcha",
+        "detail": "old",
+        "consecutive": 2,
+        "failure_started_ts": time.time() - 700,
+        "last_failure_ts": time.time() - 650,
+        "last_success_ts": None,
+    }
+    router._note_route_result(
+        name, False, status_code=502, error="could not mint hCaptcha token",
+    )
+    failure = router.routing_metrics()["instance_failures"][name]
+    assert failure["consecutive"] == 1
+    assert failure["failure_age_s"] < 5
+
+
+def test_sse_error_is_exposed_as_failure_text(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    chunk = b'data: {"error":{"message":"captcha required"}}\n\n'
+    assert "captcha required" in (router._observe_sse(chunk) or "")
+
+
+@pytest.mark.asyncio
+async def test_published_managed_state_fails_closed_for_absent_model(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    state_file = tmp_path / "router-state.json"
+    state_file.write_text(json.dumps({"version": 1, "models": {}}), encoding="utf-8")
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+        router_lifecycle_state=str(state_file),
+    ))
+    assert await router.models() == []
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    assert exc.value.code == "model_disabled"
+    await router.close()
+
+
+def test_failure_signature_is_stable_across_request_stages(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    name = "kimi-k3.1-pro-ph01"
+    for stage in ("request", "stream", "stream_request"):
+        router._note_route_result(
+            name, False, status_code=502,
+            error="could not mint hCaptcha token", stage=stage,
+        )
+    failure = router._failure_state[name]
+    assert failure["signature"] == "captcha"
+    assert failure["consecutive"] == 3
+    router._note_route_result(name, True)
+    assert router._failure_state[name]["consecutive"] == 0
+
+
+def test_ready_lifecycle_step_is_probed_despite_registry_default(
+    tmp_path,
+) -> None:
+    make_instance(tmp_path, "ph01__step-5-preview", 7911)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    # The registry keeps Step disabled by default; lifecycle readiness is an
+    # explicit runtime override and must still enable the unified TPS probe.
+    assert router._probe_targets() == []
+    router.apply_lifecycle({
+        "version": 1,
+        "models": {
+            "playground/stepfun-ai/step-5-preview": {
+                "state": "ready",
+                "nodes": {"ph01__step-5-preview": "ready"},
+            }
+        },
+    })
+    assert ("playground", "playground/stepfun-ai/step-5-preview") in (
+        router._probe_targets()
+    )
