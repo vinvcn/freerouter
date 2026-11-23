@@ -674,7 +674,9 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   running router reloads those credentials only after verification works.
 - `GET /v1/models` lists enabled model groups, `@node` aliases, and
   configured API-provider models; `GET /health` returns wrapper health plus
-  `nim` and `opencode_go` provider state. Unknown names return
+  `nim` and `opencode_go` provider state. Controller-disabled nodes remain
+  visible in `inactive_instances` but are not probed and do not make overall
+  health fail; enabled unhealthy nodes still return 503. Unknown names return
   `model_not_found`; a registered model without wrappers returns `no_instances`.
 - Discovery: scans `~/.local/share/nim-openai/instances/*/env` at start
   and every 15 s (lazy, on request), so adding an instance needs no

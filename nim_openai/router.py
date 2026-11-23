@@ -864,16 +864,26 @@ class RouterBackend:
 
     async def health(self) -> dict[str, Any]:
         await self.refresh()
-        healthy = await self._healthy_instances(list(self.instances))
-        statuses = [
-            {"name": name, "ok": name in healthy}
-            for name in self.instances
-        ]
+        enabled: list[str] = []
+        inactive: list[dict[str, Any]] = []
+        for name, entry in self.instances.items():
+            state = self._lifecycle_state(entry["model"])
+            if state is not None and not state.get("nodes", {}).get(name, False):
+                # A controller-disabled node is intentionally offline. Keep it
+                # visible for lifecycle diagnostics without marking readiness
+                # red or probing a wrapper that should stay stopped.
+                inactive.append({"name": name, "enabled": False})
+            else:
+                enabled.append(name)
+        healthy = await self._healthy_instances(enabled)
+        statuses = [{"name": name, "ok": name in healthy} for name in enabled]
         return {
             "ok": bool(statuses) and all(s["ok"] for s in statuses),
             "router": self.cfg.router_default,
             "instances": statuses,
             "instance_count": len(statuses),
+            "inactive_instances": inactive,
+            "inactive_instance_count": len(inactive),
             "nim": self.nim_pool.health(),
             "opencode_go": self.opencode_go.health(),
         }

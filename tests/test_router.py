@@ -1283,6 +1283,52 @@ async def test_lifecycle_control_hides_and_rejects_models(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_health_excludes_disabled_nodes_but_keeps_them_visible(
+    tmp_path, monkeypatch,
+) -> None:
+    make_instance(tmp_path, "ph01__step-5-preview", 7911)
+    env = tmp_path / "instances" / "ph01__step-5-preview" / "env"
+    env.write_text(
+        env.read_text() + "NIM_PUBLIC_MODEL=playground/stepfun-ai/step-5-preview\n",
+        encoding="utf-8",
+    )
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, {})
+    backend.instances = discover_instances(backend.cfg.router_instances_dir)
+    backend.apply_lifecycle({
+        "models": {
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "state": "ready",
+                "nodes": {"kimi-k3.1-pro-ph01": "ready"},
+            },
+            "playground/stepfun-ai/step-5-preview": {
+                "state": "disabled",
+                "nodes": {"ph01__step-5-preview": "unavailable"},
+            },
+        },
+    })
+    await backend.refresh()
+    backend._health_cache = {}
+
+    async def unexpected_health(names):
+        assert names == ["kimi-k3.1-pro-ph01"]
+        return set(names)
+
+    monkeypatch.setattr(backend, "_healthy_instances", unexpected_health)
+    response = await client.get("/health")
+    assert response.status_code == 200
+    health = response.json()
+    assert health["ok"] is True
+    assert health["instance_count"] == 1
+    assert health["inactive_instance_count"] == 1
+    assert health["instances"] == [{"name": "kimi-k3.1-pro-ph01", "ok": True}]
+    assert health["inactive_instances"] == [{
+        "name": "ph01__step-5-preview", "enabled": False,
+    }]
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_ready_only_exposes_ready_nodes(tmp_path, monkeypatch) -> None:
     make_instance(tmp_path, "ph01__step-5-preview", 7911)
     make_instance(tmp_path, "vietnam01__step-5-preview", 7912)
