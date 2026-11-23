@@ -1,0 +1,475 @@
+"""OpenCode Go upstream for the OpenCode DeepSeek coding model.
+
+This is deliberately smaller than :mod:`nim_pool`: Go credentials are a
+single subscription key, never a pool, and the public model name has no
+account alias. The provider still exposes the same per-request accounting
+shape as the NIM pool so the router health and dashboard can reuse it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+from starlette.responses import JSONResponse, StreamingResponse
+
+from .errors import OpenAIError
+from .nim_pool import _Leaf
+from .probe import empty_measurement, measure_stream, upstream_error_text
+from .sse import SseTokenDetector
+
+OPENCODE_GO_UPSTREAM = (
+    "https://opencode.ai/inference/go/openai/v1/chat/completions"
+)
+OPENCODE_GO_MODELS: tuple[str, ...] = (
+    "opencode-go/deepseek-v4.1-flash",
+)
+OPENCODE_GO_UPSTREAM_MODELS: dict[str, str] = {
+    OPENCODE_GO_MODELS[0]: "deepseek-v4.1-flash",
+}
+OPENCODE_GO_MODEL_LABELS: dict[str, str] = {
+    OPENCODE_GO_MODELS[0]: "DeepSeek V4.1 Flash 1017",
+}
+OPENCODE_GO_USER_AGENT = "nim-openai-router/1.0"
+OPENCODE_GO_SESSION_HEADER = "x-opencode-session"
+_ACCOUNT_LABEL = "account-1"
+_MAX_SESSION_ID = 200
+
+
+def load_api_key(path: str | Path) -> str | None:
+    """Read ``OPENCODE_GO_API_KEY`` from an env-style file; None when absent."""
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        if name.strip() != "OPENCODE_GO_API_KEY":
+            continue
+        return value.strip().strip("\"'") or None
+    return None
+
+
+def _not_found(model: str) -> OpenAIError:
+    return OpenAIError(
+        f"The model `{model}` does not exist.",
+        status_code=404,
+        error_type="invalid_request_error",
+        code="model_not_found",
+    )
+
+
+def _valid_session(value: str | None) -> str | None:
+    """Keep a supplied stable session id only when it is short and printable."""
+    if not value:
+        return None
+    value = value.strip()
+    if not value or len(value) > _MAX_SESSION_ID:
+        return None
+    if not all(32 <= ord(char) < 127 for char in value):
+        return None
+    return value
+
+
+def session_id(value: str | None, body: dict[str, Any]) -> str:
+    """Prefer the client session, else derive a stable non-prompt identifier."""
+    supplied = _valid_session(value)
+    if supplied is not None:
+        return supplied
+    # Import lazily: router imports this module during backend construction.
+    from .router import session_key
+
+    return f"ses_{session_key(body)}"
+
+
+def _complete_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
+    """Split complete SSE events from a partial trailing event."""
+    events: list[bytes] = []
+    start = 0
+    while True:
+        lf = data.find(b"\n\n", start)
+        crlf = data.find(b"\r\n\r\n", start)
+        candidates = [value for value in (lf, crlf) if value >= 0]
+        if not candidates:
+            return events, data[start:]
+        end = min(candidates)
+        delimiter = 4 if end == crlf else 2
+        stop = end + delimiter
+        events.append(data[start:stop])
+        start = stop
+
+
+class OpenCodeGoBackend:
+    """Forward the registered Go model with one server-side subscription key."""
+
+    def __init__(self, cfg: Any, api_key: str | None) -> None:
+        self.cfg = cfg
+        self.api_key = api_key
+        self._client: httpx.AsyncClient | None = None
+        self._leaves: dict[str, _Leaf] = {
+            model: _Leaf() for model in OPENCODE_GO_MODELS
+        }
+        self._probe_inflight = 0
+
+    # -- setup -----------------------------------------------------------
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                trust_env=False,
+                timeout=httpx.Timeout(
+                    timeout=self.cfg.read_timeout,
+                    connect=self.cfg.connect_timeout,
+                    pool=self.cfg.connect_timeout,
+                ),
+            )
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    # -- routing ---------------------------------------------------------
+
+    def resolve(self, model: str) -> str | None:
+        """Return the public model for a Go name; None for another provider."""
+        if not model.startswith("opencode-go/"):
+            return None
+        base = model.partition("@")[0]
+        if base not in OPENCODE_GO_MODELS or "@" in model or not self.configured:
+            raise _not_found(model)
+        return base
+
+    def _headers(self, session: str) -> dict[str, str]:
+        return {
+            "authorization": f"Bearer {self.api_key}",
+            "user-agent": OPENCODE_GO_USER_AGENT,
+            OPENCODE_GO_SESSION_HEADER: session,
+        }
+
+    # -- accounting ------------------------------------------------------
+
+    def _record_usage(self, base: str, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        leaf = self._leaves[base]
+        leaf.prompt += int(usage.get("prompt_tokens") or 0)
+        leaf.completion += int(usage.get("completion_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or {}
+        leaf.cached += int(details.get("cached_tokens") or 0)
+
+    def _observe_sse(self, base: str, chunk: bytes) -> str | None:
+        error: str | None = None
+        for block in chunk.replace(b"\r\n", b"\n").split(b"\n\n"):
+            if not block.startswith(b"data:"):
+                continue
+            raw = block[5:].strip()
+            if raw == b"[DONE]":
+                continue
+            try:
+                payload = json.loads(raw)
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("error"):
+                error = json.dumps(payload["error"], ensure_ascii=False)[:500]
+            self._record_usage(base, payload.get("usage"))
+        return error
+
+    def _record_end(
+        self,
+        base: str,
+        *,
+        ok: bool,
+        error: str | None,
+        ttft_s: float | None = None,
+    ) -> None:
+        leaf = self._leaves[base]
+        if ok and ttft_s is not None:
+            leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
+            leaf.ttft_samples += 1
+        if not ok:
+            leaf.errors += 1
+            leaf.last_error = error or "upstream error"
+            leaf.last_error_ts = time.time()
+
+    # -- forwarding ------------------------------------------------------
+
+    @staticmethod
+    def _restore_model(result: Any, public_model: str) -> Any:
+        if isinstance(result, dict) and "model" in result:
+            result = dict(result)
+            result["model"] = public_model
+        return result
+
+    @staticmethod
+    def _restore_stream_model(chunk: bytes, public_model: str) -> bytes:
+        from .router import _restore_stream_model
+
+        return _restore_stream_model(chunk, public_model)
+
+    @staticmethod
+    def _error_headers(upstream: Any) -> dict[str, str]:
+        headers = getattr(upstream, "headers", None)
+        retry_after = headers.get("retry-after") if headers else None
+        return {"retry-after": retry_after} if retry_after else {}
+
+    async def _stream_error(
+        self, cm: Any, upstream: Any, base: str,
+    ) -> JSONResponse:
+        try:
+            data = await upstream.aread()
+            status = upstream.status_code
+            try:
+                result: Any = json.loads(data)
+            except ValueError:
+                result = {"error": {"message": data.decode(errors="replace")[:400]}}
+        finally:
+            await cm.__aexit__(None, None, None)
+            self._release(base)
+        self._record_end(
+            base,
+            ok=False,
+            error=upstream_error_text(result, status),
+        )
+        return JSONResponse(
+            result, status_code=status, headers=self._error_headers(upstream),
+        )
+
+    def _release(self, base: str) -> None:
+        self._leaves[base].inflight = max(0, self._leaves[base].inflight - 1)
+
+    async def forward(
+        self,
+        body: dict[str, Any],
+        base: str,
+        *,
+        started: float | None = None,
+        session: str | None = None,
+    ) -> JSONResponse | StreamingResponse:
+        """Forward one Go chat request without exposing the subscription key."""
+        if started is None:
+            started = time.perf_counter()
+        leaf = self._leaves[base]
+        leaf.inflight += 1
+        leaf.requests += 1
+        public_model = str(body.get("model") or base)
+        payload = dict(body)
+        payload["model"] = OPENCODE_GO_UPSTREAM_MODELS[base]
+        headers = self._headers(session_id(session, body))
+        client = self._get_client()
+
+        if payload.get("stream"):
+            try:
+                cm = client.stream(
+                    "POST", OPENCODE_GO_UPSTREAM, json=payload, headers=headers,
+                )
+                upstream = await cm.__aenter__()
+            except BaseException as exc:
+                self._release(base)
+                self._record_end(
+                    base, ok=False, error=f"{type(exc).__name__}: {exc}"[:300],
+                )
+                raise
+            if upstream.status_code >= 400:
+                return await self._stream_error(cm, upstream, base)
+
+            async def stream():
+                first_token_s: float | None = None
+                detector = SseTokenDetector()
+                sse_buffer = b""
+                completed = False
+                error_text: str | None = None
+
+                def consume(event: bytes) -> bytes:
+                    nonlocal first_token_s, error_text
+                    if first_token_s is None and detector.observe(event):
+                        first_token_s = time.perf_counter() - started
+                    sse_error = self._observe_sse(base, event)
+                    if sse_error and error_text is None:
+                        error_text = sse_error
+                    return self._restore_stream_model(event, public_model)
+
+                try:
+                    async for chunk in upstream.aiter_bytes():
+                        sse_buffer += chunk
+                        events, sse_buffer = _complete_sse_events(sse_buffer)
+                        for event in events:
+                            yield consume(event)
+                    if sse_buffer:
+                        yield consume(sse_buffer)
+                    if first_token_s is None and detector.finish():
+                        first_token_s = time.perf_counter() - started
+                    completed = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    error_text = f"{type(exc).__name__}: {exc}"[:300]
+                    raise
+                finally:
+                    await cm.__aexit__(None, None, None)
+                    self._release(base)
+                    if error_text is not None:
+                        self._record_end(base, ok=False, error=error_text)
+                    elif completed:
+                        self._record_end(
+                            base, ok=True, error=None,
+                            ttft_s=first_token_s,
+                        )
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+
+        try:
+            response = await client.post(
+                OPENCODE_GO_UPSTREAM, json=payload, headers=headers,
+            )
+            try:
+                result: Any = response.json()
+            except ValueError:
+                result = {"error": {"message": response.text[:400]}}
+            self._record_usage(base, result.get("usage"))
+            ok = response.status_code < 400
+            self._record_end(
+                base,
+                ok=ok,
+                error=None if ok else upstream_error_text(
+                    result, response.status_code,
+                ),
+            )
+            return JSONResponse(
+                self._restore_model(result, public_model),
+                status_code=response.status_code,
+                headers=(
+                    self._error_headers(response)
+                    if response.status_code >= 400 else {}
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - count then re-raise
+            self._record_end(base, ok=False, error=repr(exc)[:300])
+            raise
+        finally:
+            self._release(base)
+
+    async def probe_model(
+        self,
+        model: str,
+        body: dict[str, Any],
+        *,
+        session: str,
+        timeout: float,
+        max_tokens: int,
+    ) -> tuple[str, dict[str, Any]]:
+        """Measure one automatic route without touching business counters."""
+        if not self.configured:
+            result = empty_measurement()
+            result["error"] = "no OpenCode Go API key configured"
+            return "–", result
+        payload = dict(body)
+        payload["model"] = OPENCODE_GO_UPSTREAM_MODELS[model]
+        payload["stream"] = True
+        payload["max_tokens"] = max_tokens
+        self._probe_inflight += 1
+        try:
+            result = await measure_stream(
+                self._get_client(),
+                url=OPENCODE_GO_UPSTREAM,
+                payload=payload,
+                headers=self._headers(session),
+                timeout=timeout,
+            )
+            return _ACCOUNT_LABEL, result
+        finally:
+            self._probe_inflight = max(0, self._probe_inflight - 1)
+
+    # -- reporting -------------------------------------------------------
+
+    def _leaf_state(self, leaf: _Leaf) -> dict[str, Any]:
+        now = time.time()
+        return {
+            "inflight": leaf.inflight,
+            "prompt_tokens_total": leaf.prompt,
+            "completion_tokens_total": leaf.completion,
+            "cached_tokens_total": leaf.cached,
+            "requests_total": leaf.requests,
+            "errors_total": leaf.errors,
+            "routes_total": leaf.routes,
+            "sticky_routes": leaf.sticky,
+            "ttft_ms_total": round(leaf.ttft_ms_total, 3),
+            "ttft_samples_total": leaf.ttft_samples,
+            "ttft_ms_avg": (
+                round(leaf.ttft_ms_total / leaf.ttft_samples, 3)
+                if leaf.ttft_samples else None
+            ),
+            "last_error": leaf.last_error,
+            "last_error_age_s": (
+                round(now - leaf.last_error_ts, 1)
+                if leaf.last_error_ts is not None else None
+            ),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Metrics for the dashboard. Never includes the API key."""
+        models_state: dict[str, Any] = {}
+        routes = sticky = 0
+        for model, leaf in self._leaves.items():
+            account = self._leaf_state(leaf)
+            models_state[model] = {
+                "inflight": account["inflight"],
+                "routes_total": account["routes_total"],
+                "sticky_routes": account["sticky_routes"],
+                "accounts": {_ACCOUNT_LABEL: account},
+            }
+            routes += account["routes_total"]
+            sticky += account["sticky_routes"]
+        return {
+            "configured": self.configured,
+            "accounts": 1 if self.configured else 0,
+            "models": list(OPENCODE_GO_MODELS),
+            "routes_total": routes,
+            "sticky_routes": sticky,
+            "models_state": models_state,
+        }
+
+    def health(self) -> dict[str, Any]:
+        """Configuration and last error only; the API is never probed here."""
+        newest: tuple[float, str] | None = None
+        for leaf in self._leaves.values():
+            if leaf.last_error_ts is None:
+                continue
+            if newest is None or leaf.last_error_ts > newest[0]:
+                newest = (leaf.last_error_ts, leaf.last_error or "?")
+        return {
+            "configured": self.configured,
+            "accounts": 1 if self.configured else 0,
+            "models": list(OPENCODE_GO_MODELS),
+            "last_error": newest[1] if newest else None,
+            "last_error_age_s": (
+                round(time.time() - newest[0], 1) if newest else None
+            ),
+        }
+
+    def model_entries(self) -> list[dict[str, Any]]:
+        if not self.configured:
+            return []
+        return [
+            {
+                "id": model,
+                "object": "model",
+                "created": 0,
+                "owned_by": "opencode-go",
+            }
+            for model in OPENCODE_GO_MODELS
+        ]

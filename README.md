@@ -83,7 +83,7 @@ Register the wrapper as a custom OpenAI-compatible provider in
   "$schema": "https://opencode.ai/config.json",
   "providers": {
     "nimlocal": {
-      "name": "NVIDIA Playground (local)",
+      "name": "NVIDIA Playground / OpenCode Go (local)",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8000/v1",
@@ -110,6 +110,26 @@ Register the wrapper as a custom OpenAI-compatible provider in
           },
           "settings": { "reasoningEffort": "low" },
           "limit": { "context": 248576, "output": 65536 }
+        },
+        "opencode-go/deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash 1017 (OpenCode Go)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": {
+              "supported": true,
+              "effort": ["low", "high", "max"]
+            }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": false,
+            "maxTokensField": "max_tokens",
+            "streamUsage": true
+          },
+          "settings": { "reasoningEffort": "max" },
+          "limit": { "context": 1000000, "output": 384000 }
         }
       }
     }
@@ -127,10 +147,19 @@ Pick a configured model in `/models`, or select one for a single run:
 
 ```bash
 opencode run --model nimlocal_ph1/playground/moonshotai/kimi-k3.1-pro "Explain this repo"
+opencode run --model nimlocal_ph1/opencode-go/deepseek-v4.1-flash "Explain this repo"
 ```
 
 Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
 (forwarded as upstream `reasoning_effort`). Config changes reload automatically.
+DeepSeek V4.1 Flash 1017 is available only when the router has a valid
+`OPENCODE_GO_API_KEY`; otherwise it is absent from `/v1/models`.
+
+Use this model directly through the local OpenAI-compatible API at
+`http://127.0.0.1:8011/v1`. The optional `x-opencode-session` header is
+forwarded to Go; when it is absent, the router derives a stable session hash
+from the initial messages and tools. The Go key remains in this router and is
+never sent to clients.
 
 Verified through OpenCode v2.2.5 on 2026-11-07 against the live Playground:
 
@@ -305,10 +334,11 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 
 ### Public model names and multi-model topology
 
-Names use `<provider>/<release>/<model-name>`, with provider `playground` or
-`nim`. Append `@ph01`, `@vietnam01`, `@thailand01`, or `@malaysia01` to pin a
-Playground node; append `@account-N` to pin an official NIM account. No legacy
-model aliases or cross-model/provider failover are retained.
+Names use `<provider>/<release>/<model-name>`, with provider `playground`,
+`nim`, or `opencode-go`. Append `@ph01`, `@vietnam01`, `@thailand01`, or
+`@malaysia01` to pin a Playground node; append `@account-N` to pin an official
+NIM account. OpenCode Go has a single credential and no account alias. No
+legacy model aliases or cross-model/provider failover are retained.
 
 | Public model | Status | Wrapper ports (PH / VN / TH / MY) |
 |---|---|---|
@@ -324,6 +354,7 @@ model aliases or cross-model/provider failover are retained.
 | `nim/google/gemma-4-31b-it` | official NIM API pool | router only |
 | `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
 | `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
+| `opencode-go/deepseek-v4.1-flash` | OpenCode Go subscription, optional | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
 `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
@@ -547,8 +578,47 @@ to text chat, streaming, health and usage until further validation.
 curl http://127.0.0.1:8011/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"playground/moonshotai/kimi-k3.1-pro@ph01","messages":[{"role":"user","content":"你好"}]}'
+
+curl http://127.0.0.1:8011/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -H 'x-opencode-session: ses_example' \
+  -d '{"model":"opencode-go/deepseek-v4.1-flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
+- **OpenCode Go.** `opencode-go/deepseek-v4.1-flash` forwards to
+  `https://opencode.ai/inference/go/openai/v1/chat/completions` with the
+  upstream model id `deepseek-v4.1-flash`. The Go key stays in the router;
+  clients keep using the local `dummy` key. The router sends a stable
+  `x-opencode-session` (the caller's value when present, otherwise a hash of
+  the initial context) and identifies itself with
+  `User-Agent: nim-openai-router/1.0`. There is no account pin or fallback.
+  Go `401`/`403`/`429` and normal upstream errors are returned unchanged,
+  including `retry-after`, without trying NIM or Playground.
+  Configure one key in the router credential file:
+
+  ```dotenv
+  NIM_API_KEYS=existing-key-list
+  OPENCODE_GO_API_KEY=your-key
+  ```
+
+  For a service-managed private file, copy the template outside the
+  repository, keep mode `0600`, then point the router unit at it:
+
+  ```bash
+  install -m 600 config/router.env.example ~/.local/share/nim-openai/router.env
+  # fill NIM_API_KEYS (if used) and OPENCODE_GO_API_KEY
+  systemctl --user edit nim-router.service
+  # [Service]
+  # Environment=NIM_ROUTER_API_KEYS_FILE=%h/.local/share/nim-openai/router.env
+  systemctl --user restart nim-router.service
+  ```
+
+  Keep both credential families in that file when moving away from `./.env`.
+  The model disappears from `/v1/models` and the dashboard when no key is
+  configured. The current model metadata is 1,000,000 context and 384,000
+  output tokens, with `low`, `high`, and `max` reasoning effort. A `403`
+  means the workspace subscription or privacy/region policy does not allow
+  the model; fix it in the OpenCode Console rather than retrying locally.
 - **Pinned model.** `<public-model>@ph01` → wrapper on port
   8000, `@vietnam01` → 8001, `@malaysia01` → 8002,
   `@thailand01` → 8003. Equivalent 79XX assignments apply to future models.
@@ -573,6 +643,10 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   Explicit `@node` requests never fail over to another country.
 - **Model probes.** Every enabled unified model (not every fixed
   `@node`/`@account`) is probed through automatic routing every 300 s.
+  This includes configured NIM and OpenCode Go models. Go probes use a
+  dedicated `ses_probe_*` session and do not alter affinity or business
+  counters. Valid Go samples use the same independent `probe_history` and
+  dashboard probe aggregation as the other providers.
   The probe streams a fixed short prompt with `max_tokens=100` and a
   250 s timeout. Its TPS is `usage.completion_tokens / total elapsed`;
   TTFT is measured from dispatch to the first generated reasoning,
@@ -598,8 +672,9 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   provisions a private per-instance `NIM_MONITOR_PROBE_KEY` for signed
   probe requests. Upgrade and restart wrappers before the router so a
   running router reloads those credentials only after verification works.
-- `GET /v1/models` lists enabled model groups and `@node` aliases;
-  `GET /health` returns each wrapper's health. Unknown names return
+- `GET /v1/models` lists enabled model groups, `@node` aliases, and
+  configured API-provider models; `GET /health` returns wrapper health plus
+  `nim` and `opencode_go` provider state. Unknown names return
   `model_not_found`; a registered model without wrappers returns `no_instances`.
 - Discovery: scans `~/.local/share/nim-openai/instances/*/env` at start
   and every 15 s (lazy, on request), so adding an instance needs no
@@ -607,8 +682,11 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `--router-instances-dir`.
 - `nim-router.service` (installed + enabled by `nim-systemd.sh`) runs
   on `127.0.0.1:8011` under `default.target`, `Restart=on-failure`.
-  It needs no browser, no proxy and no NVIDIA key; `trust_env=False`,
-  wrappers keep their own Clash listener.
+  It needs no browser or proxy; `trust_env=False` and **no inherited HTTP
+  proxy** apply to API-provider calls. NIM and OpenCode Go credentials are
+  loaded from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`). The repository
+  includes a blank template at `config/router.env.example`; keep the real
+  file mode `0600` outside git. Wrappers keep their own Clash listener.
 
 Verified live on 2026-11-10: `/v1/models` lists all four instances;
 non-stream default model → PH01 (`好的`, 114 tokens); stream via
@@ -664,6 +742,10 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   (`NIM_DASHBOARD_PORT` to change).
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
+- Provider hierarchy includes **OpenCode Go** as a separate single-credential
+  provider whenever `OPENCODE_GO_API_KEY` is configured. Its cards, probe,
+  TPS/TTFT, tokens, request/error counts and global trend series reuse the
+  provider presentation without mixing provider totals.
 - Playground node status includes the wrapper's idle-freeze snapshot from
   `/health.idle_freezer`: **已冻结**, **活动** / **活动 · keeper**,
   **冻结未启用** (the instance explicitly set `NIM_FREEZE_IDLE=0`), or
@@ -887,7 +969,8 @@ hits are best-effort across backend replicas.
 ```
 kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
-nim_openai/router.py             unified gateway backend (model → wrapper)
+nim_openai/router.py             unified gateway backend (model → wrapper / provider)
+nim_openai/opencode_go.py        OpenCode Go single-key upstream + usage accounting
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             per-instance Chrome + wrapper management
 scripts/nim-systemd.sh           install units; all, or one selected instance

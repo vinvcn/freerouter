@@ -37,7 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--router-api-keys-file",
         default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
-        help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
+        help=(
+            "Env-style file with NIM_API_KEYS=... and optional "
+            "OPENCODE_GO_API_KEY=... (default: ./.env)"
+        ),
     )
     r.add_argument(
         "--router-lifecycle-state",

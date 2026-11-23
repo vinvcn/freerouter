@@ -150,8 +150,10 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                 "OpenAI-compatible facade for the NVIDIA Build Playground backend "
                 "(`buildapi.ngc.nvidia.com`).\n\n"
                 "**How it works**\n"
-                "- The wrapper keeps no model weights and no vendor API key.\n"
-                "- Each chat request mints one fresh, single-use invisible-hCaptcha "
+                "- The wrapper keeps no model weights. In Playground mode it needs "
+                "no vendor API key; router mode may hold NIM account keys and one "
+                "optional OpenCode Go subscription key server-side.\n"
+                "- Playground requests mint one fresh, single-use invisible-hCaptcha "
                 "token from a Chrome Playground tab over CDP, then sends the LLM "
                 "request itself with Python `httpx`.\n"
                 "- The browser is only a token factory; it never sends the LLM body.\n"
@@ -203,8 +205,9 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                     "summary": "List models",
                     "description": (
                         "Returns the model aliases accepted by "
-                        "`POST /v1/chat/completions`. Both aliases route to the same "
-                        "upstream model."
+                        "`POST /v1/chat/completions`. Playground aliases route to "
+                        "the same upstream model; router mode also lists configured "
+                        "NIM and OpenCode Go models."
                     ),
                     "responses": {
                         "200": {
@@ -260,6 +263,19 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                         "`tool_call_id`; a new captcha token is minted for that "
                         "follow-up call."
                     ),
+                    "parameters": [
+                        {
+                            "name": "x-opencode-session",
+                            "in": "header",
+                            "required": False,
+                            "description": (
+                                "Optional stable conversation id forwarded to "
+                                "OpenCode Go. When absent, the router derives a "
+                                "hash from the initial messages and tools."
+                            ),
+                            "schema": {"type": "string", "maxLength": 200},
+                        }
+                    ],
                     "requestBody": {
                         "required": True,
                         "content": {

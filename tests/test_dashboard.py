@@ -115,10 +115,16 @@ def dash(monkeypatch, tmp_path):
     return mod
 
 
-def test_nim_registry_models_have_dashboard_labels(dash) -> None:
+def test_api_registry_models_have_dashboard_labels(dash) -> None:
     from nim_openai.nim_pool import NIM_MODELS
+    from nim_openai.opencode_go import (
+        OPENCODE_GO_MODEL_LABELS,
+        OPENCODE_GO_MODELS,
+    )
 
     assert set(dash.NIM_MODEL_LABELS) == set(NIM_MODELS)
+    assert dash.OPENCODE_GO_MODEL_LABELS == OPENCODE_GO_MODEL_LABELS
+    assert set(dash.OPENCODE_GO_MODEL_LABELS) == set(OPENCODE_GO_MODELS)
 
 
 def test_parse_env_strips_quotes_and_comments(dash) -> None:
@@ -561,6 +567,79 @@ def test_probe_window_filters_missing_and_out_of_range_samples(dash) -> None:
     }
 
 
+def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
+    from nim_openai.opencode_go import OPENCODE_GO_MODELS
+
+    now = time.time()
+    model = OPENCODE_GO_MODELS[0]
+    dash.router_state["routing"] = {
+        "inflight": {}, "overflow_routes": 0,
+        "prompt_tokens_total": 0, "cached_tokens_total": 0,
+        "routes_total": 0,
+        "probe_history": {
+            model: [{"checked_ts": now - 1, "tps": 12.5, "ttft_ms": 310}],
+        },
+        "probes": {
+            model: {
+                "status": "healthy", "target": "@account-1",
+                "tps": 12.5, "ttft_ms": 310, "checked_age_s": 8,
+                "stale": False, "error": None,
+            },
+        },
+        "opencode_go": {
+            "configured": True, "accounts": 1,
+            "models": [model],
+            "routes_total": 0, "sticky_routes": 0,
+            "models_state": {
+                model: {
+                    "inflight": 0, "routes_total": 0, "sticky_routes": 0,
+                    "accounts": {
+                        "account-1": {
+                            "inflight": 0, "prompt_tokens_total": 20,
+                            "completion_tokens_total": 10,
+                            "cached_tokens_total": 2,
+                            "requests_total": 1, "errors_total": 0,
+                            "routes_total": 0, "sticky_routes": 0,
+                            "last_error": None, "last_error_age_s": None,
+                        },
+                    },
+                },
+            },
+        },
+    }
+    dash.record_router_sample(dash.router_state["routing"], now)
+    scope = f"opencode-go|{model}|account-1"
+    dash.record_scope_sample(scope, now - 1, {
+        "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
+        "requests": 0, "errors": 0,
+    }, 0)
+    dash.record_scope_sample(scope, now, {
+        "prompt_tokens": 20, "completion_tokens": 10, "cached_tokens": 2,
+        "requests": 1, "errors": 0,
+    }, 0)
+    stats = dash.api_stats()
+    providers = {p["id"]: p for p in stats["providers"]}
+    assert list(providers) == ["opencode-go", "playground"]
+    go = providers["opencode-go"]
+    assert go["label"] == "OpenCode Go"
+    assert go["account_kind"] == "credential"
+    assert go["accounts"] == 1
+    assert go["models"][0]["id"] == model
+    assert go["models"][0]["label"] == "DeepSeek V4.1 Flash 1017"
+    assert go["models"][0]["account_kind"] == "credential"
+    assert [leaf["id"] for leaf in go["models"][0]["leaves"]] == ["account-1"]
+    assert go["models"][0]["probe"]["target"] == "@account-1"
+    assert go["probe_metrics"]["tps_window"] == 12.5
+    assert go["probe_metrics"]["ttft_ms"] == 310
+    assert go["probe_metrics"]["ttft_samples"] == 1
+    assert stats["probe_metrics"]["tps_window"] == 12.5
+    assert go["metrics"]["requests_window"] == 1
+    assert go["metrics"]["tokens_window"] == {
+        "input": 20, "output": 10, "cached": 2,
+    }
+    assert stats["totals"]["api_accounts"] == 1
+
+
 def test_window_options_and_empty_window(dash) -> None:
     assert list(dash.WINDOW_OPTIONS) == [
         1, 10, 60, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800,
@@ -799,16 +878,22 @@ def test_aggregate_headlines_keep_provider_values_in_label_order(dash) -> None:
     script = "\n".join(parts) + r"""
 const g={requests_window:3,errors_window:1,tps_window:30,inflight:3,cache_rate:0.3,overflow_routes:4,tokens_window:{input:200,output:100}};
 const nim={requests_window:1,errors_window:0,tps_window:10,inflight:1,cache_rate:0.1,tokens_window:{input:70,output:30}};
+const go={requests_window:1,errors_window:0,tps_window:15,inflight:1,cache_rate:0.15,tokens_window:{input:80,output:40}};
 const pg={requests_window:2,errors_window:1,tps_window:20,inflight:2,cache_rate:0.2,tokens_window:{input:130,output:70}};
+const providers=[
+  {short:"NIM",metrics:nim},
+  {short:"Go",metrics:go},
+  {short:"Playground",metrics:pg},
+];
 const expected={
-  tps:"30.00 / 10.00 / 20.00",
-  active:"3 / 1 / 2",
-  cache:"30.0% / 10.0% / 20.0%",
-  tokens:"300 / 100 / 200",
-  requests:"全局 3 / 1 · NIM 1 / 0 · Playground 2 / 1",
+  tps:"30.00 / 10.00 / 15.00 / 20.00",
+  active:"3 / 1 / 1 / 2",
+  cache:"30.0% / 10.0% / 15.0% / 20.0%",
+  tokens:"300 / 100 / 120 / 200",
+  requests:"全局 3 / 1 · NIM 1 / 0 · Go 1 / 0 · Playground 2 / 1",
 };
 for (const [key,want] of Object.entries(expected)) {
-  const actual=cellHeadline(key,g,nim,pg);
+  const actual=cellHeadline(key,g,providers);
   if (actual !== want) throw new Error(`${key}: ${actual} !== ${want}`);
 }
 """
@@ -828,24 +913,33 @@ def test_aggregate_series_colors_match_their_legends(dash) -> None:
         parts.append(page[begin:page.index(end, begin)])
     render = page[page.index("  const tokenLinesAggregate ="):]
     render = render[:render.index("  const cells =")]
-    script = "\n".join(parts) + "\n" + render + r"""
-const nim={series:{tokens_hourly:[[1000,70,30]],requests_hourly:[[1000,1,0]]}};
-const pg={series:{tokens_hourly:[[1000,130,70]],requests_hourly:[[1000,2,1]]}};
+    script = "\n".join(parts) + "\nfunction aggregateSeries(providers) {\n" + render + r"""
+  return {tokenLinesAggregate, requestLinesAggregate, tokenLegend, requestLegend};
+}
+const nim={id:"nim",short:"NIM",style:PROVIDER_STYLE.nim,metrics:{series:{tokens_hourly:[[1000,70,30]],requests_hourly:[[1000,1,0]]}}};
+const go={id:"opencode-go",short:"Go",style:PROVIDER_STYLE["opencode-go"],metrics:{series:{tokens_hourly:[[1000,80,40]],requests_hourly:[[1000,1,0]]}}};
+const pg={id:"playground",short:"Playground",style:PROVIDER_STYLE.playground,metrics:{series:{tokens_hourly:[[1000,130,70]],requests_hourly:[[1000,2,1]]}}};
+const providers=[nim,go,pg];
+const aggregate = aggregateSeries(providers);
 const expectedTokens=[
   ["NIM 输入",INPUT_COLOR],
   ["NIM 输出",OUTPUT_COLOR],
+  ["Go 输入",GO_INPUT_COLOR],
+  ["Go 输出",GO_OUTPUT_COLOR],
   ["Playground 输入",PG_INPUT_COLOR],
   ["Playground 输出",PG_OUTPUT_COLOR],
 ];
 const expectedRequests=[
   ["NIM 非失败",SUCCESS_COLOR],
   ["NIM 错误",ERR_COLOR],
+  ["Go 非失败",GO_SUCCESS_COLOR],
+  ["Go 错误",GO_ERR_COLOR],
   ["Playground 非失败",PG_SUCCESS_COLOR],
   ["Playground 错误",PG_ERR_COLOR],
 ];
 for (const [lines,expected,legend] of [
-  [tokenLinesAggregate(),expectedTokens,comboLegend(true,true)],
-  [requestLinesAggregate(),expectedRequests,comboLegend(false,true)],
+  [aggregate.tokenLinesAggregate(),expectedTokens,aggregate.tokenLegend],
+  [aggregate.requestLinesAggregate(),expectedRequests,aggregate.requestLegend],
 ]) {
   if (lines.length !== expected.length) throw new Error("wrong series count");
   lines.forEach((line,i) => {
@@ -901,7 +995,7 @@ def test_http_routes(dash) -> None:
             assert ".aggregate-panel.is-charts-only > .table-wrap { display: none; }" in html
             assert 'classList.toggle("is-charts-only", state.openTrends)' in html
             # Model metrics are nested but their chart series are top-level.
-            assert 'nimCells({...(m.metrics || {}), series: m.series}, "model")' in html
+            assert 'nimCells({...(m.metrics || {}), series: m.series}, "model", p.label)' in html
             assert 'pgCells({...(m.metrics || {}), series: m.series}, "model")' in html
             # Single hourly buckets must survive the drawing normalization.
             assert "alwaysVisible: l.alwaysVisible" in html
@@ -961,7 +1055,8 @@ def test_http_routes(dash) -> None:
             assert '已完成请求 / 错误' not in html
             assert '请求 / 错误' in html
             assert '已接收请求 / 其中失败；正在处理另列' in html
-            assert '全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)} · NIM ${fmtInt(nim.requests_window)} / ${fmtInt(nim.errors_window)} · Playground ${fmtInt(pg.requests_window)} / ${fmtInt(pg.errors_window)}' in html
+            assert '全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)}' in html
+            assert 'providers.map(p => ` · ${p.short} ${fmtInt(p.metrics.requests_window)} / ${fmtInt(p.metrics.errors_window)}`)' in html
             assert '<option value="900">' not in html
             assert "fetch(`/api/stats?window=${selectedWindow}`" in html
             assert 'localStorage.setItem("nim.statsWindow"' in html
@@ -989,7 +1084,9 @@ def test_http_routes(dash) -> None:
             assert "drawTtftCombo(cv, lines, c.ttftPoints || [], opts)" in html
             assert "TPS + TTFT 趋势" in html
             assert "TTFT 实测" not in html
-            assert 'color: "#b392f0"' in html and 'color: "#e2c9ff"' in html
+            assert 'ttft: NIM_TTFT_COLOR' in html
+            assert 'ttft: GO_TTFT_COLOR' in html
+            assert 'ttft: PG_TTFT_COLOR' in html
             assert "ttftSamplePoints.length" in html
 
         # detail page carries the same connection info

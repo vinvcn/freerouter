@@ -171,7 +171,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
-            response = await backend.proxy_chat(body, started=started)
+            response = await backend.proxy_chat(
+                body,
+                started=started,
+                session=request.headers.get("x-opencode-session"),
+            )
             if is_stream:
                 if isinstance(response, StreamingResponse):
                     original_stream = response.body_iterator

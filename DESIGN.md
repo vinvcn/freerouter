@@ -8,8 +8,14 @@ Two interchangeable backends:
 
 The OpenAI surface stays identical; only the backend changes.
 
+The unified router adds a third, optional upstream: OpenCode Go. It forwards
+the single registered Chat Completions model with a server-side subscription
+key, a stable `x-opencode-session`, and the same public model-name restoration
+as the NIM pool. It never uses the Playground captcha token broker or payload
+normalization, and it does not fail over to another provider.
+
 Non-goals: multi-tenant service, captcha solving, server-side tool execution,
-production SLA.
+cross-provider failover, production SLA.
 
 ## 1. Component diagram
 

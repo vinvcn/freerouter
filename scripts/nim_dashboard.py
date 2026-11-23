@@ -136,6 +136,9 @@ NIM_MODEL_LABELS = {
     "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
 }
+OPENCODE_GO_MODEL_LABELS = {
+    "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1017",
+}
 PLAYGROUND_MODEL_LABELS = {
     "playground/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
     "playground/z-ai/glm-5-3-flash": "GLM 5.3 Flash Playground",
@@ -750,24 +753,34 @@ def router_poll_loop() -> None:
                     "requests": routing.get("routes_total"),
                     "errors": 0,
                 }, None, source_uptime=metrics.get("uptime_s"))
-                nim = routing.get("nim") or {}
-                for model in nim.get("models") or []:
-                    model_state = (nim.get("models_state") or {}).get(model) or {}
-                    for label, st in (model_state.get("accounts") or {}).items():
-                        record_scope_sample(
-                            f"nim|{model}|{label}", now,
-                            {
-                                "prompt_tokens": st.get("prompt_tokens_total"),
-                                "completion_tokens": st.get("completion_tokens_total"),
-                                "cached_tokens": st.get("cached_tokens_total"),
-                                "requests": st.get("requests_total"),
-                                "errors": st.get("errors_total"),
-                                "ttft_ms_total": st.get("ttft_ms_total"),
-                                "ttft_samples_total": st.get("ttft_samples_total"),
-                            },
-                            int(st.get("inflight") or 0),
-                            source_uptime=metrics.get("uptime_s"),
-                        )
+                api_providers = (
+                    ("nim", routing.get("nim") or {}),
+                    ("opencode-go", routing.get("opencode_go") or {}),
+                )
+                for provider_id, provider in api_providers:
+                    if not provider.get("configured"):
+                        continue
+                    for model in provider.get("models") or []:
+                        model_state = (
+                            provider.get("models_state") or {}
+                        ).get(model) or {}
+                        for label, st in (
+                            model_state.get("accounts") or {}
+                        ).items():
+                            record_scope_sample(
+                                f"{provider_id}|{model}|{label}", now,
+                                {
+                                    "prompt_tokens": st.get("prompt_tokens_total"),
+                                    "completion_tokens": st.get("completion_tokens_total"),
+                                    "cached_tokens": st.get("cached_tokens_total"),
+                                    "requests": st.get("requests_total"),
+                                    "errors": st.get("errors_total"),
+                                    "ttft_ms_total": st.get("ttft_ms_total"),
+                                    "ttft_samples_total": st.get("ttft_samples_total"),
+                                },
+                                int(st.get("inflight") or 0),
+                                source_uptime=metrics.get("uptime_s"),
+                            )
             else:
                 record_scope_sample("playground", now, None, None)
             router_state["routing"] = routing
@@ -1071,6 +1084,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
 
     # -- hierarchy: provider → model → account / node --------------------
     nim_state = (routing or {}).get("nim") or {}
+    go_state = (routing or {}).get("opencode_go") or {}
     models_state = nim_state.get("models_state") or {}
     probes = (routing or {}).get("probes") or {}
 
@@ -1123,6 +1137,47 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     nim_metrics["routes_total"] = nim_state.get("routes_total")
     nim_metrics["sticky_routes"] = nim_state.get("sticky_routes")
 
+    go_models: list[dict] = []
+    go_scopes: list[str] = []
+    go_models_state = go_state.get("models_state") or {}
+    for model in go_state.get("models") or sorted(go_models_state):
+        accounts_state = (
+            go_models_state.get(model) or {}
+        ).get("accounts") or {}
+        leaves = []
+        model_scopes = []
+        for label, st in accounts_state.items():
+            scope = f"opencode-go|{model}|{label}"
+            model_scopes.append(scope)
+            go_scopes.append(scope)
+            leaves.append({
+                "id": label,
+                "kind": "account",
+                "scope": scope,
+                "state": {
+                    "inflight": int(st.get("inflight") or 0),
+                    "routes_total": st.get("routes_total"),
+                    "sticky_routes": st.get("sticky_routes"),
+                    "last_error": st.get("last_error"),
+                    "last_error_age_s": st.get("last_error_age_s"),
+                },
+                **payload([scope]),
+            })
+        go_models.append({
+            "id": model,
+            "label": OPENCODE_GO_MODEL_LABELS.get(model, model),
+            "scope": f"opencode-go|{model}",
+            "account_kind": "credential",
+            "probe": model_probe(model),
+            "probe_metrics": model_probe_metrics(model),
+            **payload(model_scopes),
+            "leaves": leaves,
+        })
+    go_metrics = payload(go_scopes)["metrics"]
+    go_metrics["routes_total"] = go_state.get("routes_total")
+    go_metrics["sticky_routes"] = go_state.get("sticky_routes")
+    api_scopes = nim_scopes + go_scopes
+
     pg_scopes: list[str] = []
     pg_groups: dict[str, list[dict]] = {}
     control_models = {
@@ -1168,11 +1223,11 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     pg_metrics["overflow_routes"] = sum(value for _, value in overflow_series)
     pg_metrics["series"]["overflow"] = overflow_series
 
-    # Global cache mixes the router's Playground counters with the NIM
-    # accounts' own cached tokens (node rows carry cached_tokens = 0, so
+    # Global cache mixes the router's Playground counters with the API
+    # providers' own cached tokens (node rows carry cached_tokens = 0, so
     # they must stay out of the denominator).
-    global_cache_from = nim_scopes + ["playground"]
-    global_scopes = pg_scopes + nim_scopes
+    global_cache_from = api_scopes + ["playground"]
+    global_scopes = pg_scopes + api_scopes
     global_metrics = payload(global_scopes, global_cache_from)["metrics"]
     coverage_scopes = [
         scope for scope in [*global_scopes, *global_cache_from]
@@ -1196,6 +1251,19 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 model["probe_metrics"] for model in nim_models
             ]),
             "models": nim_models,
+        })
+    if go_state.get("configured"):
+        providers.append({
+            "id": "opencode-go",
+            "label": "OpenCode Go",
+            "configured": True,
+            "accounts": go_state.get("accounts") or 0,
+            "account_kind": "credential",
+            "metrics": go_metrics,
+            "probe_metrics": aggregate_probe_metrics([
+                model["probe_metrics"] for model in go_models
+            ]),
+            "models": go_models,
         })
     pg_models = []
     for model, leaves in sorted(pg_groups.items()):
@@ -1241,7 +1309,10 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "active_streams": total_active,
             "instances": len(instances),
             "instances_up": sum(1 for i in instances if i["up"]),
-            "api_accounts": nim_state.get("accounts") or 0,
+            "api_accounts": (
+                (nim_state.get("accounts") or 0)
+                + (go_state.get("accounts") or 0)
+            ),
         },
         "instances": instances,
         "global_tps_history": global_tps_history(instances, now),
@@ -1262,7 +1333,7 @@ PAGE = """
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NIM instances — live TPS</title>
+<title>NIM / OpenCode Go — live TPS</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -1524,7 +1595,7 @@ PAGE = """
 <button class="mobile-nav-open" id="mobile-nav-open" type="button" aria-expanded="false"
         aria-controls="sidebar" aria-label="展开区域导航" title="展开区域导航">☰</button>
 <div class="dashboard-content">
-<header><h1>NIM 自动路由</h1>
+<header><h1>模型自动路由</h1>
   <div class="window-controls">
     <label for="window-selector">统一统计窗口</label>
     <select id="window-selector" aria-label="统一统计窗口">__WINDOW_OPTIONS__</select>
@@ -1551,8 +1622,9 @@ PAGE = """
       <div class="metrics" id="aggregate-cells"></div>
     </div>
   </section>
-  <p class="hint">同一会话尽量走同一节点 / 账号；节点满 2 条转空闲节点；API 账号按最少占用分配并粘连
-    5 分钟；上游错误原样返回，账号与节点之间都不自动转移。</p>
+  <p class="hint">同一会话尽量走同一节点 / 账号；活动节点有空位时优先，满后才唤醒冻结节点；
+    NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
+    上游错误原样返回，Provider、账号与节点之间都不自动转移。</p>
   <div id="providers"></div>
   <div class="api" id="connection-guide">
     <h2>如何连接和使用？</h2>
@@ -1566,8 +1638,9 @@ PAGE = """
       默认模型 <code>__DEFAULT_MODEL__</code> 自动选节点；NIM API 模型
       自动选 API 账号（最少占用 + 会话粘连）；模型名加 <code>@account-N</code>（如
       <code>nim/z-ai/glm-5.3-flash@account-2</code>）固定账号；Playground 模型名加
-      <code>@node</code>（如 <code>__DEFAULT_INSTANCE__</code>）固定节点；未知名称返回
-      <code>model_not_found</code>。</p>
+      <code>@node</code>（如 <code>__DEFAULT_INSTANCE__</code>）固定节点；
+      OpenCode Go 使用 <code>opencode-go/deepseek-v4.1-flash</code>，不提供账号别名；
+      未知名称返回 <code>model_not_found</code>。</p>
   </div>
 </main>
 <footer>每秒自动刷新 · 点击账号行可展开该账号的完整指标 · 点击节点名称查看技术详情</footer>
@@ -1575,12 +1648,27 @@ PAGE = """
 </div>
 <script>
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
+      GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",
+      NIM_TTFT_COLOR = "#b392f0", PG_TTFT_COLOR = "#e2c9ff",
       ERR_COLOR = "#ff5c7a", BLUE = "#58a6ff", CACHE_COLOR = "#a3e635",
       OVERFLOW_COLOR = "#d29922", DEFAULT_WINDOW_S = 300,
       INPUT_COLOR = "#58a6ff", OUTPUT_COLOR = "#bc8cff", SUCCESS_COLOR = "#39d353",
+      GO_INPUT_COLOR = "#e3b341", GO_OUTPUT_COLOR = "#9e6a03",
+      GO_SUCCESS_COLOR = "#d29922", GO_ERR_COLOR = "#ff9f43",
       PG_INPUT_COLOR = "#8b949e", PG_OUTPUT_COLOR = "#6e568f",
       PG_SUCCESS_COLOR = "#8b949e", PG_ERR_COLOR = "#a85d68",
       CUMULATIVE_COLOR = "#f0f6fc";
+const PROVIDER_STYLE = {
+  nim: {color: NIM_COLOR, input: INPUT_COLOR, output: OUTPUT_COLOR,
+        success: SUCCESS_COLOR, error: ERR_COLOR, ttft: NIM_TTFT_COLOR},
+  "opencode-go": {color: GO_COLOR, input: GO_INPUT_COLOR, output: GO_OUTPUT_COLOR,
+                  success: GO_SUCCESS_COLOR, error: GO_ERR_COLOR, ttft: GO_TTFT_COLOR},
+  playground: {color: PG_COLOR, input: PG_INPUT_COLOR, output: PG_OUTPUT_COLOR,
+               success: PG_SUCCESS_COLOR, error: PG_ERR_COLOR, ttft: PG_TTFT_COLOR},
+};
+function providerShort(label) {
+  return label === "NIM API" ? "NIM" : label === "OpenCode Go" ? "Go" : label;
+}
 const fmt = v => v == null ? "–" : Number(v).toFixed(2);
 const fmtInt = v => v == null ? "–" : String(Math.round(v));
 function fmtTtftMs(ms) {
@@ -1968,8 +2056,9 @@ function cellHTML(c) {
     <span class="chart-label">${c.chartLabel || ""}</span>
   </div>`;
 }
-function nimCells(m, level) {
+function nimCells(m, level, providerLabel = "NIM API") {
   const who = level === "account" ? "账号" : level === "model" ? "模型" : "提供者";
+  const short = providerShort(providerLabel);
   const cacheSub = level === "account" ? "本账号缓存输入 / 总输入"
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
@@ -1983,17 +2072,23 @@ function nimCells(m, level) {
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
      points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
-    {label: "满载转移", value: "–", sub: "NIM API 不提供此指标",
+    {label: "满载转移", value: "–", sub: `${short} 不提供此指标`,
      points: [], color: OVERFLOW_COLOR, empty: "不适用", chartType: "line",
      chartLabel: "不适用 · 账号间不自动转移"},
     {label: `Tokens · ${windowLabel()}`, value: fmtTokens(tokSum(m)),
      sub: `输入 ${fmtTokens(m.tokens_window && m.tokens_window.input)} · 输出 ${fmtTokens(m.tokens_window && m.tokens_window.output)}`,
-     lines: tokenLines(m), legend: comboLegend(true),
+     lines: tokenLines(m, `${short} `),
+     legend: legendHTML([[INPUT_COLOR, `${short} 输入`],
+                         [OUTPUT_COLOR, `${short} 输出`],
+                         [CUMULATIVE_COLOR, "累计（右轴）"]]),
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`,
      sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；正在处理另列`,
-     lines: requestLines(m), legend: comboLegend(false),
+     lines: requestLines(m, `${short} `),
+     legend: legendHTML([[SUCCESS_COLOR, `${short} 非失败`],
+                         [ERR_COLOR, `${short} 错误`],
+                         [CUMULATIVE_COLOR, "累计（右轴）"]]),
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
@@ -2086,7 +2181,8 @@ function renderProviderNav(providers) {
     const modelLinks = p.models.map((m, i) =>
       navLink(sectionId("model", m.scope), m.label, i + 1, true)
     ).join("");
-    return `<div>${navLink(sectionId("provider", p.id), p.label, p.id === "nim" ? "N" : "P")}
+    const icon = p.id === "nim" ? "N" : p.id === "opencode-go" ? "G" : "P";
+    return `<div>${navLink(sectionId("provider", p.id), p.label, icon)}
       <div class="model-nav">${modelLinks}</div></div>`;
   }).join("");
 }
@@ -2097,7 +2193,9 @@ function providerHTML(p) {
   const count = p.models.reduce((a, m) => a + m.leaves.length, 0);
   const sub = p.id === "nim"
     ? `${p.models.length} 个模型 · ${p.accounts} 个 API 账号`
-    : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
+    : p.id === "opencode-go"
+      ? `${p.models.length} 个模型 · ${p.accounts} 个 API 凭据`
+      : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
   return `<article class="provider ${collapsed ? "is-collapsed" : ""}" id="${sectionId("provider", p.id)}" data-provider="${p.id}">
     <div class="provider-heading">
       <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
@@ -2118,12 +2216,13 @@ function providerHTML(p) {
 }
 function modelHTML(m) {
   const isNode = m.leaves.length && m.leaves[0].kind === "node";
+  const accountWord = m.account_kind === "credential" ? "凭据" : "账号";
   const metricsOpen = state.openModelMetrics.has(m.scope);
   const accountsCollapsed = state.collapsedAccounts.has(m.scope);
   const hasLeaves = m.leaves.length > 0;
   return `<article class="model-card" id="${sectionId("model", m.scope)}" data-model="${m.scope}">
     <div class="model-header">
-      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : "个账号"}` : "受管模型"}</p></div>
+      <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : `个${accountWord}`}` : "受管模型"}</p></div>
       <div>
         ${hasLeaves ? `<button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
                 data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
@@ -2136,7 +2235,7 @@ function modelHTML(m) {
     <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
       <table class="account-table">
         <thead><tr>
-          <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理 · 实时</th>
+          <th>${isNode ? "节点" : accountWord}</th><th>状态</th><th>正在处理 · 实时</th>
           <th>TPS · <span data-window-label>5min</span></th>
           <th>TPS 检测<br><span class="sub">业务窗口聚合</span></th>
           <th>TTFT<br><span class="sub">业务 · 样本加权</span></th>
@@ -2276,75 +2375,106 @@ function aggRow(name, sub, m, showOverflow) {
     <td class="num">${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}</td>
   </tr>`;
 }
-function cellHeadline(key, g, nim, pg) {
-  if (key === "tps") return `${fmt(g.tps_window)} / ${fmt(nim.tps_window)} / ${fmt(pg.tps_window)}`;
-  if (key === "active") return `${fmtInt(g.inflight)} / ${fmtInt(nim.inflight)} / ${fmtInt(pg.inflight)}`;
-  if (key === "cache") return `${fmtPct(g.cache_rate)} / ${fmtPct(nim.cache_rate)} / ${fmtPct(pg.cache_rate)}`;
+function aggregateProviders(data) {
+  return (data.providers || []).filter(p => p.metrics).map(p => ({
+    ...p,
+    short: providerShort(p.label),
+    style: PROVIDER_STYLE[p.id] || PROVIDER_STYLE.playground,
+  }));
+}
+function cellHeadline(key, g, providers) {
+  const values = providers.map(p => p.metrics || {});
+  if (key === "tps") return [g, ...values].map(m => fmt(m.tps_window)).join(" / ");
+  if (key === "active") return [g, ...values].map(m => fmtInt(m.inflight)).join(" / ");
+  if (key === "cache") return [g, ...values].map(m => fmtPct(m.cache_rate)).join(" / ");
   if (key === "overflow") return `${fmtInt(g.overflow_routes)}（仅 Playground）`;
-  if (key === "tokens") return `${fmtTokens(tokSum(g))} / ${fmtTokens(tokSum(nim))} / ${fmtTokens(tokSum(pg))}`;
-  return `全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)} · NIM ${fmtInt(nim.requests_window)} / ${fmtInt(nim.errors_window)} · Playground ${fmtInt(pg.requests_window)} / ${fmtInt(pg.errors_window)}`;
+  if (key === "tokens") return [g, ...values].map(m => fmtTokens(tokSum(m))).join(" / ");
+  return `全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)}` +
+    providers.map(p => ` · ${p.short} ${fmtInt(p.metrics.requests_window)} / ${fmtInt(p.metrics.errors_window)}`).join("");
 }
 function renderAggregate(data) {
-  const byId = {};
-  for (const p of data.providers || []) byId[p.id] = p;
-  const nim = (byId.nim || {}).metrics || {};
-  const pg = (byId.playground || {}).metrics || {};
+  const providers = aggregateProviders(data);
+  const apiProviders = providers.filter(p => p.id !== "playground");
+  const pg = providers.find(p => p.id === "playground") || {metrics: {}};
   const g = data.metrics || {};
-  const nimModels = (byId.nim || {models: []}).models.length;
-  const nimAccounts = (byId.nim || {accounts: 0}).accounts;
-  const pgModels = (byId.playground || {models: []}).models.length;
+  const providerPath = ["全局", ...providers.map(p => p.short)].join(" / ");
   if (!state.openTrends) {
+    const apiRows = apiProviders.map(p => {
+      const kind = p.account_kind === "credential" ? "凭据" : "账号";
+      return aggRow(p.label, `${p.models.length} 个模型 · ${p.accounts} 个${kind}`,
+        p.metrics, false);
+    }).join("");
     document.getElementById("aggregate-rows").innerHTML =
       aggRow("全局", "所有提供者", g, true) +
-      aggRow("NIM API", `${nimModels} 个模型 · ${nimAccounts} 个账号`, nim, false) +
-      aggRow("Playground", `${pgModels} 个模型 · ${(data.totals || {}).instances || 0} 个节点`, pg, true);
+      apiRows +
+      aggRow("Playground", `${(pg.models || []).length} 个模型 · ${(data.totals || {}).instances || 0} 个节点`,
+        pg.metrics || {}, true);
     return;
   }
-  const legend = legendHTML([[NIM_COLOR, "NIM API"], [PG_COLOR, "Playground"]]);
-  const lines = key => [
-    {name: "NIM API", values: (nim.series || {})[key], color: NIM_COLOR},
-    {name: "Playground", values: (pg.series || {})[key], color: PG_COLOR},
+  const legend = legendHTML(providers.map(p => [p.style.color, p.label]));
+  const lines = key => providers.map(p => ({
+    name: p.label, values: (p.metrics.series || {})[key], color: p.style.color,
+  }));
+  const ttftPoints = [
+    {name: "全局 TTFT", values: (g.series || {}).ttft, color: "#d2a8ff", dash: []},
+    ...providers.map((p, index) => ({
+      name: `${p.short} TTFT`, values: (p.metrics.series || {}).ttft,
+      color: p.style.ttft, dash: index === 0 ? [4, 3] : [2, 3],
+    })),
   ];
-  const tokenLinesAggregate = () => [nim, pg].flatMap((m, i) =>
-    tokenLines(m, `${i === 0 ? "NIM" : "Playground"} `)
-      .map(line => i ? {
-        ...line, alpha: 0.48,
-        color: line.name.endsWith("输入") ? PG_INPUT_COLOR : PG_OUTPUT_COLOR,
-      } : line));
-  const requestLinesAggregate = () => [nim, pg].flatMap((m, i) =>
-    requestLines(m, `${i === 0 ? "NIM" : "Playground"} `)
-      .map(line => i ? {
-        ...line, alpha: 0.48,
-        color: line.name.endsWith("非失败") ? PG_SUCCESS_COLOR : PG_ERR_COLOR,
-      } : line));
+  const tokenLinesAggregate = () => providers.flatMap(p =>
+    tokenLines(p.metrics, `${p.short} `).map((line, index) => ({
+      ...line,
+      alpha: p.id === "playground" ? 0.48 : null,
+      color: index === 0 ? p.style.input : p.style.output,
+    })));
+  const requestLinesAggregate = () => providers.flatMap(p =>
+    requestLines(p.metrics, `${p.short} `).map((line, index) => ({
+      ...line,
+      alpha: p.id === "playground" ? 0.48 : null,
+      color: index === 0 ? p.style.success : p.style.error,
+    })));
+  const tokenLegend = legendHTML([
+    ...providers.flatMap(p => [
+      [p.style.input, `${p.short} 输入`, p.id === "playground" ? 0.48 : null],
+      [p.style.output, `${p.short} 输出`, p.id === "playground" ? 0.48 : null],
+    ]),
+    [CUMULATIVE_COLOR, "累计（右轴）"],
+  ]);
+  const requestLegend = legendHTML([
+    ...providers.flatMap(p => [
+      [p.style.success, `${p.short} 非失败`, p.id === "playground" ? 0.48 : null],
+      [p.style.error, `${p.short} 错误`, p.id === "playground" ? 0.48 : null],
+    ]),
+    [CUMULATIVE_COLOR, "累计（右轴）"],
+  ]);
   const cells = [
-    {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, nim, pg), sub: "全局 / NIM API / Playground",
-     lines: lines("tps"), legend: legendHTML([[NIM_COLOR, "NIM TPS · 左轴"], [PG_COLOR, "Playground TPS · 左轴"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
-     chartType: "ttftCombo",
-     ttftPoints: [
-       {name: "全局 TTFT", values: (g.series || {}).ttft, color: "#d2a8ff", dash: []},
-       {name: "NIM TTFT", values: (nim.series || {}).ttft, color: "#b392f0", dash: [4, 3]},
-       {name: "Playground TTFT", values: (pg.series || {}).ttft, color: "#e2c9ff", dash: [2, 3]},
-     ],
+    {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, providers), sub: providerPath,
+     lines: lines("tps"),
+     legend: legendHTML([
+       ...providers.map(p => [p.style.color, `${p.short} TPS · 左轴`]),
+       ["#d2a8ff", "TTFT · 右轴 ms / s"],
+     ]),
+     chartType: "ttftCombo", ttftPoints,
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
-    {label: "正在处理", value: cellHeadline("active", g, nim, pg), sub: "全局 / NIM API / Playground",
+    {label: "正在处理", value: cellHeadline("active", g, providers), sub: providerPath,
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
-    {label: "缓存命中率", value: cellHeadline("cache", g, nim, pg), sub: "全局按缓存输入量加权",
+    {label: "缓存命中率", value: cellHeadline("cache", g, providers), sub: "全局按缓存输入量加权",
      lines: lines("cache"), legend, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
-    {label: `满载转移 · ${windowLabel()}`, value: cellHeadline("overflow", g, nim, pg), sub: "NIM API 不提供此指标",
+    {label: `满载转移 · ${windowLabel()}`, value: cellHeadline("overflow", g, providers), sub: "仅 Playground 提供此指标",
      lines: [{name: "Playground", values: overflowPoints(g), color: OVERFLOW_COLOR}],
      legend: legendHTML([[OVERFLOW_COLOR, "全局 = Playground"]]),
      currentFmt: fmtInt, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内新增转移次数之和`},
-    {label: `Tokens · ${windowLabel()}`, value: cellHeadline("tokens", g, nim, pg), sub: "全局 / NIM API / Playground",
-     lines: tokenLinesAggregate(), legend: comboLegend(true, true),
+    {label: `Tokens · ${windowLabel()}`, value: cellHeadline("tokens", g, providers), sub: providerPath,
+     lines: tokenLinesAggregate(), legend: tokenLegend,
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
-    {label: `请求 / 错误 · ${windowLabel()}`, value: cellHeadline("requests", g, nim, pg),
+    {label: `请求 / 错误 · ${windowLabel()}`, value: cellHeadline("requests", g, providers),
      sub: "每组：已接收请求 / 其中失败；正在处理另列",
-     lines: requestLinesAggregate(), legend: comboLegend(false, true),
+     lines: requestLinesAggregate(), legend: requestLegend,
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
@@ -2549,7 +2679,7 @@ function leafRow(leaf, isNode) {
 }
 function accountCells(leaf) {
   const m = {...(leaf.metrics || {}), series: leaf.series};
-  const cells = nimCells(m, "account");
+  const cells = nimCells(m, "account", m.provider_label);
   const st = leaf.state || {};
   if (st.routes_total != null) {
     cells[0].sub = `tokens / 秒（${windowLabel()} 平均）· 路由 ${st.routes_total} 次 · 粘连 ${st.sticky_routes || 0}`;
@@ -2606,8 +2736,9 @@ function update(data) {
         // Model objects nest their numbers under .metrics; leaf rows are flat.
         // Models keep headline values under .metrics but chart points under
         // .series. Merge them so the existing cell builders receive both.
-        const cells = p.id === "nim" ? nimCells({...(m.metrics || {}), series: m.series}, "model")
-                                     : pgCells({...(m.metrics || {}), series: m.series}, "model");
+        const cells = p.id !== "playground"
+          ? nimCells({...(m.metrics || {}), series: m.series}, "model", p.label)
+          : pgCells({...(m.metrics || {}), series: m.series}, "model");
         const probe = m.probe_metrics || {series: {}, ttft_samples: 0};
         const probeSeries = probe.series || {};
         cells.splice(1, 0,

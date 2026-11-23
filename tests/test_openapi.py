@@ -82,6 +82,12 @@ def test_chat_endpoint_documents_stream_and_json(spec: dict[str, Any]) -> None:
     assert set(content) == {"application/json", "text/event-stream"}
     stream_schema = content["text/event-stream"]["schema"]
     assert stream_schema["type"] == "string"
+    session = next(
+        param for param in operation["parameters"]
+        if param["name"] == "x-opencode-session"
+    )
+    assert session["in"] == "header"
+    assert session["schema"]["maxLength"] == 200
 
 
 def test_error_responses_cover_the_implemented_codes(spec: dict[str, Any]) -> None:

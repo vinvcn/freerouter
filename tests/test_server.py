@@ -355,7 +355,7 @@ async def test_metrics_counts_stream_when_received_not_when_headers_arrive() -> 
             self.slow_started = asyncio.Event()
             self.slow_release = asyncio.Event()
 
-        async def proxy_chat(self, body, *, started=None):
+        async def proxy_chat(self, body, *, started=None, session=None):
             async def stream():
                 self.slow_started.set()
                 await self.slow_release.wait()
@@ -485,7 +485,7 @@ async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
 class FakeRouterBackend(FakeBackend):
     is_router = True
 
-    async def proxy_chat(self, body, *, started=None):
+    async def proxy_chat(self, body, *, started=None, session=None):
         from starlette.responses import JSONResponse
 
         return JSONResponse(

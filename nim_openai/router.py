@@ -24,6 +24,10 @@ from .errors import OpenAIError
 from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
+from .opencode_go import (
+    OpenCodeGoBackend,
+    load_api_key as load_opencode_go_api_key,
+)
 from .probe import measure_stream, probe_headers
 
 log = logging.getLogger(__name__)
@@ -177,6 +181,11 @@ class RouterBackend:
         self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
         if self.nim_pool.keys:
             log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), keys_file)
+        self.opencode_go = OpenCodeGoBackend(
+            cfg, load_opencode_go_api_key(keys_file)
+        )
+        if self.opencode_go.configured:
+            log.info("OpenCode Go provider: configured from %s", keys_file)
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -527,9 +536,13 @@ class RouterBackend:
         })
         nim = self.nim_pool.snapshot()
         nim_models = sorted(nim.get("models") or []) if nim.get("configured") else []
-        return [("playground", model) for model in playground] + [
-            ("nim", model) for model in nim_models
-        ]
+        go = self.opencode_go.snapshot()
+        go_models = sorted(go.get("models") or []) if go.get("configured") else []
+        return (
+            [("playground", model) for model in playground]
+            + [("nim", model) for model in nim_models]
+            + [("opencode_go", model) for model in go_models]
+        )
 
     def _empty_probe_state(
         self, provider: str, model: str, *, status: str = "unknown"
@@ -586,6 +599,15 @@ class RouterBackend:
                         model,
                         body,
                         session=nonce,
+                        timeout=self.cfg.nim_probe_timeout_s,
+                        max_tokens=self.cfg.nim_probe_max_tokens,
+                    )
+                    target = f"@{account}"
+                elif provider == "opencode_go":
+                    account, result = await self.opencode_go.probe_model(
+                        model,
+                        body,
+                        session=f"ses_probe_{nonce}",
                         timeout=self.cfg.nim_probe_timeout_s,
                         max_tokens=self.cfg.nim_probe_max_tokens,
                     )
@@ -800,6 +822,7 @@ class RouterBackend:
                 for model, samples in self._probe_history.items()
             },
             "nim": self.nim_pool.snapshot(),
+            "opencode_go": self.opencode_go.snapshot(),
         }
 
     async def models(self) -> list[dict[str, Any]]:
@@ -836,6 +859,7 @@ class RouterBackend:
                     "owned_by": entry.get("node", "local"),
                 })
         entries.extend(self.nim_pool.model_entries())
+        entries.extend(self.opencode_go.model_entries())
         return entries
 
     async def health(self) -> dict[str, Any]:
@@ -851,6 +875,7 @@ class RouterBackend:
             "instances": statuses,
             "instance_count": len(statuses),
             "nim": self.nim_pool.health(),
+            "opencode_go": self.opencode_go.health(),
         }
 
     async def refresh(self) -> None:
@@ -871,7 +896,11 @@ class RouterBackend:
             self._last_scan = time.time()
 
     async def proxy_chat(
-        self, body: dict[str, Any], *, started: float | None = None,
+        self,
+        body: dict[str, Any],
+        *,
+        started: float | None = None,
+        session: str | None = None,
     ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
@@ -879,6 +908,11 @@ class RouterBackend:
         if nim_target is not None:
             base, pinned = nim_target
             return await self.nim_pool.forward(body, base, pinned, started=started)
+        go_target = self.opencode_go.resolve(model)
+        if go_target is not None:
+            return await self.opencode_go.forward(
+                body, go_target, started=started, session=session,
+            )
         name, inst = await self._select(body)
         payload = dict(body)
         if "@" in model:
@@ -1002,6 +1036,7 @@ class RouterBackend:
                 pass
             self._probe_task = None
         await self.nim_pool.close()
+        await self.opencode_go.close()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
