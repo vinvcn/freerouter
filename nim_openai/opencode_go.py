@@ -89,6 +89,14 @@ def session_id(value: str | None, body: dict[str, Any]) -> str:
     return f"ses_{session_key(body)}"
 
 
+def _sse_done(event: bytes) -> bool:
+    """Whether one complete SSE event carries the upstream end marker."""
+    for line in event.replace(b"\r\n", b"\n").split(b"\n"):
+        if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
+            return True
+    return False
+
+
 def _complete_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
     """Split complete SSE events from a partial trailing event."""
     events: list[bytes] = []
@@ -295,12 +303,16 @@ class OpenCodeGoBackend:
                 error_text: str | None = None
 
                 def consume(event: bytes) -> bytes:
-                    nonlocal first_token_s, error_text
+                    nonlocal first_token_s, error_text, completed
                     if first_token_s is None and detector.observe(event):
                         first_token_s = time.perf_counter() - started
                     sse_error = self._observe_sse(base, event)
                     if sse_error and error_text is None:
                         error_text = sse_error
+                    if _sse_done(event):
+                        # Clients stop reading after [DONE]; mark the upstream
+                        # complete before GeneratorExit can skip the loop tail.
+                        completed = True
                     return self._restore_stream_model(event, public_model)
 
                 try:

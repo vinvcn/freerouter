@@ -291,6 +291,38 @@ async def test_stream_records_usage_and_ttft_and_derives_stable_session(
 
 
 @pytest.mark.asyncio
+async def test_stream_records_ttft_when_client_stops_after_done(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await backend.proxy_chat(
+        {
+            "model": GO_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        },
+        session="ses_client_done",
+    )
+    iterator = response.body_iterator
+    async for chunk in iterator:
+        if b"data: [DONE]" in chunk:
+            break
+    await iterator.aclose()
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.requests == 1 and leaf.errors == 0 and leaf.inflight == 0
+    assert leaf.ttft_samples == 1
+    assert leaf.ttft_ms_total >= 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status,message", [
     (401, "invalid key"),
