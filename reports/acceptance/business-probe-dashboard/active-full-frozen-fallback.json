@@ -1,0 +1,192 @@
+{
+  "result": "PASS",
+  "run_id": "active-fallback-1795424586",
+  "max_new_requests": 5,
+  "new_requests_sent": 5,
+  "active_full_observed": {
+    "nodes": {
+      "kimi-k3.1-pro-malaysia01": {
+        "up": true,
+        "state": "active",
+        "keeper": true,
+        "router_inflight": 2
+      },
+      "kimi-k3.1-pro-ph01": {
+        "up": true,
+        "state": "active",
+        "keeper": false,
+        "router_inflight": 2
+      },
+      "kimi-k3.1-pro-thailand01": {
+        "up": true,
+        "state": "active",
+        "keeper": false,
+        "router_inflight": 2
+      },
+      "kimi-k3.1-pro-vietnam01": {
+        "up": true,
+        "state": "frozen",
+        "keeper": false,
+        "router_inflight": 0
+      }
+    },
+    "active": [
+      "kimi-k3.1-pro-malaysia01",
+      "kimi-k3.1-pro-ph01",
+      "kimi-k3.1-pro-thailand01"
+    ],
+    "frozen": [
+      "kimi-k3.1-pro-vietnam01"
+    ],
+    "wake": {
+      "ts": 1795424592.2064545,
+      "nodes": {
+        "kimi-k3.1-pro-malaysia01": {
+          "up": true,
+          "state": "active",
+          "keeper": true,
+          "router_inflight": 2
+        },
+        "kimi-k3.1-pro-ph01": {
+          "up": true,
+          "state": "active",
+          "keeper": false,
+          "router_inflight": 2
+        },
+        "kimi-k3.1-pro-thailand01": {
+          "up": true,
+          "state": "active",
+          "keeper": false,
+          "router_inflight": 2
+        },
+        "kimi-k3.1-pro-vietnam01": {
+          "up": true,
+          "state": "active",
+          "keeper": false,
+          "router_inflight": 1
+        }
+      }
+    }
+  },
+  "frozen_target": "kimi-k3.1-pro-vietnam01",
+  "fallback_request_index": 4,
+  "refreeze_observed": {
+    "ts": 1795425016.4180079,
+    "target": "kimi-k3.1-pro-vietnam01",
+    "nodes": {
+      "kimi-k3.1-pro-malaysia01": {
+        "up": true,
+        "state": "active",
+        "keeper": true,
+        "router_inflight": 0
+      },
+      "kimi-k3.1-pro-ph01": {
+        "up": true,
+        "state": "active",
+        "keeper": false,
+        "router_inflight": 1
+      },
+      "kimi-k3.1-pro-thailand01": {
+        "up": true,
+        "state": "active",
+        "keeper": false,
+        "router_inflight": 0
+      },
+      "kimi-k3.1-pro-vietnam01": {
+        "up": true,
+        "state": "frozen",
+        "keeper": false,
+        "router_inflight": 0
+      }
+    }
+  },
+  "responses": [
+    {
+      "index": 0,
+      "started": 1795424586.1328351,
+      "ok": true,
+      "events": 30,
+      "text": "data: {\"id\":\"chatcmpl-0abd600c-a278-4d70-865d-99c70358c51b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1795424607,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-0abd600c-a278-4d70-865d-99c70358c51b\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond ",
+      "http_status": 200,
+      "elapsed_s": 58.454
+    },
+    {
+      "index": 1,
+      "started": 1795424587.1443005,
+      "ok": true,
+      "events": 30,
+      "text": "data: {\"id\":\"chatcmpl-171f3de6-456e-4d27-a025-f2be907425ec\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1795424607,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-171f3de6-456e-4d27-a025-f2be907425ec\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond ",
+      "http_status": 200,
+      "elapsed_s": 46.754
+    },
+    {
+      "index": 2,
+      "started": 1795424588.1585274,
+      "ok": true,
+      "events": 30,
+      "text": "data: {\"id\":\"chatcmpl-9b368db7-0afb-4296-95f9-f3426b24c7fb\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1795424619,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-9b368db7-0afb-4296-95f9-f3426b24c7fb\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond ",
+      "http_status": 200,
+      "elapsed_s": 55.113
+    },
+    {
+      "index": 3,
+      "started": 1795424589.1693373,
+      "ok": true,
+      "events": 30,
+      "text": "data: {\"id\":\"chatcmpl-586a825d-c4be-4fc4-b810-74bbbd8b5216\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1795424618,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-586a825d-c4be-4fc4-b810-74bbbd8b5216\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond ",
+      "http_status": 200,
+      "elapsed_s": 81.853
+    },
+    {
+      "index": 4,
+      "started": 1795424591.193739,
+      "ok": true,
+      "events": 30,
+      "text": "data: {\"id\":\"chatcmpl-46ef1de3-3ff7-4be1-a12d-e5b99b4a5a28\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1795424664,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-46ef1de3-3ff7-4be1-a12d-e5b99b4a5a28\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond ",
+      "http_status": 200,
+      "elapsed_s": 122.215
+    }
+  ],
+  "final_nodes": {
+    "kimi-k3.1-pro-malaysia01": {
+      "up": true,
+      "state": "active",
+      "keeper": true,
+      "router_inflight": 0
+    },
+    "kimi-k3.1-pro-ph01": {
+      "up": true,
+      "state": "active",
+      "keeper": false,
+      "router_inflight": 1
+    },
+    "kimi-k3.1-pro-thailand01": {
+      "up": true,
+      "state": "active",
+      "keeper": false,
+      "router_inflight": 0
+    },
+    "kimi-k3.1-pro-vietnam01": {
+      "up": true,
+      "state": "frozen",
+      "keeper": false,
+      "router_inflight": 0
+    }
+  },
+  "final_inflight": {
+    "kimi-k3.1-pro-malaysia01": 0,
+    "kimi-k3.1-pro-ph01": 1,
+    "kimi-k3.1-pro-thailand01": 0,
+    "kimi-k3.1-pro-vietnam01": 0,
+    "malaysia01__step-5-preview": 0,
+    "ph01__step-5-preview": 0,
+    "thailand01__step-5-preview": 0,
+    "vietnam01__step-5-preview": 0
+  },
+  "criteria": [
+    "At least two consecutive snapshots show all healthy active nodes at 2 in-flight requests.",
+    "One fresh automatic request wakes at most one frozen node.",
+    "The awakened target completes its business request without forced cancellation.",
+    "The non-keeper target returns to frozen after the unchanged 300-second idle threshold."
+  ]
+}

@@ -41,6 +41,7 @@ def fake_entry(name: str = "alpha", *, up: bool = True) -> dict:
             "proxy": "http://127.0.0.1:17897",
             "node": "PH-01",
             "label": f"{name} | PH01 | port 8000",
+            "freeze_enabled": True,
         },
         "metrics": {
             "ok": True,
@@ -74,6 +75,15 @@ def fake_entry(name: str = "alpha", *, up: bool = True) -> dict:
             "widget_id": "W1",
             "proxy": "http://127.0.0.1:17897",
             "page": {"url": "https://build.nvidia.com/x/playground", "hcaptcha": "object", "widget": True},
+            "idle_freezer": {
+                "enabled": True,
+                "state": "frozen",
+                "is_keeper": False,
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "heartbeat_age_s": 2.5,
+                "takeovers": 1,
+                "last_transition_age_s": 14.0,
+            },
         },
         "history": [[now, 2.0, 2.5, 2.4, 1], [now + 1, 3.0, 2.6, 2.4, 0]],
         "up": up,
@@ -91,7 +101,8 @@ def dash(monkeypatch, tmp_path):
         tmp_path,
         "alpha",
         'NIM_INSTANCE=alpha\nNIM_PORT=8000\nNIM_PH_PROXY=http://127.0.0.1:17897\n'
-        'NIM_NODE_LABEL="PH-01"\nNIM_TAB_LABEL="alpha | PH01 | port 8000"\n',
+        'NIM_NODE_LABEL="PH-01"\nNIM_TAB_LABEL="alpha | PH01 | port 8000"\n'
+        "NIM_FREEZE_IDLE=1\n",
     )
     seed_instance(
         mod,
@@ -139,7 +150,21 @@ def test_discover_reads_instance_envs(dash) -> None:
     assert by_name["alpha"]["port"] == "8000"
     assert by_name["alpha"]["node"] == "PH-01"
     assert by_name["alpha"]["label"] == "alpha | PH01 | port 8000"
+    assert by_name["alpha"]["freeze_enabled"] is True
     assert by_name["beta"]["node"] == "?"  # env omits NIM_NODE_LABEL
+    # Freezing is enabled by default when the env does not opt out.
+    assert by_name["beta"]["freeze_enabled"] is True
+
+
+def test_discover_honors_explicit_freeze_opt_out(dash) -> None:
+    instance = pathlib.Path(dash.INSTANCES_DIR) / "gamma"
+    instance.mkdir()
+    (instance / "env").write_text(
+        "NIM_INSTANCE=gamma\nNIM_PORT=8002\nNIM_FREEZE_IDLE=0\n",
+        encoding="utf-8",
+    )
+    by_name = {item["name"]: item for item in dash.discover()}
+    assert by_name["gamma"]["freeze_enabled"] is False
 
 
 def test_api_instance_found_and_missing(dash) -> None:
@@ -459,13 +484,81 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     assert glm["metrics"]["ttft_ms"] == 650
     assert sum(p[2] for p in glm["series"]["ttft"]) == 4
     pg = providers["playground"]
-    assert pg["models"][0]["leaves"][0]["id"] == "alpha"
+    alpha = pg["models"][0]["leaves"][0]
+    assert alpha["id"] == "alpha"
+    assert alpha["config"]["freeze_enabled"] is True
+    assert alpha["idle_freezer"]["state"] == "frozen"
     assert pg["models"][0]["probe"]["status"] == "unhealthy"
     assert pg["models"][0]["probe"]["error"] == "rate limited"
     assert abs(pg["metrics"]["cache_rate"] - 0.5) < 0.01  # 2 cached / 4 prompt
     assert stats["metrics"]["overflow_routes"] == 0  # baseline is not a delta
     assert stats["totals"]["api_accounts"] == 2
     assert "nim" in stats["router"]
+
+
+def test_probe_metrics_hierarchy_is_separate_from_business(dash, monkeypatch) -> None:
+    now = 2_000_000.0
+    monkeypatch.setattr(dash.time, "time", lambda: now)
+    dash.state["alpha"] = fake_entry("alpha")
+    step = dash.chart_bucket_s(300)
+    origin = dash._bucket_origin(now, 300, step)
+    dash.router_state["routing"] = {
+        "probe_history": {
+            "nim/z-ai/glm-5.3-flash": [
+                {"checked_ts": origin + 2, "tps": 10, "ttft_ms": 100},
+                {"checked_ts": origin + 3, "tps": 20, "ttft_ms": 300},
+            ],
+            "playground/moonshotai/kimi-k3.1-pro": [
+                {"checked_ts": origin + 2, "tps": 40, "ttft_ms": 900},
+            ],
+        },
+        "nim": {
+            "configured": True, "accounts": 0,
+            "models": ["nim/z-ai/glm-5.3-flash"], "models_state": {},
+        },
+    }
+    stats = dash.api_stats(300)
+    providers = {provider["id"]: provider for provider in stats["providers"]}
+    nim = providers["nim"]["models"][0]["probe_metrics"]
+    playground = providers["playground"]["models"][0]["probe_metrics"]
+    assert nim["tps_window"] == 15
+    assert nim["ttft_ms"] == 200 and nim["ttft_samples"] == 2
+    assert playground["tps_window"] == 40
+    assert playground["ttft_ms"] == 900 and playground["ttft_samples"] == 1
+    assert providers["nim"]["probe_metrics"] == nim
+    assert providers["playground"]["probe_metrics"] == playground
+    # Provider aggregation averages same-bucket TPS, then the global layer
+    # repeats that operation over providers. TTFT remains sample-weighted.
+    assert stats["probe_metrics"]["tps_window"] == 27.5
+    assert stats["probe_metrics"]["ttft_ms"] == pytest.approx(1300 / 3)
+    assert stats["probe_metrics"]["ttft_samples"] == 3
+    assert stats["probe_metrics"]["series"]["tps"] == [[origin, 27.5]]
+    assert stats["probe_metrics"]["series"]["ttft"] == [
+        [origin, pytest.approx(1300 / 3), 3]
+    ]
+    # Probe data never creates or changes business history.
+    assert stats["metrics"]["tps_window"] is None
+    assert stats["metrics"]["ttft_ms"] is None
+    assert stats["metrics"]["series"]["tps"] == []
+    assert stats["metrics"]["series"]["ttft"] == []
+
+
+def test_probe_window_filters_missing_and_out_of_range_samples(dash) -> None:
+    now = 2_000_000.0
+    samples = [
+        {"checked_ts": now - 301, "tps": 999, "ttft_ms": 999},
+        {"checked_ts": now + 1, "tps": 999, "ttft_ms": 999},
+        {"checked_ts": now - 10, "tps": None, "ttft_ms": None},
+        {"checked_ts": now - 9, "tps": float("nan"), "ttft_ms": "bad"},
+        {"checked_ts": now - 8, "tps": 0, "ttft_ms": 0},
+    ]
+    metrics = dash.probe_window(samples, now, 300)
+    assert metrics["tps_window"] == 0
+    assert metrics["ttft_ms"] == 0 and metrics["ttft_samples"] == 1
+    assert dash.probe_window([], now, 300) == {
+        "tps_window": None, "ttft_ms": None, "ttft_samples": 0,
+        "series": {"tps": [], "ttft": []},
+    }
 
 
 def test_window_options_and_empty_window(dash) -> None:
@@ -819,7 +912,7 @@ def test_http_routes(dash) -> None:
             assert html.count("showChartTooltip(canvas, event,") == 6
             assert 'canvas.onmouseleave = () => hideChartTooltip(canvas)' in html
             assert 'role", "tooltip"' in html
-            assert 'drawSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps)' in html
+            assert 'drawTtftSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps, (m.series || {}).ttft, metrics)' in html
             assert "const next = base + part.value" in html
             assert "Math.max(0, r[1] - r[2])" in html
             assert "堆叠柱状图" in html
@@ -879,6 +972,15 @@ def test_http_routes(dash) -> None:
             assert "TPS 检测" in html and "TTFT" in html
             assert "自动路由" in html
             assert "probeRowHTML" in html and "updateProbeRow" in html
+            assert "nodeIdlePresentation" in html and "nodeStatusHTML" in html
+            assert "已冻结" in html and "冻结未启用" in html
+            assert "冻结功能已停用" in html and "状态未上报" in html
+            assert 'class="idle-state ${idle.kind}"' in html
+            # Stage timings remain in the raw API, not the dashboard table.
+            assert "probeTimingText" not in html and "probe-timings" not in html
+            assert "自动路由业务请求聚合" in html and "不含 probe" in html
+            assert "业务窗口聚合" in html and "业务 · 样本加权" in html
+            assert "Do not leave expanded legends visible until the next polling tick." in html
             assert "__TTFT_CHARTS__" not in html
             assert 'chartType: "ttftCombo"' in html
             assert 'data-right-axis", "TTFT ms / s"' in html
@@ -1014,6 +1116,128 @@ def test_lifecycle_controls_are_rendered_and_forwarded(dash, monkeypatch) -> Non
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_node_idle_status_presentation(dash) -> None:
+    page = dash.PAGE
+    begin = page.index("function nodeIdlePresentation(")
+    end = page.index("function nodeStatusHTML(", begin)
+    script = page[begin:end] + r"""
+const cases = [
+  [{idle_freezer: {state: "frozen"}}, "frozen", "已冻结"],
+  [{idle_freezer: {state: "active", is_keeper: true}}, "keeper", "活动 · keeper"],
+  [{idle_freezer: {state: "active"}}, "active", "活动"],
+  [{idle_freezer: {state: "disabled"}}, "off", "冻结功能已停用"],
+  [{config: {freeze_enabled: true}}, "unknown", "状态未上报"],
+  [{config: {freeze_enabled: false}}, "off", "冻结未启用"],
+];
+for (const [leaf, kind, label] of cases) {
+  const actual = nodeIdlePresentation(leaf);
+  if (actual.kind !== kind || actual.label !== label) {
+    throw new Error(`${JSON.stringify(leaf)}: ${JSON.stringify(actual)}`);
+  }
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_global_probe_chart_has_only_global_series(dash) -> None:
+    page = dash.PAGE
+    parts = []
+    for start, end in (
+        ("const GLOBAL_COLOR =", "function fmtTokens("),
+        ("function legendHTML(", "\nfunction cellHTML("),
+        ("function windowLabel(", "\nfunction windowSeconds("),
+        ("function trendLabel(", "\nfunction formatCoverage("),
+        ("function aggRow(", "\nfunction cellHeadline("),
+        ("function cellHeadline(", "\nfunction renderAggregate("),
+        ("function renderAggregate(", "\nfunction fillProviderSummary("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    script = "\n".join(parts) + r"""
+const DATA={window:{label:"5min",seconds:300,bucket_s:4}};
+const state={openTrends:true};
+const document={getElementById() { return {innerHTML:""}; }};
+function fmtTokens(n) { return String(n); }
+function tokSum(m) { return (m.tokens_window || {}).input + (m.tokens_window || {}).output; }
+function overflowPoints() { return []; }
+function tokenLines() { return []; }
+function requestLines() { return []; }
+function comboLegend() { return ""; }
+let captured;
+function drawCells(_root, cells) { captured=cells; }
+const business={series:{},tokens_window:{input:0,output:0}};
+const data={
+  metrics:business,
+  probe_metrics:{tps_window:12,ttft_ms:340,series:{tps:[[1000,12]],ttft:[[1000,340,2]]}},
+  providers:[
+    {id:"nim",metrics:business,models:[],accounts:0},
+    {id:"playground",metrics:business,models:[]},
+  ],
+  totals:{instances:0},
+};
+renderAggregate(data);
+const probe=captured[1];
+if (probe.lines.length !== 1 || probe.lines[0].name !== "全局检测 TPS") {
+  throw new Error(`wrong TPS series: ${JSON.stringify(probe.lines)}`);
+}
+if (probe.ttftPoints.length !== 1 || probe.ttftPoints[0].name !== "全局检测 TTFT") {
+  throw new Error(`wrong TTFT series: ${JSON.stringify(probe.ttftPoints)}`);
+}
+if (JSON.stringify(probe).includes("NIM 检测") || JSON.stringify(probe).includes("Playground 检测")) {
+  throw new Error("provider probe series leaked into the global chart");
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_node_rows_use_business_windows_not_probe_samples(dash) -> None:
+    page = dash.PAGE
+    parts = []
+    for start, end in (
+        ("const fmt =", "function successRate("),
+        ("const tokSum =", "const inputPoints ="),
+        ("function legendHTML(", "\nfunction cellHTML("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    begin = page.index("const ROW_COL =")
+    end = page.index("function leafRow(", begin)
+    script = "\n".join(parts) + page[begin:end] + r"""
+function drawTtftSpark() {}
+const metrics={tps_window:8.5,ttft_ms:1250,inflight:1,requests_window:2,
+  errors_window:0,tokens_window:{input:30,output:20}};
+const model={scope:"playground|model",metrics,series:{tps:[[1,8.5]],ttft:[[1,1250,1]]},
+  probe:{target:"@secret-node",status:"unhealthy",error:"probe must not leak",
+    timings:{wake_ms:12,captcha_ms:34}}};
+const html=probeRowHTML(model);
+if (!html.includes("自动路由业务请求聚合") || !html.includes("不含 probe")) {
+  throw new Error(`missing business-row semantics: ${html}`);
+}
+if (!html.includes("8.50") || !html.includes("1.25 s")) {
+  throw new Error(`business TPS/TTFT missing: ${html}`);
+}
+for (const forbidden of ["@secret-node", "probe must not leak", "唤醒", "CAPTCHA"]) {
+  if (html.includes(forbidden)) throw new Error(`probe data leaked: ${forbidden}`);
+}
+const leaf={id:"node-a",kind:"node",scope:"playground|model|node-a",up:true,
+  config:{},active_cap:2,metrics,series:model.series};
+const cells=rowCellsHTML(leaf,true);
+if (!cells.includes('class="probe-tps">8.50</td>') ||
+    !cells.includes('class="probe-ttft">1.25 s</td>')) {
+  throw new Error(`real node lacks its business TPS/TTFT: ${cells}`);
+}
+const empty=rowCellsHTML({...leaf,metrics:{}},true);
+if (!empty.includes('class="probe-tps">–</td>') ||
+    !empty.includes('class="probe-ttft">–</td>')) {
+  throw new Error(`missing samples must stay blank: ${empty}`);
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")

@@ -1,0 +1,67 @@
+{
+  "result": "PASS",
+  "elapsed_s": 28.414,
+  "response_id": "chatcmpl-229332d5-c1d2-4c19-9506-665d998a8bb8",
+  "finish_reason": "length",
+  "usage": {
+    "prompt_tokens": 91,
+    "completion_tokens": 8,
+    "total_tokens": 99,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 8
+    }
+  },
+  "before": {
+    "kimi-k3.1-pro-malaysia01": {
+      "state": "active",
+      "inflight": 1
+    },
+    "kimi-k3.1-pro-ph01": {
+      "state": "active",
+      "inflight": 0
+    },
+    "kimi-k3.1-pro-thailand01": {
+      "state": "active",
+      "inflight": 1
+    },
+    "kimi-k3.1-pro-vietnam01": {
+      "state": "frozen",
+      "inflight": 0
+    }
+  },
+  "after": {
+    "kimi-k3.1-pro-malaysia01": {
+      "state": "active",
+      "inflight": 0
+    },
+    "kimi-k3.1-pro-ph01": {
+      "state": "active",
+      "inflight": 0
+    },
+    "kimi-k3.1-pro-thailand01": {
+      "state": "active",
+      "inflight": 1
+    },
+    "kimi-k3.1-pro-vietnam01": {
+      "state": "frozen",
+      "inflight": 0
+    }
+  },
+  "transitions": {
+    "kimi-k3.1-pro-malaysia01": {
+      "before": {
+        "state": "active",
+        "inflight": 1
+      },
+      "after": {
+        "state": "active",
+        "inflight": 0
+      }
+    }
+  },
+  "newly_active_frozen_nodes": [],
+  "note": "One fresh automatic business request; at most one frozen node may wake."
+}

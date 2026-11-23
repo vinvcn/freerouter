@@ -14,6 +14,7 @@ wrapper traffic and can run while the web dashboard remains in systemd.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -621,6 +622,111 @@ def scope_window(
     }
 
 
+def _probe_number(value) -> float | None:
+    """Accept only finite measurements; a missing field never becomes zero."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def aggregate_probe_metrics(metrics: list[dict]) -> dict:
+    """Average child TPS per bucket; weight TTFT by its actual sample count.
+
+    This is deliberately hierarchical: providers consume model aggregates and
+    the global view consumes provider aggregates, matching the approved UI.
+    """
+    tps_slots: dict[float, list[float]] = {}
+    ttft_slots: dict[float, list[float]] = {}
+    ttft_ms_total = 0.0
+    ttft_samples = 0
+    for item in metrics:
+        series = item.get("series") or {}
+        for row in series.get("tps") or ():
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            ts, value = _probe_number(row[0]), _probe_number(row[1])
+            if ts is not None and value is not None:
+                tps_slots.setdefault(ts, []).append(value)
+        for row in series.get("ttft") or ():
+            if not isinstance(row, (list, tuple)) or len(row) < 3:
+                continue
+            ts, ms, count = (
+                _probe_number(row[0]), _probe_number(row[1]), _probe_number(row[2])
+            )
+            if ts is None or ms is None or count is None or count <= 0:
+                continue
+            samples = int(count)
+            cell = ttft_slots.setdefault(ts, [0.0, 0])
+            cell[0] += ms * samples
+            cell[1] += samples
+            ttft_ms_total += ms * samples
+            ttft_samples += samples
+    tps_series = [
+        [ts, round(sum(values) / len(values), 3)]
+        for ts, values in sorted(tps_slots.items())
+    ]
+    return {
+        # The headline is the mean of the same bucket rates shown in the chart.
+        "tps_window": (
+            round(sum(row[1] for row in tps_series) / len(tps_series), 3)
+            if tps_series else None
+        ),
+        "ttft_ms": round(ttft_ms_total / ttft_samples, 3) if ttft_samples else None,
+        "ttft_samples": ttft_samples,
+        "series": {
+            "tps": tps_series,
+            "ttft": [
+                [ts, round(cell[0] / cell[1], 3), cell[1]]
+                for ts, cell in sorted(ttft_slots.items()) if cell[1] > 0
+            ],
+        },
+    }
+
+
+def probe_window(samples, now: float, window: float = DEFAULT_WINDOW_S) -> dict:
+    """Window valid discrete probe samples without touching business history."""
+    if isinstance(samples, dict):
+        samples = samples.get(samples.get("model")) or ()
+    cut = now - window
+    step = chart_bucket_s(window)
+    origin = _bucket_origin(now, window, step)
+    tps_slots: dict[float, list[float]] = {}
+    ttft_slots: dict[float, list[float]] = {}
+    for sample in samples or ():
+        if not isinstance(sample, dict):
+            continue
+        ts = _probe_number(sample.get("checked_ts"))
+        if ts is None or ts < cut or ts > now:
+            continue
+        bucket = origin + int((ts - origin) // step) * step
+        tps = _probe_number(sample.get("tps"))
+        if tps is not None:
+            tps_slots.setdefault(bucket, []).append(tps)
+        ms = _probe_number(sample.get("ttft_ms"))
+        if ms is not None:
+            cell = ttft_slots.setdefault(bucket, [0.0, 0])
+            cell[0] += ms
+            cell[1] += 1
+    # Each probe is one endpoint measurement: equal-weight probes in a bucket,
+    # and weight TTFT only by valid TTFT samples, never by token volume.
+    return aggregate_probe_metrics([{
+        "series": {
+            "tps": [
+                [ts, round(sum(values) / len(values), 3)]
+                for ts, values in sorted(tps_slots.items())
+            ],
+            "ttft": [
+                [ts, round(cell[0] / cell[1], 3), cell[1]]
+                for ts, cell in sorted(ttft_slots.items()) if cell[1] > 0
+            ],
+        },
+    }])
+
+
 def router_poll_loop() -> None:
     """Poll only /metrics: never wake a Playground tab for the dashboard."""
     url = f"http://127.0.0.1:{ROUTER_PORT}/metrics"
@@ -733,6 +839,8 @@ def discover() -> list[dict[str, str]]:
                 "node": env.get("NIM_NODE_LABEL", "?"),
                 "label": env.get("NIM_TAB_LABEL", name),
                 "model": public_model,
+                "freeze_enabled": env.get("NIM_FREEZE_IDLE", "1").lower()
+                not in {"0", "false", "no", "off"},
             }
         )
     return found
@@ -928,6 +1036,14 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 for scope, rows in _scope_ttft_minutes.items()
             },
         )
+        # Probe events are independent samples, not business counter rows.
+        # Snapshot them separately so the existing seven-part history contract
+        # and all business aggregations remain unchanged.
+        probe_history = {
+            model: tuple(samples)
+            for model, samples in ((routing or {}).get("probe_history") or {}).items()
+            if isinstance(samples, (list, tuple))
+        }
     total_tps_10s = 0.0
     total_tps_60s = 0.0
     total_active = 0
@@ -968,6 +1084,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "error": None,
         }
 
+    def model_probe_metrics(model: str) -> dict:
+        return probe_window(probe_history.get(model) or (), now, window)
+
     nim_models: list[dict] = []
     nim_scopes: list[str] = []
     for model in nim_state.get("models") or sorted(models_state):
@@ -996,6 +1115,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "label": NIM_MODEL_LABELS.get(model, model),
             "scope": f"nim|{model}",
             "probe": model_probe(model),
+            "probe_metrics": model_probe_metrics(model),
             **payload(model_scopes),
             "leaves": leaves,
         })
@@ -1025,7 +1145,11 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 "port": inst["config"].get("port"),
                 "proxy": inst["config"].get("proxy"),
                 "model": model,
+                "freeze_enabled": bool(
+                    inst["config"].get("freeze_enabled", False)
+                ),
             },
+            "idle_freezer": (inst["health"] or {}).get("idle_freezer"),
             "windows": m.get("windows") or {},
             "active_cap": 2,
             "history": inst["history"],
@@ -1068,6 +1192,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "configured": True,
             "accounts": nim_state.get("accounts") or 0,
             "metrics": nim_metrics,
+            "probe_metrics": aggregate_probe_metrics([
+                model["probe_metrics"] for model in nim_models
+            ]),
             "models": nim_models,
         })
     pg_models = []
@@ -1082,6 +1209,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             ),
             "scope": f"playground|{model}",
             "probe": model_probe(model),
+            "probe_metrics": model_probe_metrics(model),
             **payload(scopes, ["playground"]),
             "leaves": leaves,
             "control": control_model,
@@ -1090,8 +1218,14 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         "id": "playground",
         "label": "Playground",
         "metrics": pg_metrics,
+        "probe_metrics": aggregate_probe_metrics([
+            model["probe_metrics"] for model in pg_models
+        ]),
         "models": pg_models,
     })
+    global_probe_metrics = aggregate_probe_metrics([
+        provider["probe_metrics"] for provider in providers
+    ])
 
     result = {
         "ok": True,
@@ -1116,6 +1250,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         # Keep legacy live views bounded; window trends use the compact series.
         "router_history": list(overflow_history)[-HISTORY_LEN:],
         "metrics": global_metrics,
+        "probe_metrics": global_probe_metrics,
         "providers": providers,
     }
     return result
@@ -1308,6 +1443,10 @@ PAGE = """
          margin-right: 8px; background: #484f58; }
   .dot.ok { background: #3fb950; }
   .dot.down { background: #f85149; }
+  .idle-state { font-weight: 600; white-space: nowrap; }
+  .idle-state.frozen { color: #79c0ff; }
+  .idle-state.active, .idle-state.keeper { color: #3fb950; }
+  .idle-state.off, .idle-state.unknown { color: #8b949e; }
   .tps { color: #58a6ff; font-weight: 700; }
   .err { color: #f85149; font-size: 12px; max-width: 220px; overflow: hidden;
          text-overflow: ellipsis; white-space: nowrap; }
@@ -1967,6 +2106,7 @@ function providerHTML(p) {
         <span>正在处理 · 实时<strong data-ps="active">–</strong></span>
         <span>Tokens · <span data-window-label>5min</span><strong data-ps="tokens">–</strong></span>
         <span>请求 / 错误 · <span data-window-label>5min</span><strong data-ps="reqs">–</strong></span>
+        <span class="probe-summary">检测 TPS / TTFT · <span data-window-label>5min</span><strong data-ps="probe-tps">–</strong><span class="sub"> / </span><strong data-ps="probe-ttft">–</strong></span>
       </div>
       <div class="provider-actions">
         <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
@@ -1998,8 +2138,8 @@ function modelHTML(m) {
         <thead><tr>
           <th>${isNode ? "节点" : "账号"}</th><th>状态</th><th>正在处理 · 实时</th>
           <th>TPS · <span data-window-label>5min</span></th>
-          <th>TPS 检测<br><span class="sub">上次采样</span></th>
-          <th>TTFT<br><span class="sub">ms / s</span></th>
+          <th>TPS 检测<br><span class="sub">业务窗口聚合</span></th>
+          <th>TTFT<br><span class="sub">业务 · 样本加权</span></th>
           <th>请求 · <span data-window-label>5min</span></th><th>错误 · <span data-window-label>5min</span></th>
           <th>Tokens · <span data-window-label>5min</span>（输入/输出）</th><th>TPS + TTFT 趋势 · <span data-window-label>5min</span><br><span class="sub">左 tokens/s · 右 ms / s</span></th><th>最近错误</th>
         </tr></thead>
@@ -2208,6 +2348,16 @@ function renderAggregate(data) {
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
+  const probe = data.probe_metrics || {series: {}};
+  const probeSeries = probe.series || {};
+  cells.splice(1, 0,
+    {label: `检测 TPS + TTFT · ${windowLabel()}`, value: fmt(probe.tps_window),
+      sub: `全局 = 各 Provider 聚合 · 检测 TTFT ${fmtTtftMs(probe.ttft_ms)}`,
+      lines: [{name: "全局检测 TPS", values: probeSeries.tps, color: BLUE}],
+      ttftPoints: [{name: "全局检测 TTFT", values: probeSeries.ttft, color: "#d2a8ff", dash: []}],
+      chartType: "ttftCombo",
+      legend: legendHTML([[BLUE, "全局检测 TPS · 左轴 tokens/s"], ["#d2a8ff", "全局检测 TTFT · 右轴 ms / s"]]),
+      chartLabel: `${trendLabel()} · Provider → 全局聚合 · 检测独立历史 · 无样本不补零`});
   drawCells(document.getElementById("aggregate-cells"), cells);
 }
 function fillProviderSummary(p) {
@@ -2222,6 +2372,9 @@ function fillProviderSummary(p) {
   set("active", fmtInt(m.inflight));
   set("tokens", fmtTokens(tokSum(m)));
   set("reqs", `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`);
+  const probe = p.probe_metrics || {};
+  set("probe-tps", fmt(probe.tps_window));
+  set("probe-ttft", fmtTtftMs(probe.ttft_ms));
 }
 function detailId(scope) { return "detail-" + scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
 const ROW_COL = Object.freeze({
@@ -2233,6 +2386,47 @@ function rowMetricsHTML(m) {
   return {requests: fmtInt(m.requests_window), errors: fmtInt(m.errors_window),
     tokens: `${fmtTokens(tokens.input)} / ${fmtTokens(tokens.output)}（${fmtTokens(tokSum(m))}）`};
 }
+function nodeIdlePresentation(leaf) {
+  const idle = leaf.idle_freezer;
+  const config = leaf.config || {};
+  if (!idle) {
+    return config.freeze_enabled
+      ? {kind: "unknown", label: "状态未上报",
+         title: "实例已启用空闲冻结，但健康检查尚未返回 idle_freezer"}
+      : {kind: "off", label: "冻结未启用",
+         title: "实例设置了 NIM_FREEZE_IDLE=0"};
+  }
+  const state = String(idle.state || "unknown");
+  const details = [`state=${state}`];
+  if (idle.model) details.push(`模型 ${idle.model}`);
+  if (idle.is_keeper) details.push("keeper");
+  if (idle.heartbeat_age_s != null) details.push(`心跳 ${idle.heartbeat_age_s}s`);
+  if (idle.takeovers != null) details.push(`接管 ${idle.takeovers} 次`);
+  const suffix = ` · ${details.join(" · ")}`;
+  if (state === "frozen") {
+    return {kind: "frozen", label: "已冻结",
+            title: `页面已通过 CDP 冻结，收到请求时会自动唤醒${suffix}`};
+  }
+  if (state === "active") {
+    return idle.is_keeper
+      ? {kind: "keeper", label: "活动 · keeper",
+         title: `持有该模型 keeper 租约，页面保持活动${suffix}`}
+      : {kind: "active", label: "活动",
+         title: `页面当前活动，空闲后将按阈值冻结${suffix}`};
+  }
+  if (state === "disabled") {
+    return {kind: "off", label: "冻结功能已停用",
+            title: `空闲冻结未运行${suffix}`};
+  }
+  return {kind: "unknown", label: "状态未知", title: `无法识别的冻结状态${suffix}`};
+}
+function nodeStatusHTML(leaf) {
+  const inflight = (leaf.metrics || {}).inflight;
+  const idle = nodeIdlePresentation(leaf);
+  return `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
+    <span class="sub">${(inflight || 0) >= (leaf.active_cap || 2) ? "已满" : "可接收"} ·
+    <span class="idle-state ${idle.kind}" title="${esc(idle.title)}">${esc(idle.label)}</span></span>`;
+}
 function updateRowCells(tr, leaf, isNode) {
   const live = {...(leaf.metrics || {}), series: leaf.series};
   const inflight = live.inflight == null ? 0 : live.inflight;
@@ -2241,8 +2435,7 @@ function updateRowCells(tr, leaf, isNode) {
   if (isNode) {
     nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
       <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
-    statusCell = `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
-      <span class="sub">${inflight >= (leaf.active_cap || 2) ? "已满" : "可接收"}</span>`;
+    statusCell = nodeStatusHTML(leaf);
     errText = leaf.last_error || leaf.error || "";
   } else {
     const note = st.last_error ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
@@ -2255,7 +2448,7 @@ function updateRowCells(tr, leaf, isNode) {
   }
   const values = [nameCell, statusCell,
     `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}`,
-    fmt(live.tps_window), "–", "–"];
+    fmt(live.tps_window), fmt(live.tps_window), fmtTtftMs(live.ttft_ms)];
   const metrics = rowMetricsHTML(live);
   values.push(metrics.requests, metrics.errors, metrics.tokens, null, errText || "–");
   const cells = tr.children;
@@ -2287,8 +2480,7 @@ function rowCellsHTML(leaf, isNode) {
   if (isNode) {
     nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
       <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
-    statusCell = `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
-      <span class="sub">${inflight >= (leaf.active_cap || 2) ? "已满" : "可接收"}</span>`;
+    statusCell = nodeStatusHTML(leaf);
     errText = leaf.last_error || leaf.error || "";
   } else {
     const st = leaf.state || {};
@@ -2307,73 +2499,46 @@ function rowCellsHTML(leaf, isNode) {
     <td>${statusCell}</td>
     <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
     <td class="tps">${fmt(live.tps_window)}</td>
-    <td class="probe-tps">–</td>
-    <td class="probe-ttft">–</td>
+    <td class="probe-tps">${fmt(live.tps_window)}</td>
+    <td class="probe-ttft">${fmtTtftMs(live.ttft_ms)}</td>
     <td>${fmtInt(live.requests_window)}</td>
     <td class="${live.errors_window ? "err" : ""}">${fmtInt(live.errors_window)}</td>
     <td class="sub">${fmtTokens(t.input)} / ${fmtTokens(t.output)}（${fmtTokens(tokSum(live))}）</td>
     <td><canvas class="spark combo" width="190" height="48" role="img" aria-label="TPS 柱状图与 TTFT 折线组合图"></canvas></td>
     <td class="${errText ? "err" : "sub"}">${errText || "–"}</td>`;
 }
-function probePresentation(m) {
-  const p = m.probe || {};
-  const status = ["healthy", "unhealthy"].includes(p.status) ? p.status : "unknown";
-  return {
-    status,
-    label: status === "healthy" ? "正常" : status === "unhealthy" ? "异常" : "未验证",
-    age: p.checked_age_s == null ? "等待首次探测" : `探测于 ${fmtAge(p.checked_age_s)}`,
-    target: p.target && p.target !== "–" ? `本次 → ${esc(p.target)}` : "等待首次探测",
-    tps: p.tps == null ? "–" : fmt(p.tps),
-    ttft: fmtTtftMs(p.ttft_ms),
-    error: p.stale ? "探测数据已过期" : esc(p.error || ""),
-  };
-}
 function probeRowHTML(m) {
-  const p = probePresentation(m);
-  const dot = p.status === "healthy" ? "ok" : p.status === "unhealthy" ? "down" : "";
   const metrics = m.metrics || {};
   const row = rowMetricsHTML(metrics);
   return `<tr class="probe-row" data-probe-scope="${esc(m.scope)}">
-    <td><span class="name"><span class="dot ${dot}"></span>自动路由</span><br>
-      <span class="sub probe-target">${p.target}</span></td>
-    <td><span class="probe-status">${p.label}</span><br>
-      <span class="sub probe-age">${p.age}</span></td>
-    <td class="active">–</td>
+    <td><span class="name"><span class="dot ok"></span>自动路由</span><br>
+      <span class="sub probe-target">自动路由业务请求聚合</span></td>
+    <td><span class="probe-status">业务窗口</span><br>
+      <span class="sub probe-age">不含 probe</span></td>
+    <td class="active">${fmtInt(metrics.inflight)}</td>
     <td class="tps">${fmt(metrics.tps_window)}</td>
-    <td class="probe-tps">${p.tps}</td>
-    <td class="probe-ttft">${p.ttft}</td>
+    <td class="probe-tps">${fmt(metrics.tps_window)}</td>
+    <td class="probe-ttft">${fmtTtftMs(metrics.ttft_ms)}</td>
     <td>${row.requests}</td>
     <td class="${metrics.errors_window ? "err" : ""}">${row.errors}</td>
     <td class="sub">${row.tokens}</td>
     <td><canvas class="spark" width="140" height="34"></canvas></td>
-    <td class="${p.error ? "err" : "sub"} probe-error">${p.error || "–"}</td>
+    <td class="sub">业务聚合</td>
   </tr>`;
 }
 function updateProbeRow(tr, m) {
-  const p = probePresentation(m);
   const metrics = m.metrics || {};
   const row = rowMetricsHTML(metrics);
-  const dot = tr.querySelector("td:first-child .dot");
-  if (dot) dot.className = `dot ${p.status === "healthy" ? "ok" : p.status === "unhealthy" ? "down" : ""}`;
-  const statusLabel = tr.querySelector(".probe-status");
-  if (statusLabel) {
-    statusLabel.textContent = p.label;
-    statusLabel.className = `probe-status ${p.status}`;
-  }
-  setText(tr.querySelector(".probe-age"), p.age);
-  setText(tr.querySelector(".probe-target"), p.target);
   const cells = tr.children;
+  setText(cells[ROW_COL.ACTIVE], fmtInt(metrics.inflight));
   setText(cells[ROW_COL.TPS], fmt(metrics.tps_window));
-  setText(cells[ROW_COL.PROBE_TPS], p.tps);
-  setText(cells[ROW_COL.TTFT], p.ttft);
+  setText(cells[ROW_COL.PROBE_TPS], fmt(metrics.tps_window));
+  setText(cells[ROW_COL.TTFT], fmtTtftMs(metrics.ttft_ms));
   setText(cells[ROW_COL.REQUESTS], row.requests);
   setText(cells[ROW_COL.ERRORS], row.errors);
   cells[ROW_COL.ERRORS].classList.toggle("err", Boolean(metrics.errors_window));
   setText(cells[ROW_COL.TOKENS], row.tokens);
-  setText(cells[ROW_COL.LAST_ERROR], p.error || "–");
-  cells[ROW_COL.LAST_ERROR].className = p.error ? "err probe-error" : "sub probe-error";
-  cells[ROW_COL.LAST_ERROR].title = p.error || "";
-  drawSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps);
+  drawTtftSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps, (m.series || {}).ttft, metrics);
 }
 function leafRow(leaf, isNode) {
   const open = state.openLeaf.has(leaf.scope);
@@ -2398,8 +2563,8 @@ function fillAccountsTable(m) {
   const openLeaves = m.leaves.filter(l => state.openLeaf.has(l.scope));
   const rowsKey = JSON.stringify([m.scope, m.leaves.map(l => l.id), openLeaves.map(l => l.id), isNode]);
   if (body.dataset.rowsKey !== rowsKey) {
-    // The auto-route probe is the unified model endpoint; fixed endpoints
-    // remain blank in the two probe columns.
+    // The virtual automatic-route row and every real leaf use only their own
+    // business-window aggregates. Probe samples stay in the metric cards.
     body.innerHTML = probeRowHTML(m) +
       m.leaves.map(leaf => leafRow(leaf, isNode) +
         (openLeaves.includes(leaf) ?
@@ -2443,10 +2608,19 @@ function update(data) {
         // .series. Merge them so the existing cell builders receive both.
         const cells = p.id === "nim" ? nimCells({...(m.metrics || {}), series: m.series}, "model")
                                      : pgCells({...(m.metrics || {}), series: m.series}, "model");
+        const probe = m.probe_metrics || {series: {}, ttft_samples: 0};
+        const probeSeries = probe.series || {};
+        cells.splice(1, 0,
+          {label: `检测 TPS + TTFT · ${windowLabel()}`, value: fmt(probe.tps_window),
+            sub: `检测 TTFT ${fmtTtftMs(probe.ttft_ms)} · 有效样本 ${probe.ttft_samples}`,
+            points: probeSeries.tps, color: BLUE, chartType: "ttftCombo",
+            ttftPoints: probeSeries.ttft,
+            legend: legendHTML([[BLUE, "检测 TPS · 左轴 tokens/s"], ["#d2a8ff", "检测 TTFT · 右轴 ms / s"]]),
+            chartLabel: `${trendLabel()} · 按有效检测样本加权 · 不进入业务计数`});
         lastCells[m.scope] = cells;
         if (panel.classList.contains("is-collapsed")) {
           if (panel.dataset.cellKey !== "collapsed") {
-            panel.innerHTML = cells.map(cellHTML).join("");
+            panel.innerHTML = cells.map(c => cellHTML({...c, legend: ""})).join("");
             panel.dataset.cellKey = "collapsed";
           }
           const items = panel.querySelectorAll(":scope > div");
@@ -2528,9 +2702,14 @@ function toggleModelMetrics(scope) {
   else state.openModelMetrics.delete(scope);
   btn.setAttribute("aria-expanded", String(open));
   btn.textContent = open ? "收起指标 ▴" : "展开指标 ▾";
-  if (open) {
-    panel.dataset.cellKey = "";
-    if (lastCells[scope]) drawCells(panel, lastCells[scope]);
+  panel.dataset.cellKey = "";
+  if (lastCells[scope]) {
+    if (open) drawCells(panel, lastCells[scope]);
+    else {
+      // Do not leave expanded legends visible until the next polling tick.
+      panel.innerHTML = lastCells[scope].map(c => cellHTML({...c, legend: ""})).join("");
+      panel.dataset.cellKey = "collapsed";
+    }
   }
 }
 function toggleAccounts(scope) {

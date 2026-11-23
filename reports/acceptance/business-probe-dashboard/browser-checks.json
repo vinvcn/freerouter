@@ -1,0 +1,50 @@
+{
+  "result": "PASS",
+  "global_card": "检测 TPS + TTFT · 5min\n全局检测 TPS · 左轴 tokens/s\n全局检测 TTFT · 右轴 ms / s\n24.02\n全局 = 各 Provider 聚合 · 检测 TTFT 31.1 s\n最近 5min · 每桶 4s · Provider → 全局聚合 · 检测独立历史 · 无样本不补零",
+  "provider_summaries": [
+    "TPS · 5min0.00\n正在处理 · 实时0\nTokens · 5min0\n请求 / 错误 · 5min0 / 0\n检测 TPS / TTFT · 5min32.30 / 27.9 s",
+    "TPS · 5min14.40\n正在处理 · 实时1\nTokens · 5min1.19M\n请求 / 错误 · 5min5 / 0\n检测 TPS / TTFT · 5min3.33 / 43.9 s"
+  ],
+  "model_probe_card": "检测 TPS + TTFT · 5min\n检测 TPS · 左轴 tokens/s\n检测 TTFT · 右轴 ms / s\n1.12\n检测 TTFT 86.0 s · 有效样本 1\n最近 5min · 每桶 4s · 按有效检测样本加权 · 不进入业务计数",
+  "console_errors": [],
+  "http_errors": [],
+  "window_60_global_probe": {
+    "tps_window": 0.924,
+    "ttft_ms": 110055.5,
+    "ttft_samples": 2,
+    "series": {
+      "tps": [
+        [
+          1795420679.0,
+          1.122
+        ],
+        [
+          1795420728.0,
+          0.726
+        ]
+      ],
+      "ttft": [
+        [
+          1795420679.0,
+          85983.0,
+          1
+        ],
+        [
+          1795420728.0,
+          134128.0,
+          1
+        ]
+      ]
+    }
+  },
+  "checks": [
+    "one global TPS and one global TTFT series",
+    "no per-provider global probe labels or values",
+    "model and provider independent probe metrics",
+    "node rows contain business-window semantics only",
+    "no stage timing DOM",
+    "collapsed model cards have no legends immediately",
+    "60s API window and rendered global chart",
+    "mobile layout"
+  ]
+}

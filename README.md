@@ -291,8 +291,8 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
 | `NIM_DISPLAY` | Chrome display (default `:0`; production nodes use Xvfb `:99`) |
 | `NIM_XAUTHORITY` | X authority file for `NIM_DISPLAY` |
-| `NIM_FREEZE_IDLE` | `1` = freeze the Playground tab when idle (default `0`) |
-| `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing (default `120`; production `300`) |
+| `NIM_FREEZE_IDLE` | idle freeze + per-model keeper (default `1`; set `0` to opt out) |
+| `NIM_IDLE_FREEZE_AFTER_S` | idle seconds before freezing non-keeper pages (default `300`) |
 | `NIM_IDLE_KEEPER_DIR` | per-model keeper lease directory (default `~/.local/share/nim-openai/idle-keeper`) |
 | `NIM_PUBLIC_MODEL` | explicit public id for a new `node__model` wrapper |
 | `NIM_CHROME_INSTANCE` | retained Kimi instance that owns the shared Chrome |
@@ -555,9 +555,13 @@ curl http://127.0.0.1:8011/v1/chat/completions \
 - **Default model** `playground/moonshotai/kimi-k3.1-pro` uses short-lived sticky routing across
   all healthy configured wrappers. The initial system/user context and tools
   form a SHA-256 session key; the router stores only that hash and a node name.
-  Repeated turns prefer the same node for prefix-cache locality, while a full
-  node (2 local in-flight requests) spills to the least-loaded free node.
-  Affinity expires after 5 minutes, so frozen/idle nodes lose old stickiness
+  Repeated turns prefer the same node for prefix-cache locality while spare
+  active capacity remains. Automatic routing selects the least-loaded healthy
+  **active** node with a free slot (2 local in-flight requests); it wakes one
+  healthy frozen node only when no active free slot remains, never in a batch.
+  There is no round-robin distribution. A full active node spills to another
+  active free node before considering frozen capacity. Affinity expires after
+  5 minutes, so frozen/idle nodes lose old stickiness
   naturally; no keepalive or special frozen health check is needed.
   Before automatic selection, the router probes candidate `/health`
   endpoints in parallel (2 s timeout), caching only successful results for
@@ -574,9 +578,21 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   TTFT is measured from dispatch to the first generated reasoning,
   content or tool-call delta. The selected target is reported with the
   result. Probe requests do not change affinity, route counters,
-  request/error totals or business TPS. Missing usage or a failed probe
-  leaves TPS/TTFT blank, and results older than two probe cycles plus
-  the 250 s timeout are treated as unknown.
+  request/error totals or business TPS/TTFT. Valid samples have an independent
+  `probe_history`; dashboard probe TPS/TTFT use the selected window and the
+  same absolute-time buckets as business charts. Model results aggregate into
+  Provider results, and the global probe card aggregates those Provider
+  results only, with one global TPS series and one sample-weighted global TTFT
+  series. Missing usage or a failed probe leaves TPS/TTFT blank rather than
+  inserting zero, and results older than two probe cycles plus the 250 s
+  timeout are treated as unknown. Playground probes also carry
+  raw stage timings from the wrapper (`x-nim-timings`): wake, queue,
+  CAPTCHA mint and upstream response headers; the router adds response
+  header and first-token stages. If headers never arrive, the router
+  reads the already-completed stages from the target's `/metrics` before
+  its timeout, so a timeout can still show that CAPTCHA completed and the
+  request was waiting upstream. They are diagnostic numbers, not a
+  success/slow threshold.
   `NIM_PROBE_INTERVAL_S`, `NIM_PROBE_TIMEOUT_S` and
   `NIM_PROBE_MAX_TOKENS` override the defaults. `scripts/nim-systemd.sh`
   provisions a private per-instance `NIM_MONITOR_PROBE_KEY` for signed
@@ -648,10 +664,21 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   (`NIM_DASHBOARD_PORT` to change).
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
-- Each model endpoint table starts with an **automatic route** probe row.
-  `TPS 检测` and `TTFT` show the latest unified-model probe values and
-  the selected `@node`/`@account`; fixed endpoint rows leave those two
-  columns blank because they are not probed individually.
+- Playground node status includes the wrapper's idle-freeze snapshot from
+  `/health.idle_freezer`: **已冻结**, **活动** / **活动 · keeper**,
+  **冻结未启用** (the instance explicitly set `NIM_FREEZE_IDLE=0`), or
+  **状态未上报** (freeze is enabled but health has not returned a snapshot
+  yet). Frozen is an independent page-lifecycle state; it does not turn the
+  node's health dot red. Raw probe stage timings (wake / queue / CAPTCHA /
+  upstream headers / first token) remain available in router metrics for
+  diagnostics but are hidden from the dashboard; no subjective slow threshold
+  is added.
+- Each model endpoint table starts with an **automatic route** business
+  aggregate row. Every row's `TPS 检测` is its business-window aggregate and
+  `TTFT` is its business-sample-weighted mean; neither column contains probe
+  measurements. The virtual row uses the model's business aggregate, while
+  real node/account rows use their own business history. Missing business
+  samples show `–`; model-level data is not copied onto real nodes.
 - **Terminal panel**: `scripts/nim_dashboard.py terminal` — curses UI
   reading the same aggregator data (no extra wrapper traffic). Keys:
   `↑/↓` or `j/k` select instance, `Enter/d` open details, `b/Esc` back,
@@ -691,11 +718,13 @@ TPS climbed in real time (ctok 122 → 128 → 134 → … with
 ### Idle page freeze — save ~60% CPU per idle instance
 
 Each Playground tab runs hCaptcha + React JS continuously (~45–57% CPU in
-the renderer + ~18% in the GPU process, even with no traffic). With
-`NIM_FREEZE_IDLE=1` in an instance's env, the wrapper freezes its tab via
-CDP `Page.setWebLifecycleState {frozen}` after `NIM_IDLE_FREEZE_AFTER_S`
-(default 120s; production 300s) without requests, and activates it again just
-before minting the next captcha token.
+the renderer + ~18% in the GPU process, even with no traffic). Idle freeze
+and the per-model keeper are enabled by default. Each wrapper freezes its
+tab via CDP `Page.setWebLifecycleState {frozen}` after
+`NIM_IDLE_FREEZE_AFTER_S` (default 300s) without requests, and activates it
+again just before minting the next captcha token. Set
+`NIM_FREEZE_IDLE=0` in an instance env to opt that node out; `--no-freeze-idle`
+does the same for a manual CLI run.
 
 A per-model lease prevents every page of one model from freezing. One wrapper
 is elected keeper globally, heartbeats every 5s and remains active; other
