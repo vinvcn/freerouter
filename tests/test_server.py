@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -17,6 +18,12 @@ from nim_openai.server import create_app
 class FakeHandle:
     def __init__(self) -> None:
         self.closed = False
+        self.timings = {
+            "wake_ms": 12.0,
+            "queue_ms": 0.5,
+            "captcha_ms": 950.0,
+            "upstream_headers_ms": 142514.0,
+        }
         self.usage = {
             "prompt_tokens": 3,
             "completion_tokens": 2,
@@ -73,7 +80,7 @@ class FakeBackend:
     async def health(self) -> dict[str, Any]:
         return {"ok": True, "backend": "fake"}
 
-    async def open_stream(self, req):
+    async def open_stream(self, req, **kwargs):
         if self.error:
             raise self.error
         self.handle = FakeHandle()
@@ -223,6 +230,33 @@ async def test_health_reports_explicit_proxy() -> None:
 
 
 @pytest.mark.asyncio
+async def test_metrics_exposes_inflight_probe_stage_timings() -> None:
+    app = create_app(Config(), backend=FakeBackend())
+    app.state.probe_timings["req-probe"] = {
+        "wake_ms": 12.0,
+        "queue_ms": 0.5,
+        "captcha_ms": 950.0,
+        "upstream_wait_started_ts": time.time() - 2,
+    }
+    app.state.probe_timings["expired"] = {
+        "wake_ms": 1.0,
+        "_expires_ts": time.time() - 1,
+    }
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    async with client:
+        response = await client.get("/metrics")
+    stages = response.json()["probe_timings"]
+    assert len(stages) == 1
+    assert stages[0]["wake_ms"] == 12.0
+    assert stages[0]["queue_ms"] == 0.5
+    assert stages[0]["captcha_ms"] == 950.0
+    assert stages[0]["upstream_headers_ms"] >= 1900
+    assert "upstream_wait_started_ts" not in stages[0]
+
+
+@pytest.mark.asyncio
 async def test_metrics_records_non_stream() -> None:
     client, _ = make_client()
     async with client:
@@ -259,8 +293,10 @@ async def test_metrics_records_stream_incrementally() -> None:
             },
         ) as resp:
             await resp.aread()
+            timings = json.loads(resp.headers["x-nim-timings"])
         response = await client.get("/metrics")
     assert backend.handle.closed is True
+    assert timings == backend.handle.timings
     body = response.json()
     assert body["requests_total"] == 1
     assert body["active_streams"] == 0
@@ -281,7 +317,7 @@ async def test_ttft_excludes_failed_stream_after_first_token() -> None:
             raise RuntimeError("upstream broke")
 
     class FailedBackend(FakeBackend):
-        async def open_stream(self, req):
+        async def open_stream(self, req, **kwargs):
             self.handle = FailedHandle()
             return self.handle
 

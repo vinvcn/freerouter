@@ -75,6 +75,18 @@ def run_script(
     return result, log.read_text() if log.exists() else ""
 
 
+def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
+    for name in (
+        "nim-openai.service",
+        "nim-openai@.service",
+        "nim-playground@.service",
+    ):
+        text = (ROOT / "systemd" / name).read_text(encoding="utf-8")
+        assert '--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}' in text
+        assert '${NIM_FREEZE_IDLE:-1}' in text
+        assert "--no-freeze-idle" in text
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
 def test_install_prunes_and_skips_disabled_models(
     fake_env: tuple[Path, Path, Path], tmp_path: Path,

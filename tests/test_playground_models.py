@@ -27,6 +27,9 @@ def test_cli_parser_has_no_kimi_only_route_default():
     assert args.router_default == "playground/moonshotai/kimi-k3.1-pro"
     assert args.public_model is None
     assert args.model is None
+    assert args.freeze_idle is True
+    assert args.idle_freeze_after_s == 300
+    assert build_parser().parse_args(["--no-freeze-idle"]).freeze_idle is False
 
 
 def test_launcher_only_enables_verified_models(monkeypatch):

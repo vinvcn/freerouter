@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import random
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Protocol
 
@@ -40,6 +41,7 @@ class StreamHandle:
         expose_reasoning: bool,
         model: str,
         release: Callable[[], None] | None = None,
+        timings: dict[str, float] | None = None,
     ) -> None:
         self._cm = context_manager
         self._response = response
@@ -50,6 +52,7 @@ class StreamHandle:
         self._closed = False
         self.usage: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {}
+        self.timings: dict[str, float] = dict(timings or {})
         self._on_close: Callable[[], Any] | None = None
 
     async def chunks(self) -> AsyncIterator[dict[str, Any]]:
@@ -100,7 +103,9 @@ class StreamHandle:
 class Backend(Protocol):
     async def models(self) -> list[dict[str, Any]]: ...
     async def health(self) -> dict[str, Any]: ...
-    async def open_stream(self, req: ChatRequest) -> StreamHandle: ...
+    async def open_stream(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> StreamHandle: ...
     async def complete(self, req: ChatRequest) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -149,13 +154,25 @@ class PlaygroundBackend:
         )
         return result
 
-    async def open_stream(self, req: ChatRequest) -> StreamHandle:
+    async def open_stream(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> StreamHandle:
+        stage_timings = timings if timings is not None else {}
+        stage_timings.clear()
+        started = time.perf_counter()
         if self._freezer is not None:
             await self._freezer.wake()
+        woke = time.perf_counter()
+        stage_timings["wake_ms"] = round((woke - started) * 1000, 1)
         payload = build_upstream_payload(req, self.cfg)
         include_usage = wants_usage(req)
 
         await self._semaphore.acquire()
+        acquired_slot = time.perf_counter()
+        stage_timings["queue_ms"] = round(
+            (acquired_slot - woke) * 1000, 1
+        )
+        token_ready = acquired_slot
         handle: StreamHandle | None = None
         try:
             if self._freezer is not None:
@@ -163,6 +180,11 @@ class PlaygroundBackend:
             last_error: Exception | None = None
             for attempt in range(4):
                 lease = await self.broker.acquire()
+                token_ready = time.perf_counter()
+                stage_timings["captcha_ms"] = round(
+                    (token_ready - acquired_slot) * 1000, 1
+                )
+                stage_timings["upstream_wait_started_ts"] = time.time()
                 try:
                     cm = self.upstream.open_stream(payload, token=lease.value)
                     response = await cm.__aenter__()
@@ -182,6 +204,11 @@ class PlaygroundBackend:
                     )
                     await asyncio.sleep(delay)
                 else:
+                    headers_received = time.perf_counter()
+                    stage_timings["upstream_headers_ms"] = round(
+                        (headers_received - token_ready) * 1000, 1
+                    )
+                    stage_timings.pop("upstream_wait_started_ts", None)
                     handle = StreamHandle(
                         cm,
                         response,
@@ -189,6 +216,10 @@ class PlaygroundBackend:
                         expose_reasoning=self.cfg.expose_reasoning,
                         model=req.model,
                         release=self._semaphore.release,
+                        timings={
+                            key: value for key, value in stage_timings.items()
+                            if isinstance(value, (int, float))
+                        },
                     )
                     if self._freezer is not None:
                         handle._on_close = self._freezer.done
@@ -251,7 +282,9 @@ class NimBackend:
             "model": self.cfg.nim_model,
         }
 
-    async def open_stream(self, req: ChatRequest) -> StreamHandle:
+    async def open_stream(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> StreamHandle:
         payload = build_upstream_payload(
             req,
             self.cfg,

@@ -91,7 +91,7 @@ class Config:
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False
-    idle_freeze_after_s: float = 120.0
+    idle_freeze_after_s: float = 300.0
     idle_keeper_dir: str = os.environ.get(
         "NIM_IDLE_KEEPER_DIR", "~/.local/share/nim-openai/idle-keeper"
     )

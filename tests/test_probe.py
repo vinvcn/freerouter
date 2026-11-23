@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -13,11 +14,12 @@ from nim_openai import probe
 class FakeResponse:
     def __init__(
         self, status_code: int = 200, chunks: tuple[bytes, ...] = (),
-        payload: Any = None,
+        payload: Any = None, headers: dict[str, str] | None = None,
     ) -> None:
         self.status_code = status_code
         self._chunks = chunks
         self._payload = payload
+        self.headers = headers or {}
 
     async def __aenter__(self) -> FakeResponse:
         return self
@@ -30,8 +32,6 @@ class FakeResponse:
             yield chunk
 
     async def aread(self) -> bytes:
-        import json
-
         return json.dumps(self._payload).encode()
 
 
@@ -91,6 +91,35 @@ async def test_stream_probe_measures_ttft_and_usage_tps(monkeypatch) -> None:
     assert result["tps"] == 25.0
     assert result["error"] is None
     assert client.calls[0]["timeout"] == 250
+
+
+@pytest.mark.asyncio
+async def test_stream_probe_exposes_wrapper_stage_timings(monkeypatch) -> None:
+    fake_clock(monkeypatch, [3.0, 3.3, 4.0, 5.0])
+    stage_timings = {
+        "wake_ms": 12.0,
+        "queue_ms": 0.5,
+        "captcha_ms": 950.0,
+        "upstream_headers_ms": 40000.0,
+    }
+    client = FakeClient(FakeResponse(
+        chunks=(
+            b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ),
+        headers={"x-nim-timings": json.dumps(stage_timings)},
+    ))
+    result = await probe.measure_stream(
+        client, url="http://test", payload={}, headers={}, timeout=250,
+    )
+    assert result["ok"] is True
+    assert result["ttft_ms"] == 1000
+    assert result["timings"] == {
+        **stage_timings,
+        "transport_headers_ms": 300.0,
+        "first_token_ms": 700.0,
+    }
+    assert result["elapsed_ms"] == 2000
 
 
 @pytest.mark.asyncio
@@ -209,6 +238,36 @@ async def test_stream_probe_accepts_tool_call_ttft_and_split_done(monkeypatch) -
     assert result["ttft_ms"] == 300
     assert result["elapsed_ms"] == 1000
     assert result["tps"] == 100.0
+
+
+@pytest.mark.asyncio
+async def test_pending_stage_timings_come_from_wrapper_metrics() -> None:
+    class MetricsClient:
+        def __init__(self) -> None:
+            self.url = None
+
+        async def get(self, url: str, **kwargs: Any):
+            self.url = url
+            return SimpleNamespace(json=lambda: {
+                "probe_timings": [{
+                    "wake_ms": 12.0,
+                    "queue_ms": 0.5,
+                    "captcha_ms": 950.0,
+                    "upstream_headers_ms": 240000.0,
+                }],
+            })
+
+    client = MetricsClient()
+    timings = await probe._pending_stage_timings(
+        client, "http://127.0.0.1:7914/v1/chat/completions",
+    )
+    assert client.url == "http://127.0.0.1:7914/metrics"
+    assert timings == {
+        "wake_ms": 12.0,
+        "queue_ms": 0.5,
+        "captcha_ms": 950.0,
+        "upstream_headers_ms": 240000.0,
+    }
 
 
 def test_signed_probe_header_binds_key_nonce_and_expiry(monkeypatch) -> None:

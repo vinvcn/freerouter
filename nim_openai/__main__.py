@@ -101,14 +101,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--log-level", default="INFO")
     s.add_argument(
         "--freeze-idle",
-        action="store_true",
-        help="Freeze the Playground tab when idle (save CPU)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Freeze idle Playground tabs and elect one active keeper per model",
     )
     s.add_argument(
         "--idle-freeze-after-s",
         type=float,
-        default=120.0,
-        help="Seconds of inactivity before freezing the page",
+        default=300.0,
+        help="Seconds of inactivity before freezing a non-keeper page",
     )
     return parser
 

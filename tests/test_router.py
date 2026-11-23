@@ -734,6 +734,56 @@ def healthy_router(tmp_path, monkeypatch, responses: dict[str, Any]) -> RouterBa
 
 
 @pytest.mark.asyncio
+async def test_active_nodes_are_preferred_until_they_are_full(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {
+            "ok": True, "idle_freezer": {"state": "frozen"},
+        }),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
+            "ok": True, "idle_freezer": {"state": "active"},
+        }),
+    })
+    body = {"model": model, "messages": [{"role": "user", "content": "one"}]}
+    chosen, _ = await router._select(body)
+    assert chosen == "kimi-k3.1-pro-vietnam01"
+    probe_choice, _ = await router._select(body, monitor_probe=True)
+    assert probe_choice == chosen
+    router._release_probe(probe_choice)
+    router._inflight[chosen] = 2
+    awakened, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "next"}],
+    })
+    assert awakened == "kimi-k3.1-pro-ph01"
+    router._inflight[awakened] = 2
+    # All-full preserves the existing overload semantics; it never starts a
+    # second wake-up or rotates just to distribute requests.
+    overloaded, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "third"}],
+    })
+    assert overloaded == "kimi-k3.1-pro-ph01"
+
+
+@pytest.mark.asyncio
+async def test_frozen_pin_and_missing_idle_metadata_keep_their_semantics(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {
+            "ok": True, "idle_freezer": {"state": "frozen"},
+        }),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    pinned, _ = await router._select({
+        "model": model + "@ph01", "messages": [{"role": "user", "content": "one"}],
+    })
+    assert pinned == "kimi-k3.1-pro-ph01"
+    automatic, _ = await router._select({
+        "model": model, "messages": [{"role": "user", "content": "one"}],
+    })
+    assert automatic == "kimi-k3.1-pro-vietnam01"
+
+
+@pytest.mark.asyncio
 async def test_auto_route_skips_unhealthy_instances_and_stale_affinity(tmp_path, monkeypatch) -> None:
     model = "playground/moonshotai/kimi-k3.1-pro"
     router = healthy_router(tmp_path, monkeypatch, {
@@ -877,6 +927,10 @@ async def test_probes_use_unified_models_without_business_counters(
     assert kimi["status"] == "healthy" and kimi["target"] == "@account-1"
     assert pg["tps"] == nim["tps"] == kimi["tps"] == 40.0
     assert pg["ttft_ms"] == nim["ttft_ms"] == kimi["ttft_ms"] == 320
+    history = backend.routing_metrics()["probe_history"]
+    assert len(history) == len(probes)
+    assert history[pg["model"]][0]["completion_tokens"] == 80
+    assert history[pg["model"]][0]["ttft_ms"] == 320
     nim_models = {
         call["payload"]["model"] for call in calls if call["url"] == NIM_URL
     }
@@ -959,6 +1013,7 @@ async def test_failed_and_stale_probes_hide_measurements(tmp_path, monkeypatch) 
     assert failed["status"] == "unhealthy"
     assert failed["error"] == "upstream unavailable"
     assert failed["tps"] is None and failed["ttft_ms"] is None
+    assert backend.routing_metrics()["probe_history"] == {}
 
     backend._probes["playground/moonshotai/kimi-k3.1-pro"].update({
         "status": "healthy",
@@ -1109,8 +1164,15 @@ async def test_probe_health_uses_normal_checks_but_not_business_affinity(
 
     monkeypatch.setattr(router, "_healthy_instances", healthy)
 
+    timings = {
+        "wake_ms": 12.0, "captcha_ms": 950.0,
+        "upstream_headers_ms": 40000.0, "first_token_ms": 1800.0,
+    }
+
     async def successful(*args, **kwargs):
-        return {"ok": True, "tps": 20.0, "ttft_ms": 400}
+        return {
+            "ok": True, "tps": 20.0, "ttft_ms": 400, "timings": timings,
+        }
 
     monkeypatch.setattr("nim_openai.router.measure_stream", successful)
     body = {
@@ -1120,6 +1182,7 @@ async def test_probe_health_uses_normal_checks_but_not_business_affinity(
     await router._probe_model("playground", body["model"])
     assert calls and calls[-1] == list(router.instances)
     assert router._routes_total == 0 and not router._affinity
+    assert router._probe_snapshot()[body["model"]]["timings"] == timings
 
 
 def test_disabled_step_model_is_not_probed(tmp_path, monkeypatch) -> None:

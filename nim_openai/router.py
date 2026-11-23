@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -139,14 +140,15 @@ class RouterBackend:
         self._route_lock = asyncio.Lock()
         self._last_scan = time.time() - 15
         self._health_cache: dict[str, tuple[bool, float]] = {}
+        self._instance_states: dict[str, dict[str, Any]] = {}
         self._probe_dispatch: dict[str, float] = {}
         self._probe_attempts: dict[str, asyncio.Task[None]] = {}
         self._probes: dict[str, dict[str, Any]] = {}
+        self._probe_history: dict[str, deque[dict[str, Any]]] = {}
         self._probe_task: asyncio.Task[None] | None = None
         self._probe_inflight: dict[str, int] = {}
         self._affinity: dict[tuple[str, str], tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}
-        self._next: dict[str, int] = {}
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
@@ -382,27 +384,33 @@ class RouterBackend:
             or now - self._health_cache[name][1] >= 5
         ]
         if due:
-            async def probe(name: str) -> tuple[str, bool]:
+            async def probe(name: str) -> tuple[str, bool, dict[str, Any]]:
                 inst = self.instances[name]
                 try:
                     response = await self._get_client().get(
                         inst["url"] + "/health", timeout=2.0,
                     )
-                    ok = (
-                        response.status_code == 200
-                        and response.json().get("ok") is True
-                    )
+                    payload = response.json()
+                    ok = response.status_code == 200 and payload.get("ok") is True
                 except Exception:
                     ok = False
-                return name, ok
+                    payload = {}
+                return name, ok, payload
 
             checked = await asyncio.gather(*(probe(name) for name in due))
-            for name, ok in checked:
+            for name, ok, payload in checked:
                 if ok:
                     self._health_cache[name] = (True, now)
+                    self._instance_states[name] = payload
                 else:
                     self._health_cache.pop(name, None)
+                    self._instance_states.pop(name, None)
         return {name for name in names if self._health_cache.get(name, (False, 0))[0]}
+
+    def _is_active(self, name: str) -> bool:
+        """Missing freezer metadata means an older, always-active wrapper."""
+        idle = self._instance_states.get(name, {}).get("idle_freezer")
+        return not isinstance(idle, dict) or idle.get("state") != "frozen"
 
     def _load(self, name: str) -> int:
         return self._inflight.get(name, 0) + self._probe_inflight.get(name, 0)
@@ -462,27 +470,33 @@ class RouterBackend:
                     code="no_healthy_instances",
                 )
             if monitor_probe:
-                # A fresh session follows normal health/least-loaded policy,
-                # without consuming business slots, affinity or counters.
-                chosen = self._least_loaded(candidates)
+                # Probe load counts toward spare capacity, but never toward
+                # business concurrency, affinity or request counters.
+                free = [name for name in candidates if self._load(name) < 2]
+                active_free = [name for name in free if self._is_active(name)]
+                chosen = self._least_loaded(active_free or free or candidates)
                 self._probe_inflight[chosen] = self._probe_inflight.get(chosen, 0) + 1
                 log.info("monitor probe route model=%s instance=%s", model, chosen)
                 return chosen, self.instances[chosen]
             key = (model, session_key(body))
             sticky = self._affinity.get(key, (None, 0.0))[0]
-            if sticky in candidates and self._inflight.get(sticky, 0) < 2:
+            free = [
+                name for name in candidates if self._inflight.get(name, 0) < 2
+            ]
+            active_free = [name for name in free if self._is_active(name)]
+            if (
+                sticky in candidates and self._inflight.get(sticky, 0) < 2
+                and (sticky in active_free or not active_free)
+            ):
                 chosen = sticky
                 self._sticky_routes += 1
             else:
-                free = [
-                    name for name in candidates if self._inflight.get(name, 0) < 2
-                ]
-                if free:
-                    chosen = min(free, key=lambda n: (self._inflight.get(n, 0), n))
-                else:
-                    index = self._next.get(model, 0)
-                    chosen = candidates[index % len(candidates)]
-                    self._next[model] = index + 1
+                # Select within the active pool. Sorting all candidates first
+                # would let the name tie-breaker pick a frozen node again.
+                chosen = min(
+                    active_free or free or candidates,
+                    key=lambda n: (self._inflight.get(n, 0), n),
+                )
                 if sticky in candidates and self._inflight.get(sticky, 0) >= 2:
                     self._overflow_routes += 1
             self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
@@ -530,6 +544,7 @@ class RouterBackend:
             "ttft_ms": None,
             "completion_tokens": None,
             "elapsed_ms": None,
+            "timings": {},
             "error": None,
         }
 
@@ -603,6 +618,7 @@ class RouterBackend:
                     result.get("completion_tokens") if ok else None
                 ),
                 "elapsed_ms": result.get("elapsed_ms") if ok else None,
+                "timings": result.get("timings") or {},
                 "error": None if ok else (result.get("error") or "probe failed"),
             })
             if ok:
@@ -641,6 +657,21 @@ class RouterBackend:
                 self._release_probe(selected_name)
             self._probe_dispatch.pop(model, None)
         self._probes[model] = state
+        # Only valid samples enter detection TPS/TTFT. Failed probes remain
+        # visible in _probes, but never fabricate zero-valued measurements.
+        if state.get("status") == "healthy":
+            samples = self._probe_history.setdefault(model, deque(maxlen=5760))
+            samples.append({
+                "provider": provider,
+                "model": model,
+                "target": state.get("target"),
+                "checked_ts": state.get("checked_ts"),
+                "tps": state.get("tps"),
+                "ttft_ms": state.get("ttft_ms"),
+                "completion_tokens": state.get("completion_tokens"),
+                "elapsed_ms": state.get("elapsed_ms"),
+                "timings": state.get("timings") or {},
+            })
 
     async def probe_models(self) -> None:
         """Probe each enabled unified model through its automatic route."""
@@ -651,6 +682,10 @@ class RouterBackend:
         known = {model for _, model in specs}
         self._probes = {
             model: state for model, state in self._probes.items() if model in known
+        }
+        self._probe_history = {
+            model: samples for model, samples in self._probe_history.items()
+            if model in known
         }
         self._probe_attempts = {
             model: attempt for model, attempt in self._probe_attempts.items()
@@ -695,6 +730,7 @@ class RouterBackend:
                 item["status"] = "unknown"
                 item["tps"] = None
                 item["ttft_ms"] = None
+                item["timings"] = {}
                 item["error"] = "probe data expired"
             snapshot[model] = item
         return snapshot
@@ -759,6 +795,10 @@ class RouterBackend:
             "lifecycle": self.lifecycle_snapshot(),
             "instance_failures": self._failure_snapshot(),
             "probes": self._probe_snapshot(),
+            "probe_history": {
+                model: list(samples)
+                for model, samples in self._probe_history.items()
+            },
             "nim": self.nim_pool.snapshot(),
         }
 

@@ -232,7 +232,17 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             _finish("ok", usage=result.get("usage"))
             return JSONResponse(result, headers={"x-request-id": request_id})
 
-        handle = await backend.open_stream(req)
+        probe_timing: dict[str, Any] | None = None
+        if monitor_probe:
+            probe_timing = {}
+            request.app.state.probe_timings[request_id] = probe_timing
+        try:
+            handle = await backend.open_stream(req, timings=probe_timing)
+        finally:
+            if probe_timing is not None:
+                # Keep aborted/failed stages briefly: the router times out
+                # before receiving headers and then reads /metrics.
+                probe_timing["_expires_ts"] = time.time() + 10
 
         async def event_stream():
             nonlocal first_token_s
@@ -274,15 +284,23 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     completed=completed,
                 )
 
+        response_headers = {
+            "x-request-id": request_id,
+            "cache-control": "no-cache",
+            "x-accel-buffering": "no",
+            "connection": "keep-alive",
+        }
+        # Probe-only timing diagnostics. The values contain no prompt data
+        # and are emitted before the SSE body starts.
+        timings = getattr(handle, "timings", None)
+        if timings:
+            response_headers["x-nim-timings"] = json.dumps(
+                timings, separators=(",", ":"), sort_keys=True,
+            )
         return StreamingResponse(
             event_stream(),
             media_type="text/event-stream",
-            headers={
-                "x-request-id": request_id,
-                "cache-control": "no-cache",
-                "x-accel-buffering": "no",
-                "connection": "keep-alive",
-            },
+            headers=response_headers,
         )
     except OpenAIError as exc:
         _finish("error", error=str(exc))
@@ -406,6 +424,28 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
+    # In-flight monitor-probe stages. This lets the router report CAPTCHA
+    # timing even when the upstream never returns response headers.
+    stages = []
+    now = time.time()
+    active_timings = request.app.state.probe_timings
+    for request_id, timing in list(active_timings.items()):
+        expires = timing.get("_expires_ts")
+        if expires is not None and float(expires) < now:
+            active_timings.pop(request_id, None)
+            continue
+        item = {
+            key: float(timing[key])
+            for key in ("wake_ms", "queue_ms", "captcha_ms", "upstream_headers_ms")
+            if key in timing
+        }
+        started = timing.get("upstream_wait_started_ts")
+        if started is not None:
+            item["upstream_headers_ms"] = round(
+                max(0.0, now - float(started)) * 1000, 1
+            )
+        stages.append(item)
+    payload["probe_timings"] = stages
     return JSONResponse(payload)
 
 
@@ -452,5 +492,6 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     app.state.cfg = cfg
     app.state.backend = backend
     app.state.metrics = Metrics()
+    app.state.probe_timings = {}
     app.state.openapi = build_openapi(cfg)
     return app

@@ -77,6 +77,10 @@ async def test_capacity_error_retries_with_fresh_tokens(monkeypatch) -> None:
     monkeypatch.setattr(random, "uniform", lambda low, high: high)
     handle = await backend.open_stream(request())
     await handle.close()
+    assert set(handle.timings) == {
+        "wake_ms", "queue_ms", "captcha_ms", "upstream_headers_ms",
+    }
+    assert all(value >= 0 for value in handle.timings.values())
     assert len(upstream.tokens) == 3
     assert len(set(upstream.tokens)) == 3
     assert sleeps == [2.0, 6.0]

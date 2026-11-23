@@ -13,6 +13,11 @@ from typing import Any
 import httpx
 
 _PROBE_HEADER = "x-nim-monitor-probe"
+_TIMING_HEADER = "x-nim-timings"
+_TIMING_KEYS = (
+    "wake_ms", "queue_ms", "captcha_ms", "upstream_headers_ms",
+    "transport_headers_ms", "first_token_ms",
+)
 
 
 def empty_measurement() -> dict[str, Any]:
@@ -24,8 +29,49 @@ def empty_measurement() -> dict[str, Any]:
         "completion_tokens": None,
         "elapsed_ms": None,
         "tps": None,
+        "timings": {},
         "error": None,
     }
+
+
+async def _pending_stage_timings(
+    client: Any, url: str,
+) -> dict[str, float]:
+    """Read already-completed stages while a probe is still awaiting headers."""
+    if not hasattr(client, "get"):
+        return {}
+    base = url.rsplit("/v1/", 1)[0]
+    try:
+        response = await client.get(base + "/metrics", timeout=2.0)
+        payload = response.json()
+        stages = payload.get("probe_timings") if isinstance(payload, dict) else None
+        if not isinstance(stages, list) or not stages:
+            return {}
+        latest = stages[-1]
+        if not isinstance(latest, dict):
+            return {}
+        return _timings_from_header(json.dumps(latest))
+    except Exception:  # noqa: BLE001 - timing diagnostics are best effort
+        return {}
+
+
+def _timings_from_header(value: str | None) -> dict[str, float]:
+    """Parse bounded numeric stage timings without leaking arbitrary headers."""
+    if not value:
+        return {}
+    try:
+        payload = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    timings: dict[str, float] = {}
+    for key in _TIMING_KEYS:
+        try:
+            timings[key] = round(max(0.0, float(payload[key])), 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return timings
 
 
 def upstream_error_text(payload: Any, status: int) -> str:
@@ -136,6 +182,11 @@ def _consume_event(
             for choice in choices
         ):
             result["ttft_ms"] = round((time.monotonic() - started) * 1000)
+            headers_ms = result["timings"].get("transport_headers_ms")
+            if headers_ms is not None:
+                result["timings"]["first_token_ms"] = round(
+                    max(0.0, result["ttft_ms"] - headers_ms), 1
+                )
     return done
 
 
@@ -159,6 +210,13 @@ async def measure_stream(
             "POST", url, json=payload, headers=headers, timeout=timeout,
         ) as response:
             result["http_status"] = response.status_code
+            response_headers = getattr(response, "headers", None) or {}
+            timing_header = response_headers.get(_TIMING_HEADER)
+            if timing_header:
+                result["timings"].update(_timings_from_header(timing_header))
+                result["timings"]["transport_headers_ms"] = round(
+                    max(0.0, time.monotonic() - started) * 1000, 1
+                )
             if response.status_code < 200 or response.status_code >= 300:
                 data = await response.aread()
                 try:
@@ -186,6 +244,9 @@ async def measure_stream(
         result["error"] = (
             f"probe exceeded total timeout of {timeout:g}s"
             if deadline.expired() else f"TimeoutError: {exc}"[:300]
+        )
+        result["timings"].update(
+            await _pending_stage_timings(client, url)
         )
     except Exception as exc:  # noqa: BLE001 - probes report transport failures
         result["error"] = f"{type(exc).__name__}: {exc}"[:300]
