@@ -37,10 +37,15 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--router-api-keys-file",
         default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
-        help=(
-            "Env-style file with NIM_API_KEYS=... and optional "
-            "OPENCODE_GO_API_KEY=... (default: ./.env)"
+        help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
+    )
+    r.add_argument(
+        "--opencode-go-settings-file",
+        default=os.environ.get(
+            "NIM_OPENCODE_GO_SETTINGS_FILE",
+            "~/.local/share/nim-openai/opencode-go-settings.json",
         ),
+        help="Dashboard-managed OpenCode Go configuration JSON (never an env key)",
     )
     r.add_argument(
         "--router-lifecycle-state",
@@ -188,6 +193,7 @@ def main() -> None:
         router_affinity_ttl_s=args.router_affinity_ttl_s,
         router_api_keys_file=args.router_api_keys_file,
         router_lifecycle_state=args.router_lifecycle_state,
+        opencode_go_settings_file=args.opencode_go_settings_file,
     )
 
     app = create_app(cfg)

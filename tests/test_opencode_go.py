@@ -6,21 +6,26 @@ from typing import Any
 import httpx
 import pytest
 
+import asyncio
+
 from nim_openai import opencode_go
 from nim_openai.config import Config
 from nim_openai.nim_pool import NimKeyPool
 from nim_openai.opencode_go import (
-    OPENCODE_GO_MODELS,
     OPENCODE_GO_UPSTREAM,
     OPENCODE_GO_USER_AGENT,
     OpenCodeGoBackend,
-    load_api_key,
     session_id,
+)
+from nim_openai.opencode_go_settings import (
+    OPENCODE_GO_MODEL_CATALOG,
+    OpenCodeGoSettings,
+    public_model,
 )
 from nim_openai.router import RouterBackend
 from nim_openai.server import create_app
 
-GO_MODEL = OPENCODE_GO_MODELS[0]
+GO_MODEL = public_model("deepseek-v4.1-flash")
 GO_UPSTREAM_MODEL = "deepseek-v4.1-flash"
 
 
@@ -76,6 +81,25 @@ class FakeStreamResponse:
         return self._payload
 
 
+class BlockingStream(FakeStreamResponse):
+    def __init__(self, entered: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__(200)
+        self.entered = entered
+        self.release = release
+        self.closed = False
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        self.closed = True
+        return False
+
+    async def aiter_bytes(self):
+        yield b'data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"first"}}]}\n\n'
+        self.entered.set()
+        await self.release.wait()
+        yield b'data: {"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n'
+        yield b"data: [DONE]\n\n"
+
+
 class FakeClient:
     def __init__(self, responses: dict[str, Any]) -> None:
         self.responses = responses
@@ -104,7 +128,7 @@ class FakeClient:
         return self.responses[url]
 
 
-def make_app(
+async def make_app(
     tmp_path,
     monkeypatch,
     responses: dict[str, Any],
@@ -115,8 +139,14 @@ def make_app(
     key_file = tmp_path / "keys.env"
     lines = [f"NIM_API_KEYS={nim_keys}"]
     if key is not None:
-        lines.append(f"OPENCODE_GO_API_KEY={key}")
+        # A legacy Go env entry must not become a credential source.
+        lines.append("OPENCODE_GO_API_KEY=legacy-env-must-be-ignored")
     key_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    settings_file = tmp_path / "opencode-go-settings.json"
+    if key is not None:
+        OpenCodeGoSettings(str(settings_file)).update({
+            "action": "save_key", "api_key": key,
+        })
     fake = FakeClient(responses)
     monkeypatch.setattr(RouterBackend, "_get_client", lambda self: fake)
     monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
@@ -124,8 +154,16 @@ def make_app(
     cfg = Config(
         router_instances_dir=str(tmp_path / "instances"),
         router_api_keys_file=str(key_file),
+        opencode_go_settings_file=str(settings_file),
     )
     backend = RouterBackend(cfg)
+    if key is not None:
+        await backend.update_opencode_go_settings({
+            "action": "add_model", "model": GO_UPSTREAM_MODEL,
+        })
+        await backend.update_opencode_go_settings({
+            "action": "set_enabled", "enabled": True,
+        })
     app = create_app(cfg, backend=backend)
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test",
@@ -133,16 +171,299 @@ def make_app(
     return backend, client, fake
 
 
-def test_load_api_key_reads_only_the_go_key(tmp_path) -> None:
-    path = tmp_path / "router.env"
-    path.write_text(
-        "# comment\nNIM_API_KEYS=one,two\nOPENCODE_GO_API_KEY='go secret'\n",
-        encoding="utf-8",
+@pytest.mark.asyncio
+async def test_settings_api_persists_models_toggle_and_never_returns_key(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {}, key=None)
+    path = tmp_path / "opencode-go-settings.json"
+    async def mutate(payload):
+        response = await client.post("/control/opencode-go/settings", json=payload)
+        assert response.status_code == 200, response.text
+        assert "go-secret" not in response.text
+        assert "api_key" not in response.json()
+        return response.json()
+
+    initial = (await client.get("/control/opencode-go/settings")).json()
+    assert initial["key_configured"] is False
+    assert initial["active"] is False
+    assert len(initial["catalog"]) == 19
+    await mutate({"action": "save_key", "api_key": "go-secret"})
+    await mutate({"action": "add_model", "model": GO_UPSTREAM_MODEL})
+    await mutate({"action": "add_model", "model": "kimi-k3.1-pro"})
+    enabled = await mutate({"action": "set_enabled", "enabled": True})
+    assert enabled["enabled"] is True and enabled["active"] is True
+    assert [m["public_id"] for m in enabled["models"]] == [
+        GO_MODEL, "opencode-go/kimi-k3.1-pro",
+    ]
+    assert [m["id"] for m in (await client.get("/v1/models")).json()["data"]] == [
+        GO_MODEL, "opencode-go/kimi-k3.1-pro",
+    ]
+    assert path.stat().st_mode & 0o777 == 0o600
+    saved = json.loads(path.read_text())
+    assert saved == {
+        "version": 1, "api_key": "go-secret", "enabled": True,
+        "models": [GO_UPSTREAM_MODEL, "kimi-k3.1-pro"],
+    }
+    restarted = RouterBackend(backend.cfg)
+    assert restarted.opencode_go_settings.snapshot()["active"] is True
+    assert restarted.opencode_go_settings.models == [
+        GO_UPSTREAM_MODEL, "kimi-k3.1-pro",
+    ]
+    assert len(await restarted.models()) == 2
+    await restarted.close()
+
+    backend._probes[GO_MODEL] = {"status": "healthy"}
+    from collections import deque
+    backend._probe_history[GO_MODEL] = deque([{"tps": 20}])
+    disabled = await mutate({"action": "set_enabled", "enabled": False})
+    assert disabled["key_configured"] is True
+    assert disabled["enabled"] is False
+    assert [m["id"] for m in disabled["models"]] == [
+        GO_UPSTREAM_MODEL, "kimi-k3.1-pro",
+    ]
+    assert (await client.get("/v1/models")).json()["data"] == []
+    assert backend.routing_metrics()["opencode_go"]["models"] == []
+    assert backend.routing_metrics()["probes"] == {}
+    assert GO_MODEL not in backend.routing_metrics()["inflight"]
+    rejected = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL, "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert rejected.status_code == 404
+    await mutate({"action": "set_enabled", "enabled": True})
+    await mutate({"action": "delete_model", "model": GO_UPSTREAM_MODEL})
+    assert [m["id"] for m in (await client.get("/v1/models")).json()["data"]] == [
+        "opencode-go/kimi-k3.1-pro",
+    ]
+    cleared = await mutate({"action": "clear_key"})
+    assert cleared["key_configured"] is False
+    assert cleared["enabled"] is False
+    assert cleared["models"]
+    last = await mutate({"action": "delete_model", "model": "kimi-k3.1-pro"})
+    assert last["models"] == []
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_settings_validation_and_failed_save_leave_configuration_unchanged(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    settings_path = tmp_path / "opencode-go-settings.json"
+    original = settings_path.read_bytes()
+    for payload, status in [
+        ({"action": "save_key", "api_key": "has whitespace"}, 400),
+        ({"action": "set_enabled", "enabled": "yes"}, 400),
+        ({"action": "add_model", "model": "not-a-catalog-model"}, 404),
+        ({"action": "delete_model", "model": "kimi-k3.1-pro"}, 404),
+        ({"action": "unknown"}, 400),
+    ]:
+        response = await client.post("/control/opencode-go/settings", json=payload)
+        assert response.status_code == status
+        assert "go-secret" not in response.text
+        assert settings_path.read_bytes() == original
+    invalid = await client.post(
+        "/control/opencode-go/settings",
+        content=b"not-json", headers={"content-type": "application/json"},
     )
-    assert load_api_key(path) == "go secret"
-    path.write_text("OPENCODE_GO_API_KEY=\n", encoding="utf-8")
-    assert load_api_key(path) is None
-    assert load_api_key(tmp_path / "missing.env") is None
+    assert invalid.status_code == 400
+    monkeypatch.setattr(
+        backend.opencode_go_settings, "save",
+        lambda: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    failed = await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "add_model", "model": "kimi-k3.1-pro"},
+    )
+    assert failed.status_code == 500
+    assert failed.json()["error"]["code"] == "settings_persistence_failed"
+    assert backend.opencode_go_settings.models == [GO_UPSTREAM_MODEL]
+    assert backend.opencode_go_settings.enabled is True
+    assert settings_path.read_bytes() == original
+    await client.aclose()
+    await backend.close()
+
+
+def test_settings_corrupt_file_fails_closed(tmp_path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text('{"api_key":"fake-test-key","models":["missing"]}')
+    with pytest.raises(RuntimeError, match="cannot load OpenCode Go settings"):
+        OpenCodeGoSettings(str(path))
+
+
+@pytest.mark.asyncio
+async def test_key_rotation_and_disable_do_not_close_active_stream(
+    tmp_path, monkeypatch,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    blocking = BlockingStream(entered, release)
+    backend, client, fake = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: blocking},
+    )
+    stream = await backend.proxy_chat({
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    async def consume():
+        return b"".join([chunk async for chunk in stream.body_iterator])
+
+    consuming = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    client_before_rotation = backend.opencode_go._client
+    rotated = await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "save_key", "api_key": "new-fake-test-key"},
+    )
+    assert rotated.status_code == 200
+    assert "new-fake-test-key" not in rotated.text
+    assert backend.opencode_go._client is client_before_rotation
+    assert not blocking.closed
+    assert backend.opencode_go._leaves[GO_MODEL].inflight == 1
+    assert backend.routing_metrics()["inflight"][GO_MODEL] == 1
+    disabled = await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "set_enabled", "enabled": False},
+    )
+    assert disabled.status_code == 200
+    assert not blocking.closed
+    assert GO_MODEL not in backend.routing_metrics()["inflight"]
+    rejected = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL, "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert rejected.status_code == 404
+    release.set()
+    body = await asyncio.wait_for(consuming, timeout=2)
+    assert b"data: [DONE]" in body
+    assert blocking.closed
+    assert backend.opencode_go._leaves[GO_MODEL].inflight == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_probe_cannot_reappear_after_settings_change(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_probe(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return "account-1", {"ok": True, "tps": 20, "ttft_ms": 20}
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(backend.opencode_go, "probe_model", blocked_probe)
+    attempt = asyncio.create_task(backend._probe_model_once("opencode_go", GO_MODEL))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "set_enabled", "enabled": False},
+    )
+    release.set()
+    await asyncio.wait_for(attempt, timeout=2)
+    assert GO_MODEL not in backend.routing_metrics()["probes"]
+    assert GO_MODEL not in backend.routing_metrics()["probe_history"]
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_settings_cancellation_does_not_stop_probe_cycle(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+
+    async def blocked_probe(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(backend.opencode_go, "probe_model", blocked_probe)
+    cycle = asyncio.create_task(backend.probe_models())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "set_enabled", "enabled": False},
+    )
+    await asyncio.wait_for(cycle, timeout=2)
+    assert not cycle.cancelled()
+    assert backend.routing_metrics()["probes"] == {}
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_suppressing_probe_cannot_restore_disabled_results(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+
+    async def cancel_suppressing_probe(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Simulate a buggy upstream that converts cancellation to success.
+            return "account-1", {"ok": True, "tps": 20, "ttft_ms": 20}
+        raise AssertionError("settings did not cancel the attempt")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(backend.opencode_go, "probe_model", cancel_suppressing_probe)
+    cycle = asyncio.create_task(backend.probe_models())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "set_enabled", "enabled": False},
+    )
+    await asyncio.wait_for(cycle, timeout=2)
+    assert not cycle.cancelled()
+    assert backend.routing_metrics()["probes"] == {}
+    assert backend.routing_metrics()["probe_history"] == {}
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_close_owns_parent_and_child_probe_cancellation(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def blocked_probe(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(backend.opencode_go, "probe_model", blocked_probe)
+    await backend.startup()
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert backend._probe_attempts
+    await asyncio.wait_for(backend.close(), timeout=2)
+    assert cleaned.is_set()
+    assert backend._probe_task is None
+    assert not backend._probe_attempts
+    assert all(task.done() for task in asyncio.all_tasks() if task is not asyncio.current_task())
+    await client.aclose()
+
+
+def test_env_file_is_not_a_go_key_source(tmp_path) -> None:
+    path = tmp_path / "router.env"
+    path.write_text("NIM_API_KEYS=one,two\nOPENCODE_GO_API_KEY=legacy-secret\n")
+    assert not hasattr(opencode_go, "load_api_key")
+    settings = OpenCodeGoSettings(str(tmp_path / "settings.json"))
+    assert settings.api_key is None
+    assert not settings.configured
+    assert "api_key" not in settings.snapshot()
+    assert "legacy-secret" not in json.dumps(settings.snapshot())
 
 
 def test_session_id_prefers_valid_client_value_and_hashes_fallback() -> None:
@@ -160,7 +481,7 @@ def test_session_id_prefers_valid_client_value_and_hashes_fallback() -> None:
 
 @pytest.mark.asyncio
 async def test_models_hides_go_without_a_key(tmp_path, monkeypatch) -> None:
-    backend, client, _ = make_app(tmp_path, monkeypatch, {}, key=None)
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {}, key=None)
     response = await client.get("/v1/models")
     assert response.status_code == 200
     assert [model["id"] for model in response.json()["data"]] == []
@@ -174,7 +495,7 @@ async def test_models_hides_go_without_a_key(tmp_path, monkeypatch) -> None:
     assert health["opencode_go"] == {
         "configured": False,
         "accounts": 0,
-        "models": [GO_MODEL],
+        "models": [],
         "last_error": None,
         "last_error_age_s": None,
     }
@@ -197,7 +518,7 @@ async def test_non_stream_forwards_headers_and_restores_public_model(
             "prompt_tokens_details": {"cached_tokens": 3},
         },
     })
-    backend, client, fake = make_app(
+    backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: response},
     )
     tools = [{
@@ -257,7 +578,7 @@ async def test_stream_records_usage_and_ttft_and_derives_stable_session(
         b'letion_tokens":9}}\n\n',
         b"data: [DONE]\n\n",
     ))
-    backend, client, fake = make_app(
+    backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
     )
     body = {
@@ -298,7 +619,7 @@ async def test_stream_records_ttft_when_client_stops_after_done(
         b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
         b"data: [DONE]\n\n",
     ))
-    backend, client, _ = make_app(
+    backend, client, _ = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
     )
     response = await backend.proxy_chat(
@@ -339,7 +660,7 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
         if stream else
         FakeHTTPResponse(status, payload, headers={"retry-after": "7"})
     )
-    backend, client, fake = make_app(
+    backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: response},
     )
     result = await client.post("/v1/chat/completions", json={
@@ -363,7 +684,7 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
 async def test_models_and_metrics_carry_go_provider_without_secret(
     tmp_path, monkeypatch,
 ) -> None:
-    backend, client, _ = make_app(
+    backend, client, _ = await make_app(
         tmp_path,
         monkeypatch,
         {OPENCODE_GO_UPSTREAM: FakeHTTPResponse(200, {"model": GO_UPSTREAM_MODEL})},
@@ -394,7 +715,7 @@ async def test_probe_uses_go_session_without_business_counters(
         b'data: {"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
         b"data: [DONE]\n\n",
     ))
-    backend, client, fake = make_app(
+    backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: probe_stream},
     )
     await backend.probe_models()
@@ -421,11 +742,9 @@ async def test_probe_uses_go_session_without_business_counters(
     await backend.close()
 
 
-def test_only_the_deepseek_go_model_is_registered() -> None:
-    assert opencode_go.OPENCODE_GO_MODELS == (GO_MODEL,)
-    assert opencode_go.OPENCODE_GO_UPSTREAM_MODELS == {
-        GO_MODEL: GO_UPSTREAM_MODEL,
-    }
-    assert opencode_go.OPENCODE_GO_MODEL_LABELS == {
-        GO_MODEL: "DeepSeek V4.1 Flash 1017",
-    }
+def test_go_catalog_contains_only_reviewed_chat_completions_models() -> None:
+    assert len(OPENCODE_GO_MODEL_CATALOG) == 19
+    assert GO_UPSTREAM_MODEL in OPENCODE_GO_MODEL_CATALOG
+    assert "grok-4.7" not in OPENCODE_GO_MODEL_CATALOG
+    assert not hasattr(opencode_go, "OPENCODE_GO_MODELS")
+    assert not hasattr(opencode_go, "OPENCODE_GO_UPSTREAM_MODELS")

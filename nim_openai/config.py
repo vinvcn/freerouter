@@ -77,6 +77,10 @@ class Config:
     router_lifecycle_state: str = os.environ.get(
         "NIM_ROUTER_LIFECYCLE_STATE", ""
     )
+    # Dashboard-owned Go settings. This is a file path, never a credential.
+    opencode_go_settings_file: str = os.environ.get(
+        "NIM_OPENCODE_GO_SETTINGS_FILE", ""
+    )
     # One unified-model probe per model group. Probe traffic is excluded
     # from business TPS/request/error counters.
     nim_probe_interval_s: float = float(

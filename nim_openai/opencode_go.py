@@ -1,9 +1,8 @@
-"""OpenCode Go upstream for the OpenCode DeepSeek coding model.
+"""OpenAI-compatible forwarding for dashboard-configured OpenCode Go models.
 
-This is deliberately smaller than :mod:`nim_pool`: Go credentials are a
-single subscription key, never a pool, and the public model name has no
-account alias. The provider still exposes the same per-request accounting
-shape as the NIM pool so the router health and dashboard can reuse it.
+Go credentials are a single subscription key, never a pool, and public model
+names have no account alias. The provider exposes the same per-request
+accounting shape as the NIM pool so router health and dashboard can reuse it.
 """
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,42 +17,17 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
 from .nim_pool import _Leaf
+from .opencode_go_settings import OpenCodeGoSettings, public_model
 from .probe import empty_measurement, measure_stream, upstream_error_text
 from .sse import SseTokenDetector
 
 OPENCODE_GO_UPSTREAM = (
     "https://opencode.ai/inference/go/openai/v1/chat/completions"
 )
-OPENCODE_GO_MODELS: tuple[str, ...] = (
-    "opencode-go/deepseek-v4.1-flash",
-)
-OPENCODE_GO_UPSTREAM_MODELS: dict[str, str] = {
-    OPENCODE_GO_MODELS[0]: "deepseek-v4.1-flash",
-}
-OPENCODE_GO_MODEL_LABELS: dict[str, str] = {
-    OPENCODE_GO_MODELS[0]: "DeepSeek V4.1 Flash 1017",
-}
 OPENCODE_GO_USER_AGENT = "nim-openai-router/1.0"
 OPENCODE_GO_SESSION_HEADER = "x-opencode-session"
 _ACCOUNT_LABEL = "account-1"
 _MAX_SESSION_ID = 200
-
-
-def load_api_key(path: str | Path) -> str | None:
-    """Read ``OPENCODE_GO_API_KEY`` from an env-style file; None when absent."""
-    try:
-        text = Path(path).expanduser().read_text(encoding="utf-8")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, _, value = line.partition("=")
-        if name.strip() != "OPENCODE_GO_API_KEY":
-            continue
-        return value.strip().strip("\"'") or None
-    return None
 
 
 def _not_found(model: str) -> OpenAIError:
@@ -115,14 +88,16 @@ def _complete_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
 
 
 class OpenCodeGoBackend:
-    """Forward the registered Go model with one server-side subscription key."""
+    """Forward dashboard-selected Go models with one server-side key."""
 
-    def __init__(self, cfg: Any, api_key: str | None) -> None:
+    def __init__(self, cfg: Any, settings: OpenCodeGoSettings) -> None:
         self.cfg = cfg
-        self.api_key = api_key
+        self.settings = settings
         self._client: httpx.AsyncClient | None = None
+        # Deleted models keep their counters until active streams finish, but
+        # are not listed or selectable for new requests.
         self._leaves: dict[str, _Leaf] = {
-            model: _Leaf() for model in OPENCODE_GO_MODELS
+            public_model(model): _Leaf() for model in settings.models
         }
         self._probe_inflight = 0
 
@@ -130,7 +105,15 @@ class OpenCodeGoBackend:
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_key)
+        return self.settings.configured
+
+    @property
+    def public_models(self) -> list[str]:
+        return [public_model(model) for model in self.settings.models]
+
+    def ensure_models(self) -> None:
+        for model in self.public_models:
+            self._leaves.setdefault(model, _Leaf())
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -156,13 +139,13 @@ class OpenCodeGoBackend:
         if not model.startswith("opencode-go/"):
             return None
         base = model.partition("@")[0]
-        if base not in OPENCODE_GO_MODELS or "@" in model or not self.configured:
+        if base not in self.public_models or "@" in model or not self.configured:
             raise _not_found(model)
         return base
 
     def _headers(self, session: str) -> dict[str, str]:
         return {
-            "authorization": f"Bearer {self.api_key}",
+            "authorization": f"Bearer {self.settings.api_key}",
             "user-agent": OPENCODE_GO_USER_AGENT,
             OPENCODE_GO_SESSION_HEADER: session,
         }
@@ -269,6 +252,7 @@ class OpenCodeGoBackend:
         session: str | None = None,
     ) -> JSONResponse | StreamingResponse:
         """Forward one Go chat request without exposing the subscription key."""
+        self.resolve(base)
         if started is None:
             started = time.perf_counter()
         leaf = self._leaves[base]
@@ -276,7 +260,7 @@ class OpenCodeGoBackend:
         leaf.requests += 1
         public_model = str(body.get("model") or base)
         payload = dict(body)
-        payload["model"] = OPENCODE_GO_UPSTREAM_MODELS[base]
+        payload["model"] = base.removeprefix("opencode-go/")
         headers = self._headers(session_id(session, body))
         client = self._get_client()
 
@@ -385,12 +369,12 @@ class OpenCodeGoBackend:
         max_tokens: int,
     ) -> tuple[str, dict[str, Any]]:
         """Measure one automatic route without touching business counters."""
-        if not self.configured:
+        if not self.configured or model not in self.public_models:
             result = empty_measurement()
-            result["error"] = "no OpenCode Go API key configured"
+            result["error"] = "OpenCode Go provider or model is disabled"
             return "–", result
         payload = dict(body)
-        payload["model"] = OPENCODE_GO_UPSTREAM_MODELS[model]
+        payload["model"] = model.removeprefix("opencode-go/")
         payload["stream"] = True
         payload["max_tokens"] = max_tokens
         self._probe_inflight += 1
@@ -437,6 +421,8 @@ class OpenCodeGoBackend:
         models_state: dict[str, Any] = {}
         routes = sticky = 0
         for model, leaf in self._leaves.items():
+            if not self.configured or model not in self.public_models:
+                continue
             account = self._leaf_state(leaf)
             models_state[model] = {
                 "inflight": account["inflight"],
@@ -449,7 +435,7 @@ class OpenCodeGoBackend:
         return {
             "configured": self.configured,
             "accounts": 1 if self.configured else 0,
-            "models": list(OPENCODE_GO_MODELS),
+            "models": self.public_models if self.configured else [],
             "routes_total": routes,
             "sticky_routes": sticky,
             "models_state": models_state,
@@ -458,15 +444,16 @@ class OpenCodeGoBackend:
     def health(self) -> dict[str, Any]:
         """Configuration and last error only; the API is never probed here."""
         newest: tuple[float, str] | None = None
-        for leaf in self._leaves.values():
-            if leaf.last_error_ts is None:
+        active_models = set(self.public_models) if self.configured else set()
+        for model, leaf in self._leaves.items():
+            if model not in active_models or leaf.last_error_ts is None:
                 continue
             if newest is None or leaf.last_error_ts > newest[0]:
                 newest = (leaf.last_error_ts, leaf.last_error or "?")
         return {
             "configured": self.configured,
             "accounts": 1 if self.configured else 0,
-            "models": list(OPENCODE_GO_MODELS),
+            "models": self.public_models if self.configured else [],
             "last_error": newest[1] if newest else None,
             "last_error_age_s": (
                 round(time.time() - newest[0], 1) if newest else None
@@ -483,5 +470,5 @@ class OpenCodeGoBackend:
                 "created": 0,
                 "owned_by": "opencode-go",
             }
-            for model in OPENCODE_GO_MODELS
+            for model in self.public_models
         ]

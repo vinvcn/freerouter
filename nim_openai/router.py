@@ -24,10 +24,8 @@ from .errors import OpenAIError
 from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
-from .opencode_go import (
-    OpenCodeGoBackend,
-    load_api_key as load_opencode_go_api_key,
-)
+from .opencode_go import OpenCodeGoBackend
+from .opencode_go_settings import OpenCodeGoSettings
 from .probe import measure_stream, probe_headers
 
 log = logging.getLogger(__name__)
@@ -181,11 +179,57 @@ class RouterBackend:
         self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
         if self.nim_pool.keys:
             log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), keys_file)
-        self.opencode_go = OpenCodeGoBackend(
-            cfg, load_opencode_go_api_key(keys_file)
+        self.opencode_go_settings = OpenCodeGoSettings(
+            cfg.opencode_go_settings_file
         )
+        self._go_settings_lock = asyncio.Lock()
+        self._go_probe_generation = 0
+        self.opencode_go = OpenCodeGoBackend(cfg, self.opencode_go_settings)
         if self.opencode_go.configured:
-            log.info("OpenCode Go provider: configured from %s", keys_file)
+            log.info("OpenCode Go provider: loaded dashboard settings")
+
+    def opencode_go_settings_snapshot(self) -> dict[str, Any]:
+        return self.opencode_go_settings.snapshot()
+
+    async def update_opencode_go_settings(
+        self, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically persist and activate one dashboard settings mutation."""
+        async with self._go_settings_lock:
+            old_key = self.opencode_go_settings.api_key
+            self.opencode_go_settings.update(payload)
+            self.opencode_go.ensure_models()
+            self._go_probe_generation += 1
+            stale_inflight = any(
+                model not in self.opencode_go.public_models
+                for model, leaf in self.opencode_go._leaves.items()
+                if leaf.inflight
+            )
+            go_models = {
+                model
+                for model in (
+                    *self._probes,
+                    *self._probe_history,
+                    *self._probe_attempts,
+                    *self._probe_dispatch,
+                )
+                if model.startswith("opencode-go/")
+            }
+            for model in go_models:
+                self._probes.pop(model, None)
+                self._probe_history.pop(model, None)
+                self._probe_dispatch.pop(model, None)
+                task = self._probe_attempts.pop(model, None)
+                if task is not None and not task.done():
+                    task.cancel()
+            for model in list(self._inflight):
+                if model.startswith("opencode-go/"):
+                    self._inflight.pop(model, None)
+            if stale_inflight:
+                log.debug("retaining Go in-flight counters until streams finish")
+            if old_key != self.opencode_go_settings.api_key:
+                log.info("OpenCode Go API key changed through dashboard")
+            return self.opencode_go_settings_snapshot()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -422,6 +466,9 @@ class RouterBackend:
         return not isinstance(idle, dict) or idle.get("state") != "frozen"
 
     def _load(self, name: str) -> int:
+        if name.startswith("opencode-go/"):
+            leaf = self.opencode_go._leaves.get(name)
+            return leaf.inflight if leaf is not None else 0
         return self._inflight.get(name, 0) + self._probe_inflight.get(name, 0)
 
     def _least_loaded(self, names: list[str]) -> str:
@@ -572,12 +619,24 @@ class RouterBackend:
         )
         self._probe_attempts[model] = task
         try:
-            await task
+            # Settings changes cancel only this attempt, not the parent probe
+            # cycle. A later cycle may probe a re-enabled model again.
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                task.cancel()
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                return
+            raise
         finally:
+            if task.cancelled():
+                # Let the child finish its cleanup before reporting a release.
+                await asyncio.gather(task, return_exceptions=True)
             if self._probe_attempts.get(model) is task:
                 self._probe_attempts.pop(model, None)
 
     async def _probe_model_once(self, provider: str, model: str) -> None:
+        go_generation = self._go_probe_generation
         nonce = uuid.uuid4().hex
         body = {
             "model": model,
@@ -678,6 +737,17 @@ class RouterBackend:
             if selected_name is not None:
                 self._release_probe(selected_name)
             self._probe_dispatch.pop(model, None)
+        current_task = asyncio.current_task()
+        if (
+            provider == "opencode_go"
+            and (
+                current_task is not None and current_task.cancelled()
+                or go_generation != self._go_probe_generation
+                or model not in self.opencode_go.public_models
+                or not self.opencode_go.configured
+            )
+        ):
+            return
         self._probes[model] = state
         # Only valid samples enter detection TPS/TTFT. Failed probes remain
         # visible in _probes, but never fabricate zero-valued measurements.
@@ -813,7 +883,15 @@ class RouterBackend:
             "cache_hit_rate": round(
                 self._cached_tokens_total / self._prompt_tokens_total, 4
             ) if self._prompt_tokens_total else 0.0,
-            "inflight": dict(self._inflight),
+            "inflight": {
+                **self._inflight,
+                **{
+                    model: leaf.inflight
+                    for model, leaf in self.opencode_go._leaves.items()
+                    if model in self.opencode_go.public_models
+                    and self.opencode_go.configured
+                },
+            },
             "lifecycle": self.lifecycle_snapshot(),
             "instance_failures": self._failure_snapshot(),
             "probes": self._probe_snapshot(),
@@ -1045,6 +1123,12 @@ class RouterBackend:
             except asyncio.CancelledError:
                 pass
             self._probe_task = None
+        attempts = list(self._probe_attempts.values())
+        for attempt in attempts:
+            attempt.cancel()
+        if attempts:
+            await asyncio.gather(*attempts, return_exceptions=True)
+        self._probe_attempts.clear()
         await self.nim_pool.close()
         await self.opencode_go.close()
         if self._client is not None:

@@ -152,8 +152,11 @@ opencode run --model nimlocal_ph1/opencode-go/deepseek-v4.1-flash "Explain this 
 
 Reasoning variants append `#low`, `#medium`, `#high`, or `#max` to the configured OpenCode model id
 (forwarded as upstream `reasoning_effort`). Config changes reload automatically.
-DeepSeek V4.1 Flash 1017 is available only when the router has a valid
-`OPENCODE_GO_API_KEY`; otherwise it is absent from `/v1/models`.
+OpenCode Go models are available only when a key has been saved in the local
+[dashboard settings](http://127.0.0.1:8010/opencode-go-settings.html), the
+model has been added, and the provider is enabled. The dashboard catalog lists
+all supported Chat Completions models; register additional selected models in
+your OpenCode client using their `opencode-go/<upstream-model-id>` public id.
 
 Use this model directly through the local OpenAI-compatible API at
 `http://127.0.0.1:8011/v1`. The optional `x-opencode-session` header is
@@ -354,7 +357,7 @@ legacy model aliases or cross-model/provider failover are retained.
 | `nim/google/gemma-4-31b-it` | official NIM API pool | router only |
 | `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
 | `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
-| `opencode-go/deepseek-v4.1-flash` | OpenCode Go subscription, optional | router only |
+| `opencode-go/<upstream-model-id>` | dashboard-selected official Chat Completions models | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
 `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
@@ -594,28 +597,42 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `User-Agent: nim-openai-router/1.0`. There is no account pin or fallback.
   Go `401`/`403`/`429` and normal upstream errors are returned unchanged,
   including `retry-after`, without trying NIM or Playground.
-  Configure one key in the router credential file:
+  Configure the key, provider toggle and models at
+  `http://127.0.0.1:8010/opencode-go-settings.html` (also linked from the
+  permanent dashboard navigation and the Go provider card). The dashboard is
+  the **only** Go key source: `OPENCODE_GO_API_KEY` is not read. Saved keys
+  never appear in GET responses, metrics, logs or browser storage. One key is
+  shared by every added Go model; there is no key pool or cross-provider
+  failover. Disabling the provider preserves its key and models, while
+  removing the last model or clearing the key disables it automatically.
+  New requests for disabled or removed models stop immediately; an active
+  stream may finish, including across a key rotation. Probes for disabled or
+  removed models stop and their old results leave current business views.
 
-  ```dotenv
-  NIM_API_KEYS=existing-key-list
-  OPENCODE_GO_API_KEY=your-key
-  ```
+  The router writes the dashboard configuration atomically to
+  `~/.local/share/nim-openai/opencode-go-settings.json` with mode `0600` and
+  restores it after restart. Set `NIM_OPENCODE_GO_SETTINGS_FILE` or pass
+  `--opencode-go-settings-file` to use another private location. Each settings
+  file belongs to exactly one running router process; do not point concurrent
+  routers at the same JSON file. The dashboard
+  forwards only its same-origin `/api/opencode-go/settings` resource to the
+  loopback router's `/control/opencode-go/settings`; it binds to `127.0.0.1`
+  and must not be exposed to a wider audience.
 
-  For a service-managed private file, copy the template outside the
-  repository, keep mode `0600`, then point the router unit at it:
+  NIM credentials remain in the separate env-style router credential file:
 
   ```bash
   install -m 600 config/router.env.example ~/.local/share/nim-openai/router.env
-  # fill NIM_API_KEYS (if used) and OPENCODE_GO_API_KEY
+  # fill NIM_API_KEYS (if used)
   systemctl --user edit nim-router.service
   # [Service]
   # Environment=NIM_ROUTER_API_KEYS_FILE=%h/.local/share/nim-openai/router.env
   systemctl --user restart nim-router.service
   ```
 
-  Keep both credential families in that file when moving away from `./.env`.
-  The model disappears from `/v1/models` and the dashboard when no key is
-  configured. The current model metadata is 1,000,000 context and 384,000
+  Do not add the Go subscription key to that NIM credential file. Disabled
+  models disappear from `/v1/models` and current dashboard business views.
+  DeepSeek V4.1 Flash metadata is 1,000,000 context and 384,000
   output tokens, with `low`, `high`, and `max` reasoning effort. A `403`
   means the workspace subscription or privacy/region policy does not allow
   the model; fix it in the OpenCode Console rather than retrying locally.
@@ -745,7 +762,8 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
 - Provider hierarchy includes **OpenCode Go** as a separate single-credential
-  provider whenever `OPENCODE_GO_API_KEY` is configured. Its cards, probe,
+  provider whenever it has an active dashboard key and at least one enabled
+  model. Its cards, probe,
   TPS/TTFT, tokens, request/error counts and global trend series reuse the
   provider presentation without mixing provider totals.
 - Playground node status includes the wrapper's idle-freeze snapshot from
@@ -973,6 +991,8 @@ kimi_k3_1_pro.py                 repro / tool-loop client
 nim_openai/                      OpenAI-compatible wrapper (Starlette)
 nim_openai/router.py             unified gateway backend (model → wrapper / provider)
 nim_openai/opencode_go.py        OpenCode Go single-key upstream + usage accounting
+nim_openai/opencode_go_settings.py dashboard-owned Go config, catalog and persistence
+reports/router/opencode-go-settings.html local provider settings UI
 scripts/live_smoke.py            OpenAI SDK smoke test
 scripts/nim-stack.sh             per-instance Chrome + wrapper management
 scripts/nim-systemd.sh           install units; all, or one selected instance

@@ -117,14 +117,11 @@ def dash(monkeypatch, tmp_path):
 
 def test_api_registry_models_have_dashboard_labels(dash) -> None:
     from nim_openai.nim_pool import NIM_MODELS
-    from nim_openai.opencode_go import (
-        OPENCODE_GO_MODEL_LABELS,
-        OPENCODE_GO_MODELS,
-    )
+    from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS
 
     assert set(dash.NIM_MODEL_LABELS) == set(NIM_MODELS)
     assert dash.OPENCODE_GO_MODEL_LABELS == OPENCODE_GO_MODEL_LABELS
-    assert set(dash.OPENCODE_GO_MODEL_LABELS) == set(OPENCODE_GO_MODELS)
+    assert len(dash.OPENCODE_GO_MODEL_LABELS) == 19
 
 
 def test_parse_env_strips_quotes_and_comments(dash) -> None:
@@ -568,10 +565,8 @@ def test_probe_window_filters_missing_and_out_of_range_samples(dash) -> None:
 
 
 def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
-    from nim_openai.opencode_go import OPENCODE_GO_MODELS
-
     now = time.time()
-    model = OPENCODE_GO_MODELS[0]
+    model = "opencode-go/deepseek-v4.1-flash"
     dash.router_state["routing"] = {
         "inflight": {}, "overflow_routes": 0,
         "prompt_tokens_total": 0, "cached_tokens_total": 0,
@@ -966,6 +961,131 @@ def test_overflow_uses_selected_window(dash) -> None:
     assert dash._overflow_series(now, 60) == [[now - 1, 3]]
     dash.router_minutes.append([int((now - 60) // 60) * 60, 0, 3])
     assert sum(v for _, v in dash._overflow_series(now, 7200)) == 7
+
+
+def test_opencode_go_settings_navigation_is_always_available(dash) -> None:
+    html = dash.overview_page()
+    assert 'Provider 设置</span>' in html
+    assert '<span class="nav-icon" aria-hidden="true">Go</span>' in html
+    assert '<span class="nav-label">OpenCode Go</span>' in html
+    assert 'p.id === "opencode-go" ? `<a class="expand provider-settings-link"' in html
+    assert html.count('href="/opencode-go-settings.html"') == 2
+
+
+def test_opencode_go_settings_is_a_standalone_static_page(dash) -> None:
+    page = (ROOT / "reports" / "router" / "opencode-go-settings.html").read_bytes()
+    html = page.decode("utf-8")
+    assert 'id="api-key" type="password"' in html
+    assert 'id="window-selector"' not in html
+    assert "prototype" not in html
+    assert "nim.apiKey" not in html
+    assert 'nim.statsWindow' not in html
+    assert '统一统计窗口' not in html
+    assert '返回看板生效' not in html
+    assert 'id="key-visibility" type="button" aria-pressed="false">显示</button>' in html
+    assert 'id="provider-switch" type="button" role="switch"' in html
+    assert 'id="model-select"' in html
+    assert 'id="add-model"' in html
+    assert 'data-delete-model=' in html
+    assert 'deepseek-v4-pro' in html
+    assert 'kimi-k3.1-pro' in html
+    assert 'grok-4.7' not in html
+    assert 'fetch("/api/opencode-go/settings"' in html
+    assert 'XMLHttpRequest' not in html
+    assert 'href="./index.html" data-dashboard-link' in html
+    assert 'href="/#section-provider-opencode-go"' in html
+
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/opencode-go-settings.html", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get_content_type() == "text/html"
+            assert resp.headers["cache-control"] == "no-store"
+            assert resp.read() == page
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_dashboard_forwards_only_loopback_go_settings(dash, monkeypatch) -> None:
+    requests = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"key_configured":true,"models":[]}'
+
+    def fake_urlopen(request, timeout):
+        requests.append((request, timeout))
+        assert request.full_url.startswith("http://127.0.0.1:8011/")
+        assert "Authorization" not in request.headers
+        return FakeResponse()
+
+    monkeypatch.setattr(dash.urllib.request, "urlopen", fake_urlopen)
+    status, result = dash.opencode_go_settings_action(None)
+    assert status == 200 and result["key_configured"] is True
+    status, _ = dash.opencode_go_settings_action({
+        "action": "save_key", "api_key": "fake-test-key",
+    })
+    assert status == 200
+    assert requests[0][0].method == "GET"
+    assert requests[1][0].method == "POST"
+    assert json.loads(requests[1][0].data) == {
+        "action": "save_key", "api_key": "fake-test-key",
+    }
+
+
+def test_dashboard_settings_forwards_errors_and_live_status(dash, monkeypatch) -> None:
+    seen = []
+
+    def fake_action(payload):
+        seen.append(payload)
+        if payload is None:
+            return 200, {"key_configured": False, "active": False, "models": []}
+        return 503, {"error": {"message": "router offline"}}
+
+    monkeypatch.setattr(dash, "opencode_go_settings_action", fake_action)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/opencode-go/settings", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["cache-control"] == "no-store"
+            assert json.load(resp)["key_configured"] is False
+        request = urllib.request.Request(
+            base + "/api/opencode-go/settings",
+            data=b'{"action":"set_enabled","enabled":false}',
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 503
+        assert json.load(exc.value)["error"]["message"] == "router offline"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert seen == [None, {"action": "set_enabled", "enabled": False}]
+
+
+def test_opencode_go_settings_script_is_valid(dash) -> None:
+    html = dash.OPENCODE_GO_SETTINGS_PAGE.read_text(encoding="utf-8")
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    subprocess.run(["node", "--check"], input=script, text=True, check=True)
 
 
 def test_http_routes(dash) -> None:

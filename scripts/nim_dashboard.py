@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nim_openai.models import model_for_instance  # noqa: E402
+from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS  # noqa: E402
 
 INSTANCES_DIR = os.path.expanduser(
     os.environ.get("NIM_INSTANCES_DIR", "~/.local/share/nim-openai/instances")
@@ -49,7 +50,8 @@ DEFAULT_WINDOW_S = 300
 
 # Unified router (nim-router.service): what clients get told to call.
 ROUTER_PORT = int(os.environ.get("NIM_ROUTER_PORT", "8011"))
-ROUTER_V1 = f"http://127.0.0.1:{ROUTER_PORT}/v1"
+ROUTER_BASE = f"http://127.0.0.1:{ROUTER_PORT}"
+ROUTER_V1 = f"{ROUTER_BASE}/v1"
 DEFAULT_MODEL = os.environ.get(
     "NIM_ROUTER_DEFAULT", "playground/moonshotai/kimi-k3.1-pro"
 )
@@ -59,6 +61,10 @@ DEFAULT_INSTANCE = os.environ.get(
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
 TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
+OPENCODE_GO_SETTINGS_PAGE = (
+    Path(__file__).resolve().parents[1]
+    / "reports" / "router" / "opencode-go-settings.html"
+)
 LIFECYCLE_URL = os.environ.get(
     "NIM_LIFECYCLE_URL", "http://127.0.0.1:8012"
 )
@@ -135,9 +141,6 @@ NIM_MODEL_LABELS = {
     "nim/google/gemma-4-31b-it": "Gemma 4 31B IT",
     "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
-}
-OPENCODE_GO_MODEL_LABELS = {
-    "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1017",
 }
 PLAYGROUND_MODEL_LABELS = {
     "playground/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
@@ -1388,6 +1391,7 @@ PAGE = """
   .sub { color: #8b949e; font-size: 13px; }
   .expand { background: #161b22; border: 1px solid #30363d; border-radius: 5px;
             color: #79c0ff; font-size: 12px; padding: 3px 10px; cursor: pointer; }
+  a.expand { display: inline-flex; align-items: center; text-decoration: none; }
   .expand:hover { border-color: #58a6ff; color: #58a6ff; }
   /* aggregate panel (global vs providers) */
   .aggregate-panel { background: #10161f; border: 1px solid #30363d;
@@ -1585,6 +1589,10 @@ PAGE = """
     </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
+    <span class="nav-section-label">Provider 设置</span>
+    <a class="nav-link" href="/opencode-go-settings.html" title="OpenCode Go 设置">
+      <span class="nav-icon" aria-hidden="true">Go</span><span class="nav-label">OpenCode Go</span>
+    </a>
     <span class="nav-section-label">接入</span>
     <a class="nav-link" href="#connection-guide" title="连接和使用">
       <span class="nav-icon" aria-hidden="true">接</span><span class="nav-label">连接和使用</span>
@@ -2207,6 +2215,7 @@ function providerHTML(p) {
         <span class="probe-summary">检测 TPS / TTFT · <span data-window-label>5min</span><strong data-ps="probe-tps">–</strong><span class="sub"> / </span><strong data-ps="probe-ttft">–</strong></span>
       </div>
       <div class="provider-actions">
+        ${p.id === "opencode-go" ? `<a class="expand provider-settings-link" href="/opencode-go-settings.html">Provider 设置</a>` : ""}
         <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
                 data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
       </div>
@@ -3231,10 +3240,45 @@ def control_action(payload: dict) -> tuple[int, dict]:
         return exc.code, body
 
 
+def opencode_go_settings_action(
+    payload: dict | None,
+) -> tuple[int, dict]:
+    """Forward the reviewed settings resource to the loopback router only."""
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"{ROUTER_BASE}/control/opencode-go/settings",
+        data=data,
+        headers={"content-type": "application/json"},
+        method="GET" if data is None else "POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except (ValueError, OSError):
+            body = {"error": {"message": f"router HTTP {exc.code}"}}
+        return exc.code, body
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return 503, {
+            "error": {
+                "message": "无法连接本地路由，设置未更改。",
+                "type": "server_error",
+                "code": "settings_unavailable",
+            },
+        }
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
+        status = 200
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/api/stats":
+        if path == "/api/opencode-go/settings":
+            status, result = opencode_go_settings_action(None)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
+        elif path == "/api/stats":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
                 window = int(query.get("window", [DEFAULT_WINDOW_S])[0])
@@ -3260,6 +3304,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/instance/"):
             body = detail_page().encode("utf-8")
             ctype = "text/html; charset=utf-8"
+        elif path == "/opencode-go-settings.html":
+            if OPENCODE_GO_SETTINGS_PAGE.is_file():
+                body = OPENCODE_GO_SETTINGS_PAGE.read_bytes()
+            else:
+                body = b"<h1>opencode-go-settings.html not found</h1>"
+            ctype = "text/html; charset=utf-8"
         elif path == "/how-to-connect.html":
             doc = Path(__file__).resolve().parents[1] / "reports" / "router" / "how-to-connect.html"
             if doc.is_file():
@@ -3270,7 +3320,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(body)))
         self.send_header("cache-control", "no-store")
@@ -3279,7 +3329,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
-        if path != "/api/control/models":
+        if path not in {"/api/control/models", "/api/opencode-go/settings"}:
             self.send_error(404)
             return
         try:
@@ -3302,7 +3352,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 status = 400
             else:
-                status, result = control_action(payload)
+                if path == "/api/opencode-go/settings":
+                    status, result = opencode_go_settings_action(payload)
+                else:
+                    status, result = control_action(payload)
                 body = json.dumps(result).encode("utf-8")
         self.send_response(status)
         self.send_header("content-type", "application/json")

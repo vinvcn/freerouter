@@ -336,6 +336,44 @@ async def lifecycle_control_endpoint(request: Request) -> JSONResponse:
     )
 
 
+def _router_for_settings(request: Request) -> Backend | JSONResponse:
+    backend: Backend = request.app.state.backend
+    if not getattr(backend, "is_router", False):
+        return JSONResponse({"ok": False, "error": "router backend required"}, 400)
+    return backend
+
+
+async def opencode_go_settings_endpoint(request: Request) -> JSONResponse:
+    """Read or mutate the dashboard-owned Go config without exposing its key."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    if request.method == "GET":
+        return JSONResponse(
+            backend.opencode_go_settings_snapshot(),
+            headers={"cache-control": "no-store"},
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        snapshot = await backend.update_opencode_go_settings(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    except OSError:
+        log.exception("cannot persist OpenCode Go settings")
+        exc = OpenAIError(
+            "cannot persist OpenCode Go settings; previous configuration retained",
+            status_code=500,
+            code="settings_persistence_failed",
+        )
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
 async def index_endpoint(request: Request) -> JSONResponse:
     cfg: Config = request.app.state.cfg
     return JSONResponse(
@@ -349,6 +387,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/healthz",
                 "/health",
                 "/control/lifecycle",
+                "/control/opencode-go/settings",
                 "/openapi.json",
                 "/docs",
                 "/redoc",
@@ -487,6 +526,11 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/health", health_endpoint, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
+            Route(
+                "/control/opencode-go/settings",
+                opencode_go_settings_endpoint,
+                methods=["GET", "POST"],
+            ),
             Route("/openapi.json", openapi_endpoint, methods=["GET"]),
             Route("/docs", docs_endpoint, methods=["GET"]),
             Route("/redoc", redoc_endpoint, methods=["GET"]),
