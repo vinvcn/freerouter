@@ -262,10 +262,10 @@
         <div class="input-row">
           <input id="api-key" type="password" autocomplete="off" spellcheck="false"
                  placeholder="输入 OpenCode Go API Key" aria-describedby="key-help">
-          <button class="button" id="key-visibility" type="button" aria-pressed="false">显示</button>
+          <button class="button" id="key-visibility" type="button" aria-pressed="false">显示新 Key</button>
         </div>
         <div class="key-actions">
-          <p class="sub" id="key-help">Key 默认隐藏；保存后不显示 Key 内容。</p>
+          <p class="sub" id="key-help">仅显示正在输入的新 Key；已保存的 Key 无法查看，也不会回显。</p>
           <button class="button primary" id="save-key" type="button">保存 Key</button>
         </div>
         <button class="text-button" id="clear-key" type="button">清除已保存的 Key</button>
@@ -463,10 +463,11 @@ function render() {
   toggle.title = ready ? (state.enabled ? "停用 Provider" : "启用 Provider")
     : "需要先保存 Key 并添加至少一个模型";
   byId("key-saved-state").textContent = state.keyConfigured ? "已保存，不回显" : "未配置";
-  byId("key-field-label").textContent = state.keyConfigured ? "替换 API Key（可选）" : "API Key";
+  byId("key-field-label").textContent = state.keyConfigured
+    ? "替换 API Key（可选；已保存的 Key 无法查看）" : "API Key";
   byId("save-key").textContent = state.keyConfigured ? "保存新 Key" : "保存 Key";
   byId("save-key").disabled = state.busy;
-  byId("key-visibility").disabled = state.busy;
+  byId("key-visibility").disabled = state.busy || !byId("api-key").value;
   byId("clear-key").hidden = !state.keyConfigured;
   byId("clear-key").disabled = state.busy;
   byId("summary-key").textContent = state.keyConfigured ? "已配置" : "未配置";
@@ -478,7 +479,7 @@ function render() {
 function hideKeyInput() {
   byId("api-key").value = "";
   byId("api-key").type = "password";
-  byId("key-visibility").textContent = "显示";
+  byId("key-visibility").textContent = "显示新 Key";
   byId("key-visibility").setAttribute("aria-pressed", "false");
 }
 let confirmation = null;
@@ -498,10 +499,20 @@ byId("provider-switch").addEventListener("click", () => {
 });
 byId("key-visibility").addEventListener("click", () => {
   const input = byId("api-key");
+  if (!input.value) {
+    input.focus();
+    note("请先输入新 Key；已保存的 Key 无法查看");
+    return;
+  }
   const showing = input.type === "password";
   input.type = showing ? "text" : "password";
-  byId("key-visibility").textContent = showing ? "隐藏" : "显示";
+  byId("key-visibility").textContent = showing ? "隐藏新 Key" : "显示新 Key";
   byId("key-visibility").setAttribute("aria-pressed", String(showing));
+});
+byId("api-key").addEventListener("input", () => {
+  const input = byId("api-key");
+  if (!input.value) hideKeyInput();
+  byId("key-visibility").disabled = state.busy || !input.value;
 });
 byId("save-key").addEventListener("click", () => {
   const input = byId("api-key");

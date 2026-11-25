@@ -1064,7 +1064,10 @@ def test_opencode_go_settings_is_a_standalone_static_page(dash) -> None:
     assert 'nim.statsWindow' not in html
     assert '统一统计窗口' not in html
     assert '返回看板生效' not in html
-    assert 'id="key-visibility" type="button" aria-pressed="false">显示</button>' in html
+    assert 'id="key-visibility" type="button" aria-pressed="false">显示新 Key</button>' in html
+    assert "仅显示正在输入的新 Key；已保存的 Key 无法查看，也不会回显。" in html
+    assert 'byId("key-visibility").disabled = state.busy || !byId("api-key").value;' in html
+    assert 'byId("api-key").addEventListener("input"' in html
     assert 'id="provider-switch" type="button" role="switch"' in html
     assert 'id="model-select"' in html
     assert 'id="add-model"' in html
