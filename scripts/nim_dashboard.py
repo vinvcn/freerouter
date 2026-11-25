@@ -166,10 +166,11 @@ _scope_ttft_cum: dict[str, tuple[float, int]] = {}
 def record_scope_sample(
     scope: str, now: float, cum: dict | None, inflight: int | None,
     source_uptime: float | None = None,
+    baseline: bool = True,
 ) -> None:
-    """Diff counters, rebasing when the source process has restarted."""
+    """Diff counters, counting scopes introduced between baseline rounds."""
     _scope_started.setdefault(scope, now)
-    _record_ttft_sample(scope, now, cum)
+    _record_ttft_sample(scope, now, cum, baseline=baseline)
     rows = _scope_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
     uptime_key = f"{scope}|uptime"
     previous_uptime = _scope_cum.get(uptime_key)
@@ -194,9 +195,10 @@ def record_scope_sample(
     previous = _scope_cum.get(scope)
     _scope_cum[scope] = current
     if previous is None:
-        _record_ttft_delta(scope, now, 0.0, 0)
-        rows.append([now, 0, 0, 0, 0, 0, inflight])
-        return
+        if baseline:
+            rows.append([now, 0, 0, 0, 0, 0, inflight])
+            return
+        previous = (0, 0, 0, 0, 0)
     ptok_d, ctok_d, cached_d, req_d, err_d = (
         max(0, cur - old) for cur, old in zip(current, previous)
     )
@@ -219,7 +221,10 @@ def record_scope_sample(
         hours.append([slot] + values)
 
 
-def _record_ttft_sample(scope: str, now: float, cum: dict | None) -> None:
+def _record_ttft_sample(
+    scope: str, now: float, cum: dict | None, *,
+    baseline: bool = True,
+) -> None:
     """Diff completed streams; never infer TTFT from duration or token usage."""
     rows = _scope_ttft_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
     if cum is None or cum.get("ttft_ms_total") is None:
@@ -231,7 +236,11 @@ def _record_ttft_sample(scope: str, now: float, cum: dict | None) -> None:
     previous = _scope_ttft_cum.get(scope)
     _scope_ttft_cum[scope] = current
     if previous is None:
-        _record_ttft_delta(scope, now, 0.0, 0)
+        _record_ttft_delta(
+            scope, now,
+            0.0 if baseline else current[0],
+            0 if baseline else current[1],
+        )
         return
     if current[0] < previous[0] or current[1] < previous[1]:
         # Counters reset on restart; everything in the new counter is new.
@@ -736,6 +745,8 @@ def probe_window(samples, now: float, window: float = DEFAULT_WINDOW_S) -> dict:
 def router_poll_loop() -> None:
     """Poll only /metrics: never wake a Playground tab for the dashboard."""
     url = f"http://127.0.0.1:{ROUTER_PORT}/metrics"
+    router_uptime: float | None = None
+    baseline_round = True
     while True:
         routing = None
         try:
@@ -747,6 +758,13 @@ def router_poll_loop() -> None:
             now = time.time()
             record_router_sample(routing, now)
             if routing:
+                uptime = metrics.get("uptime_s")
+                if (
+                    router_uptime is not None and uptime is not None
+                    and uptime < router_uptime
+                ):
+                    baseline_round = True
+                router_uptime = uptime
                 # Playground-level cache source: only the router counts
                 # cached prompt tokens for wrapper traffic.
                 record_scope_sample("playground", now, {
@@ -783,7 +801,9 @@ def router_poll_loop() -> None:
                                 },
                                 int(st.get("inflight") or 0),
                                 source_uptime=metrics.get("uptime_s"),
+                                baseline=baseline_round,
                             )
+                baseline_round = False
             else:
                 record_scope_sample("playground", now, None, None)
             router_state["routing"] = routing

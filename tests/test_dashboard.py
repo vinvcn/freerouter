@@ -839,6 +839,88 @@ def test_scope_window_counter_reset_and_actual_coverage(dash, monkeypatch) -> No
     assert dash.api_stats("not-a-window")["window"]["seconds"] == 300
 
 
+def test_first_router_snapshot_establishes_counter_epoch(dash) -> None:
+    dash.record_scope_sample(
+        "opencode-go|opencode-go/deepseek-v4.1-flash|account-1",
+        10_000.0,
+        {"requests": 2, "ttft_ms_total": 300, "ttft_samples_total": 1},
+        0,
+        source_uptime=100.0,
+        baseline=True,
+    )
+    assert dash.scope_window(
+        ["opencode-go|opencode-go/deepseek-v4.1-flash|account-1"],
+        10_000.0,
+        60,
+    )["requests_window"] == 0
+
+
+def test_dynamic_api_scope_counts_its_first_observed_business_totals(dash) -> None:
+    scope = "opencode-go|opencode-go/deepseek-v4.1-flash|account-1"
+    now = 10_000.0
+    dash.record_scope_sample(
+        "opencode-go|opencode-go/hy4-flash-free|account-1",
+        now, {"requests": 2, "ttft_ms_total": 300, "ttft_samples_total": 1},
+        0, source_uptime=100.0, baseline=True,
+    )
+    dash.record_scope_sample(
+        scope, now + 1,
+        {
+            "prompt_tokens": 70, "completion_tokens": 43,
+            "requests": 2, "errors": 0,
+            "ttft_ms_total": 300, "ttft_samples_total": 1,
+        },
+        0, source_uptime=101.0, baseline=False,
+    )
+    result = dash.scope_window([scope], now + 1, 60)
+    assert result["requests_window"] == 2
+    assert result["errors_window"] == 0
+    assert result["tokens_window"] == {"input": 70, "output": 43, "cached": 0}
+    assert result["ttft_ms"] == 300
+    assert result["ttft_samples"] == 1
+
+
+def test_dynamic_scope_first_nonzero_totals_are_not_a_second_baseline(dash) -> None:
+    scope = "opencode-go|opencode-go/deepseek-v4.1-flash|account-1"
+    now = 10_000.0
+    dash.record_scope_sample(
+        scope, now, {"requests": 0, "ttft_ms_total": 0, "ttft_samples_total": 0},
+        0, source_uptime=100.0, baseline=True,
+    )
+    dash.record_scope_sample(
+        scope, now + 1,
+        {"requests": 0, "ttft_ms_total": 0, "ttft_samples_total": 0},
+        0, source_uptime=101.0, baseline=False,
+    )
+    dash.record_scope_sample(
+        scope, now + 2,
+        {
+            "prompt_tokens": 70, "completion_tokens": 43,
+            "requests": 2, "ttft_ms_total": 300, "ttft_samples_total": 1,
+        },
+        0, source_uptime=102.0, baseline=False,
+    )
+    result = dash.scope_window([scope], now + 2, 60)
+    assert result["requests_window"] == 2
+    assert result["tokens_window"]["input"] == 70
+    assert result["ttft_ms"] == 300
+    assert result["ttft_samples"] == 1
+
+
+def test_dynamic_scope_in_new_router_epoch_still_starts_at_zero(dash) -> None:
+    scope = "opencode-go|opencode-go/deepseek-v4.1-flash|account-1"
+    now = 10_000.0
+    dash.record_scope_sample(
+        scope, now, {"requests": 2}, 0,
+        source_uptime=100.0, baseline=True,
+    )
+    dash.record_scope_sample(
+        scope, now + 1, {"requests": 3}, 0,
+        source_uptime=1.0, baseline=True,
+    )
+    assert dash.scope_window([scope], now + 1, 60)["requests_window"] == 0
+
+
 def test_scope_window_uptime_reset_starts_new_counter_epoch(dash) -> None:
     now = 10_000.0
     counters = {
