@@ -114,13 +114,109 @@ async def test_launcher_creates_missing_model_in_dedicated_context(monkeypatch):
             return {"hcaptcha": "object", "widget": True}
 
     cdp = FakeCDP()
-    result = await chrome._ensure_model_tab(cdp, model)
+    result = await chrome._ensure_model_tab(cdp, model, pause_nebula=False)
     assert result["target_id"] == "step"
     assert cdp.created == {
         "url": model.page_url,
         "browserContextId": "step-context",
         "background": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_launcher_pause_creates_blank_then_installs_before_navigation(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    model = PLAYGROUND_MODELS[0]
+    calls = []
+
+    class FakeCDP:
+        async def send(self, method, params=None, *, session_id=None):
+            calls.append((method, params or {}))
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "context"}
+            if method == "Target.createTarget":
+                return {"targetId": "target"}
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "early"}
+            return {}
+
+        async def attach(self, target_id):
+            return "session"
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            return {"installed": True, "paused": True}
+
+    cdp = FakeCDP()
+    monkeypatch.setattr(chrome, "time", __import__("types").SimpleNamespace(
+        monotonic=iter(range(40)).__next__,
+    ))
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(chrome.asyncio, "sleep", no_sleep)
+    try:
+        await chrome._ensure_model_tab(cdp, model, pause_nebula=True)
+    except RuntimeError as exc:
+        # The fake target does not perform real navigation; assert the calls
+        # preceding the expected bounded readiness failure.
+        assert "was not created" in str(exc)
+    methods = [call[0] for call in calls]
+    created = next(params for method, params in calls if method == "Target.createTarget")
+    assert created["url"] == "about:blank"
+    assert methods.index("Page.enable") < methods.index("Page.addScriptToEvaluateOnNewDocument")
+    assert methods.index("Page.addScriptToEvaluateOnNewDocument") < methods.index("Page.navigate")
+
+
+@pytest.mark.asyncio
+async def test_launcher_new_tab_navigation_failure_cleans_context(monkeypatch):
+    chrome = load_chrome(monkeypatch)
+    model = PLAYGROUND_MODELS[0]
+    calls = []
+
+    class FakeCDP:
+        async def send(self, method, params=None, *, session_id=None):
+            calls.append((method, params or {}))
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "context"}
+            if method == "Target.createTarget":
+                return {"targetId": "target"}
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "early"}
+            return {}
+
+        async def attach(self, target_id):
+            return "session"
+
+        async def evaluate(self, session_id, expression, **kwargs):
+            return {"installed": True, "paused": True}
+
+    cdp = FakeCDP()
+    monkeypatch.setattr(chrome, "time", __import__("types").SimpleNamespace(
+        monotonic=iter(range(40)).__next__,
+    ))
+
+    async def no_sleep(delay):
+        pass
+
+    monkeypatch.setattr(chrome.asyncio, "sleep", no_sleep)
+    with pytest.raises(RuntimeError, match="was not created"):
+        await chrome._ensure_model_tab(cdp, model, pause_nebula=True)
+    methods = [call[0] for call in calls]
+    assert "Target.closeTarget" in methods
+    assert "Target.disposeBrowserContext" in methods
+
+
+def test_nebula_cli_requires_explicit_websocket_and_model(monkeypatch, capsys):
+    chrome = load_chrome(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["ph_chrome.py", "nebula", "pause"])
+    with pytest.raises(SystemExit):
+        chrome.main()
+    assert "--ws" in capsys.readouterr().err
 
 
 def test_launcher_display_override_reaches_chrome(monkeypatch, tmp_path):
@@ -207,7 +303,13 @@ def test_recreate_tabs_closes_stuck_and_recreates_in_fresh_context(
         async def connect(self):
             pass
 
-        async def send(self, method, params=None):
+        async def send(self, method, params=None, *, session_id=None):
+            if method == "Page.enable":
+                return {}
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "early"}
+            if method == "Page.navigate":
+                return {}
             if method == "Target.getTargets":
                 if self.created:
                     return {"targetInfos": [
@@ -244,7 +346,7 @@ def test_recreate_tabs_closes_stuck_and_recreates_in_fresh_context(
 
     assert cdp.closed == ["stuck"]
     assert cdp.created == {
-        "url": model.page_url,
+        "url": "about:blank",
         "browserContextId": "fresh-context",
         "background": False,
     }
@@ -268,7 +370,13 @@ async def test_heal_tabs_keeps_ready_tab_and_rebuilds_stuck_one(monkeypatch):
         async def connect(self):
             pass
 
-        async def send(self, method, params=None):
+        async def send(self, method, params=None, *, session_id=None):
+            if method == "Page.enable":
+                return {}
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "early"}
+            if method == "Page.navigate":
+                return {}
             if method == "Target.getTargets":
                 return {"targetInfos": list(self.targets)}
             if method == "Target.closeTarget":
@@ -306,7 +414,7 @@ async def test_heal_tabs_keeps_ready_tab_and_rebuilds_stuck_one(monkeypatch):
 
     assert cdp.closed == ["stuck-step"]
     assert cdp.created == {
-        "url": stuck_model.page_url,
+        "url": "about:blank",
         "browserContextId": "heal-context",
         "background": False,
     }

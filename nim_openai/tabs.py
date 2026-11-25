@@ -14,6 +14,7 @@ from typing import Any
 
 from .cdp import CDPClient
 from .models import PlaygroundModel
+from .nebula_raf import navigate_with_nebula_control, nebula_control
 from .tokens import STATE_JS
 
 
@@ -91,8 +92,13 @@ async def ensure_model_tab(
     *,
     timeout_s: float = 75,
     fresh: bool = False,
+    nebula_paused: bool = True,
 ) -> dict[str, Any]:
-    """Create or adopt one model tab, optionally replacing a broken one."""
+    """Create or adopt one model tab, optionally replacing a broken one.
+
+    Nebula control is installed before navigation on new tabs unless explicitly
+    disabled. Adopting an existing page never reloads or changes its animation.
+    """
     cdp = CDPClient(ws_url, timeout=20)
     await cdp.connect()
     try:
@@ -111,33 +117,71 @@ async def ensure_model_tab(
                 pass
 
         new_context: str | None = None
+        target_id: str | None = None
+        state: dict[str, Any] = {}
         if page is None:
             context = await cdp.send(
                 "Target.createBrowserContext", {"disposeOnDetach": False},
             )
             new_context = str(context["browserContextId"])
-            created = await cdp.send(
-                "Target.createTarget",
-                {
-                    "url": model.page_url,
-                    "browserContextId": new_context,
-                    "background": False,
-                },
-            )
-            target_id = str(created["targetId"])
-            page = await _wait_page(cdp, target_id, model, min(45, timeout_s))
-            if page is None:
-                raise RuntimeError(f"Playground tab was not created: {model.public_id}")
+            try:
+                created = await cdp.send(
+                    "Target.createTarget",
+                    {
+                        "url": "about:blank" if nebula_paused else model.page_url,
+                        "browserContextId": new_context,
+                        "background": False,
+                    },
+                )
+                target_id = str(created["targetId"])
+                if nebula_paused:
+                    await navigate_with_nebula_control(
+                        cdp, target_id, model.page_url, paused=True,
+                    )
+                page = await _wait_page(cdp, target_id, model, min(45, timeout_s))
+                if page is None:
+                    raise RuntimeError(
+                        f"Playground tab was not created: {model.public_id}",
+                    )
+                session_id = await cdp.attach(target_id)
+                state = await _wait_widget(
+                    cdp, session_id, max(5, timeout_s - 20),
+                )
+                if not (
+                    state.get("hcaptcha") == "object"
+                    and state.get("widget") is True
+                ):
+                    raise RuntimeError(
+                        f"Playground tab is not ready: {model.public_id}: {state}"
+                    )
+            except Exception:
+                if target_id is not None:
+                    try:
+                        await cdp.send(
+                            "Target.closeTarget", {"targetId": target_id},
+                        )
+                    except Exception:
+                        pass
+                try:
+                    await cdp.send(
+                        "Target.disposeBrowserContext",
+                        {"browserContextId": new_context},
+                    )
+                except Exception:
+                    pass
+                raise
 
         session_id = await cdp.attach(str(page["targetId"]))
-        state = await _wait_widget(
-            cdp, session_id, max(5, timeout_s - 20),
-        )
-        ready = state.get("hcaptcha") == "object" and state.get("widget") is True
-        if not ready:
-            raise RuntimeError(
-                f"Playground tab is not ready: {model.public_id}: {state}"
+        if new_context is None:
+            state = await _wait_widget(
+                cdp, session_id, max(5, timeout_s - 20),
             )
+            if not (
+                state.get("hcaptcha") == "object" and state.get("widget") is True
+            ):
+                raise RuntimeError(
+                    f"Playground tab is not ready: {model.public_id}: {state}"
+                )
         await _label_tab(cdp, session_id, model, node_label)
         return {
             "target_id": page["targetId"],
@@ -229,6 +273,12 @@ async def model_tab_health(
 
 def ensure_model_tab_sync(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return asyncio.run(ensure_model_tab(*args, **kwargs))
+
+
+def nebula_control_sync(
+    ws_url: str, model: PlaygroundModel, action: str,
+) -> dict[str, Any]:
+    return asyncio.run(nebula_control(ws_url, model.page_url_substr, action))
 
 
 def close_model_tabs_sync(*args: Any, **kwargs: Any) -> int:

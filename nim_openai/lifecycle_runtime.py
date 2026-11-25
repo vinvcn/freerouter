@@ -43,6 +43,16 @@ class NodeSpec:
     proxy: str
     headless: bool = False
     chrome_profile: str | None = None
+    nebula_pause: bool = True
+    # A present legacy list is an allow-list; absent means every Playground.
+    nebula_pause_models: tuple[str, ...] | None = None
+
+    def pauses_nebula(self, public_id: str) -> bool:
+        if not self.nebula_pause:
+            return False
+        if self.nebula_pause_models is not None:
+            return public_id in self.nebula_pause_models
+        return True
 
 
 @dataclass(frozen=True)
@@ -382,6 +392,7 @@ class BaseRuntime:
             raise RuntimeError("node Chrome WebSocket endpoint is missing")
         return ensure_model_tab_sync(
             ws, model.as_model(), node.label, fresh=fresh,
+            nebula_paused=node.pauses_nebula(model.public_id),
         )
 
     def close_model_tabs(self, model: ModelSpec, node: NodeSpec) -> int:
@@ -628,6 +639,11 @@ class LocalRuntime(BaseRuntime):
                 "NIM_INSTANCE_LABEL": node.chrome_instance,
                 "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
                 "NIM_PLAYGROUND_PAGES_FILE": str(self.config.pages_file(node)),
+                "NIM_NEBULA_PAUSE": "1" if node.nebula_pause else "0",
+                "NIM_NEBULA_PAUSE_PAGES": (
+                    ",".join(node.nebula_pause_models)
+                    if node.nebula_pause_models is not None else ""
+                ),
             }
         )
         log_path = node_dir / "chrome-ph.log"
@@ -824,6 +840,11 @@ def load_config(path: str | Path) -> LifecycleConfig:
             proxy=str(item["proxy"]),
             headless=bool(item.get("headless", False)),
             chrome_profile=item.get("chrome_profile"),
+            nebula_pause=item.get("nebula_pause", True) is not False,
+            nebula_pause_models=(
+                tuple(str(model) for model in item["nebula_pause_models"])
+                if item.get("nebula_pause_models") is not None else None
+            ),
         )
         for item in raw.get("nodes") or []
     )

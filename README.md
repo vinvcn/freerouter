@@ -248,6 +248,26 @@ selects enabled registry models; unverified models stay disabled. `start`
 closes leftover blank tabs and an older "PH-CHROME" landing tab, never a
 matching or other model's active Playground tab.
 
+Nebula rAF control is **enabled by default for every new Playground tab**. Set
+`nebula_pause: false` on a lifecycle node or `NIM_NEBULA_PAUSE=0` in a Chrome
+launcher environment to opt out. A present legacy `nebula_pause_models` /
+`NIM_NEBULA_PAUSE_PAGES` list remains an exact allow-list; leave it absent for
+all current and future Playground models. New tabs install the reversible
+controller before navigation; existing tabs are adopted without a reload.
+
+The controller matches only the verified current and legacy Nebula chunks
+(`2byb0u2k1gvgd.js` and `2pu-5ges11duc.js`). Unknown chunks fail open through
+native rAF; a site redeploy requires a fresh trace. Other rAF callbacks,
+hCaptcha and model requests are not intercepted. Explicit `pause`, `resume` and
+`restore` operations require an intentionally selected WebSocket and model:
+
+```bash
+python3 scripts/ph_chrome.py nebula pause \
+  --ws ws://127.0.0.1:PORT/devtools/browser/UUID \
+  --model playground/moonshotai/kimi-k3.1-pro
+# Use resume to keep instrumentation, or restore to return native rAF APIs.
+```
+
 The browser WebSocket URL is saved to
 `~/.local/share/nim-openai/ph-chrome.ws`. Run `start` before starting the
 wrapper. While the wrapper is attached it owns the browser-level CDP
@@ -331,6 +351,8 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_CDP_WS_FILE` | shared Chrome's CDP WebSocket file |
 | `NIM_PLAYGROUND_PAGES` | optional comma-separated enabled public model ids for the launcher |
 | `NIM_PLAYGROUND_PAGES_FILE` | controller-managed JSON allow-list for tabs on this node (default `<instance>/playground-models.json`) |
+| `NIM_NEBULA_PAUSE` | `0` opts out of the default Nebula pause for every new Playground tab on this Chrome (default `1`) |
+| `NIM_NEBULA_PAUSE_PAGES` | optional legacy exact model allow-list; when absent, all new Playground tabs pause. Unknown chunks fail open and existing tabs are not reloaded |
 | `NIM_MONITOR_PROBE_KEY` | private signed-probe credential shared by router and wrapper |
 | `NIM_ALLOW_UNVERIFIED_MODEL` | `1` lets the lifecycle controller start a registry-disabled model |
 | `NIM_LIFECYCLE_MANAGED` | `1` marks a controller-owned wrapper env; bulk pruning preserves it |

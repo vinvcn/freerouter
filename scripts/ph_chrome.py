@@ -11,6 +11,11 @@ Commands:
     python3 scripts/ph_chrome.py status
     python3 scripts/ph_chrome.py stop
     python3 scripts/ph_chrome.py recreate-tabs
+    python3 scripts/ph_chrome.py nebula pause|resume|restore --ws WS --model PUBLIC_ID
+
+Nebula control is enabled for new Playground tabs by default and affects only
+the observed Nebula rAF sources. It never reloads a page, handles CAPTCHA, or
+sends a model request.
 """
 
 from __future__ import annotations
@@ -34,6 +39,10 @@ sys.path.insert(0, str(ROOT))
 
 from nim_openai.cdp import CDPClient  # noqa: E402
 from nim_openai.models import PLAYGROUND_MODELS, PlaygroundModel  # noqa: E402
+from nim_openai.nebula_raf import (  # noqa: E402
+    navigate_with_nebula_control,
+    nebula_control,
+)
 from nim_openai.tokens import STATE_JS  # noqa: E402
 
 CHROME_BIN = (
@@ -75,6 +84,19 @@ PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1])
 INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")
 NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
 HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
+
+
+def nebula_paused(model: PlaygroundModel) -> bool:
+    if os.environ.get("NIM_NEBULA_PAUSE", "1").strip().lower() in {
+        "0", "false", "no", "off",
+    }:
+        return False
+    selected = {
+        item.strip() for item in os.environ.get("NIM_NEBULA_PAUSE_PAGES", "").split(",")
+        if item.strip()
+    }
+    # Unset means every Playground. An explicit legacy list remains an allow-list.
+    return model.public_id in selected if selected else True
 
 
 def managed_page_list() -> bool:
@@ -248,9 +270,11 @@ def launch_chrome() -> None:
 
 
 async def _ensure_model_tab(
-    cdp: CDPClient, model: PlaygroundModel,
+    cdp: CDPClient, model: PlaygroundModel, *, pause_nebula: bool | None = None,
 ) -> dict[str, object]:
-    """Create one page, or adopt a matching page without closing any model tab."""
+    """Create a default-paused page, or adopt without reloading its scripts."""
+    if pause_nebula is None:
+        pause_nebula = nebula_paused(model)
     targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
     page = next(
         (
@@ -260,41 +284,83 @@ async def _ensure_model_tab(
         ),
         None,
     )
+    context_id: str | None = None
+    target_id: str | None = None
+    state: dict[str, object] = {}
     if page is None:
         context = await cdp.send(
             "Target.createBrowserContext", {"disposeOnDetach": False},
         )
-        created = await cdp.send(
-            "Target.createTarget", {
-                "url": model.page_url,
-                "browserContextId": context["browserContextId"],
-                "background": False,
-            },
-        )
-        target_id = created["targetId"]
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
-            page = next((t for t in targets if t.get("targetId") == target_id), None)
-            if page and model.page_url_substr in (page.get("url") or ""):
-                break
-            await asyncio.sleep(0.5)
+        context_id = str(context["browserContextId"])
+        try:
+            created = await cdp.send(
+                "Target.createTarget", {
+                    "url": "about:blank" if pause_nebula else model.page_url,
+                    "browserContextId": context_id,
+                    "background": False,
+                },
+            )
+            target_id = str(created["targetId"])
+            if pause_nebula:
+                await navigate_with_nebula_control(
+                    cdp, target_id, model.page_url, paused=True,
+                )
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                targets = (await cdp.send("Target.getTargets")).get("targetInfos", [])
+                page = next(
+                    (t for t in targets if t.get("targetId") == target_id), None,
+                )
+                if page and model.page_url_substr in (page.get("url") or ""):
+                    break
+                await asyncio.sleep(0.5)
+            if page is None:
+                raise RuntimeError(f"Playground tab was not created: {model.public_id}")
+            session_id = await cdp.attach(target_id)
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                try:
+                    state = await cdp.evaluate(
+                        session_id, STATE_JS, await_promise=False, timeout=10,
+                    )
+                except Exception as exc:
+                    state = {"error": str(exc)}
+                if state.get("hcaptcha") == "object" and state.get("widget") is True:
+                    break
+                await asyncio.sleep(1)
+            if not (
+                state.get("hcaptcha") == "object" and state.get("widget") is True
+            ):
+                raise RuntimeError(f"Playground tab is not ready: {model.public_id}: {state}")
+        except Exception:
+            if target_id is not None:
+                try:
+                    await cdp.send("Target.closeTarget", {"targetId": target_id})
+                except Exception:
+                    pass
+            try:
+                await cdp.send(
+                    "Target.disposeBrowserContext", {"browserContextId": context_id},
+                )
+            except Exception:
+                pass
+            raise
     if page is None:
         raise RuntimeError(f"Playground tab was not created: {model.public_id}")
 
     session_id = await cdp.attach(page["targetId"])
-    state: dict[str, object] = {}
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        try:
-            state = await cdp.evaluate(
-                session_id, STATE_JS, await_promise=False, timeout=10,
-            )
-        except Exception as exc:  # page may be navigating
-            state = {"error": str(exc)}
-        if state.get("hcaptcha") == "object" and state.get("widget") is True:
-            break
-        await asyncio.sleep(1)
+    if context_id is None:
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                state = await cdp.evaluate(
+                    session_id, STATE_JS, await_promise=False, timeout=10,
+                )
+            except Exception as exc:  # page may be navigating
+                state = {"error": str(exc)}
+            if state.get("hcaptcha") == "object" and state.get("widget") is True:
+                break
+            await asyncio.sleep(1)
     title = f"{model.public_id} | {NODE_LABEL}"
     label = json.dumps(title, ensure_ascii=False)
     await cdp.evaluate(
@@ -326,7 +392,9 @@ async def ensure_tabs(ws_url: str) -> list[dict[str, object]]:
         pages = []
         for model in enabled_models():
             try:
-                info = await _ensure_model_tab(cdp, model)
+                info = await _ensure_model_tab(
+                    cdp, model, pause_nebula=nebula_paused(model)
+                )
             except Exception as exc:
                 info = {"model": model.public_id, "widget": False, "error": str(exc)}
             pages.append(info)
@@ -626,10 +694,22 @@ def cmd_serve() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["start", "serve", "status", "stop", "recreate-tabs"],
+        "command", choices=["start", "serve", "status", "stop", "recreate-tabs", "nebula"],
     )
+    parser.add_argument("action", choices=["pause", "resume", "restore"], nargs="?")
+    parser.add_argument("--ws", help="explicit isolated Chrome WebSocket; never inferred")
+    parser.add_argument("--model", help="exact public model id")
     args = parser.parse_args()
-    if args.command == "start":
+    if args.command == "nebula":
+        if not args.action or not args.ws or not args.model:
+            parser.error("nebula requires an action, --ws, and --model")
+        model = next((item for item in PLAYGROUND_MODELS if item.public_id == args.model), None)
+        if model is None:
+            parser.error("unknown public model id")
+        print(json.dumps(asyncio.run(nebula_control(
+            args.ws, model.page_url_substr, args.action
+        )), indent=2))
+    elif args.command == "start":
         cmd_start()
     elif args.command == "serve":
         cmd_serve()
