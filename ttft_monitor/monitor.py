@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
 
 from nim_openai.cdp import CDPClient  # noqa: E402
 from nim_openai.config import Config  # noqa: E402
+from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
 from nim_openai.errors import (  # noqa: E402
     TokenUnavailable, UpstreamHTTPError, UpstreamProtocolError, UpstreamTimeout,
 )
@@ -978,6 +979,31 @@ def error_code_for(exc: Exception, phase: str) -> str:
     return "browser_error" if phase in {"browser", "mint"} else "unexpected_error"
 
 
+def worker_nebula_state(worker: Any) -> dict[str, Any]:
+    state = getattr(worker, "nebula_state", None)
+    if isinstance(state, dict):
+        return state
+    return {"status": "unverified", "reason": "Worker 尚未启动"}
+
+
+def classify_worker_nebula(state: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify a Playground page's read-only Nebula controller evidence."""
+    if not isinstance(state, dict):
+        return {"status": "unverified", "reason": "控制器状态不可读"}
+    if not state.get("installed"):
+        if state.get("error"):
+            return {"status": "unverified", "reason": str(state["error"])}
+        return {"status": "missing", "reason": "控制器丢失或旧页面未安装"}
+    if state.get("paused") is not True:
+        return {"status": "resumed", "reason": "控制器意外恢复，Nebula 正在运行"}
+    callbacks = state.get("nebulaCallbacks")
+    if callbacks:
+        return {"status": "callbacks", "reason": f"Nebula 回调为 {callbacks}"}
+    if not state.get("nebulaRequests"):
+        return {"status": "unverified", "reason": "尚未观测到精确 Nebula 请求"}
+    return {"status": "ok", "reason": "Nebula 回调为 0"}
+
+
 class ProbeWorker:
     def __init__(self, lane: int, processes: LabProcesses) -> None:
         self.lane = lane
@@ -985,6 +1011,12 @@ class ProbeWorker:
         self.broker: TokenBroker | None = None
         self.upstream: UpstreamClient | None = None
         self.cdp: CDPClient | None = None
+        self.nebula_state: dict[str, Any] = {
+            "status": "unverified",
+            "reason": "Worker 尚未启动",
+            "checked_ts": None,
+            "verified_ts": None,
+        }
 
     async def start(self) -> None:
         ws = await asyncio.to_thread(self.processes.start_chrome, self.lane)
@@ -994,6 +1026,63 @@ class ProbeWorker:
             cdp, page_url_substr=Config.page_url_substr, page_url=Config.page_url,
             mint_timeout=60, page_ready_timeout=60, widget_timeout=60,
         )
+        await self.refresh_nebula_state()
+
+    async def refresh_nebula_state(self) -> dict[str, Any]:
+        """Read the page controller without installing, resuming or waking it."""
+        previous = dict(self.nebula_state)
+        checked_ts = time.time()
+        if self.cdp is None:
+            result: dict[str, Any] = {
+                "status": "unverified", "reason": "Worker 尚未连接浏览器",
+            }
+        else:
+            session_id: str | None = None
+            try:
+                pages = await self.cdp.find_pages(Config.page_url_substr)
+                page = pages[0] if pages else None
+                if page is None:
+                    result = {
+                        "status": "unverified",
+                        "reason": "未找到目标 Playground 页面",
+                    }
+                else:
+                    session_id = await self.cdp.attach(str(page["targetId"]))
+                    raw = await self.cdp.evaluate(
+                        session_id, NEBULA_RAF_STATE_JS,
+                        await_promise=False, timeout=5,
+                    )
+                    result = classify_worker_nebula(
+                        raw if isinstance(raw, dict) else None,
+                    )
+                    if isinstance(raw, dict):
+                        result.update({
+                            "chunk": raw.get("chunkSource"),
+                            "installed": raw.get("installed") is True,
+                            "paused": raw.get("paused") is True,
+                            "requests": raw.get("nebulaRequests"),
+                            "callbacks": raw.get("nebulaCallbacks"),
+                        })
+            except Exception as exc:  # noqa: BLE001 - status must never break a probe
+                result = {
+                    "status": "unverified",
+                    "reason": f"只读检测失败：{type(exc).__name__}",
+                }
+            finally:
+                if session_id is not None:
+                    with contextlib.suppress(Exception):
+                        await self.cdp.send(
+                            "Target.detachFromTarget",
+                            {"sessionId": session_id},
+                        )
+        result["checked_ts"] = checked_ts
+        result["verified_ts"] = (
+            checked_ts if result["status"] == "ok"
+            else previous.get("verified_ts")
+        )
+        self.nebula_state.clear()
+        self.nebula_state.update(result)
+        return dict(result)
 
     async def switch(self, name: str) -> str:
         await self.close_upstream()
@@ -1161,6 +1250,7 @@ class ProbeWorker:
                             "error": str(exc)[:500],
                             "elapsed_s": 0,
                         })
+                await self.refresh_nebula_state()
                 self.upstream = UpstreamClient(
                     Config.buildapi_url, function_id=Config.function_id,
                     connect_timeout=15, read_timeout=PROBE_TIMEOUT,
@@ -1370,7 +1460,9 @@ class ContinuousMonitor:
             return None
         self.current[lane] = {
             "worker": lane, "node": slot["name"], "started_ts": now,
-            "planned_ts": slot["planned_ts"], "phase": "starting", "reserve": lane > 0,
+            "planned_ts": slot["planned_ts"], "phase": "starting",
+            "status": "starting", "reserve": lane > 0,
+            "nebula": worker_nebula_state(worker),
         }
         self.event(
             "worker_start", worker=lane,
@@ -1378,6 +1470,7 @@ class ContinuousMonitor:
         )
         if worker.broker is None:
             await worker.start()
+            self.current[lane]["nebula"] = worker_nebula_state(worker)
         pending = sorted(
             (item for item in cycle["slots"] if item["status"] == "pending"),
             key=lambda item: item["planned_ts"],
@@ -1402,6 +1495,7 @@ class ContinuousMonitor:
         self.current[lane].update({
             "node": slot["name"], "started_ts": slot["claimed_ts"],
             "planned_ts": slot["planned_ts"], "phase": "probe",
+            "status": "probing", "nebula": worker_nebula_state(worker),
         })
         return slot, await worker.probe(slot)
 

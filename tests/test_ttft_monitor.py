@@ -595,3 +595,106 @@ def test_stop_persists_cancelled_probe_without_retry(tmp_path: Path) -> None:
         monitor.store._raw_path(records[0]["started_ts"]),
     )
     assert stored == records
+
+
+def test_classify_worker_nebula_matches_controller_evidence() -> None:
+    assert continuous.classify_worker_nebula({
+        "installed": True, "paused": True, "nebulaRequests": 6,
+        "nebulaCallbacks": 0,
+    })["status"] == "ok"
+    assert continuous.classify_worker_nebula({
+        "installed": False,
+    })["status"] == "missing"
+    assert continuous.classify_worker_nebula({
+        "installed": True, "paused": False,
+    })["status"] == "resumed"
+    assert continuous.classify_worker_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 3,
+    })["status"] == "callbacks"
+    assert continuous.classify_worker_nebula({
+        "installed": True, "paused": True, "nebulaRequests": 0,
+    })["status"] == "unverified"
+    assert continuous.classify_worker_nebula(None)["status"] == "unverified"
+
+
+def test_probe_worker_refresh_reads_nebula_without_mutating_page() -> None:
+    class FakeCDP:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def find_pages(self, needle: str) -> list[dict[str, str]]:
+            self.calls.append(f"find:{needle}")
+            return [{"targetId": "target-1"}]
+
+        async def attach(self, target_id: str) -> str:
+            self.calls.append(f"attach:{target_id}")
+            return "session-1"
+
+        async def evaluate(self, session: str, expression: str, **kwargs: object) -> dict:
+            self.calls.append(f"evaluate:{session}")
+            assert expression == continuous.NEBULA_RAF_STATE_JS
+            return {
+                "installed": True, "paused": True, "nebulaRequests": 6,
+                "nebulaCallbacks": 0, "chunkSource": "chunks/known.js",
+            }
+
+    worker = continuous.ProbeWorker(0, Mock())
+    cdp = FakeCDP()
+    worker.cdp = cdp
+    result = asyncio.run(worker.refresh_nebula_state())
+    assert result["status"] == "ok"
+    assert result["paused"] is True
+    assert result["callbacks"] == 0
+    assert result["chunk"] == "chunks/known.js"
+    assert result["checked_ts"] is not None
+    assert result["verified_ts"] == result["checked_ts"]
+    assert cdp.calls == [
+        f"find:{continuous.Config.page_url_substr}",
+        "attach:target-1", "evaluate:session-1",
+    ]
+
+
+def test_probe_worker_refresh_failure_is_unverified_not_fatal() -> None:
+    class BrokenCDP:
+        async def find_pages(self, needle: str) -> list[dict[str, str]]:
+            raise OSError("CDP unavailable")
+
+    worker = continuous.ProbeWorker(0, Mock())
+    worker.cdp = BrokenCDP()
+    result = asyncio.run(worker.refresh_nebula_state())
+    assert result["status"] == "unverified"
+    assert "OSError" in result["reason"]
+    assert result["verified_ts"] is None
+
+
+def test_run_worker_exposes_worker_status_and_nebula(tmp_path: Path) -> None:
+    (tmp_path / "nodes.json").write_text(json.dumps([node("a")]))
+    monitor = continuous.ContinuousMonitor(tmp_path)
+    start = time.time() // continuous.CYCLE_SECONDS * continuous.CYCLE_SECONDS
+    cycle, _ = monitor.load_cycle(start, now=start)
+    cycle["slots"][0].update({
+        "planned_ts": time.time() - 1, "status": "pending",
+    })
+
+    class Worker:
+        def __init__(self) -> None:
+            self.broker = None
+            self.nebula_state = {
+                "status": "ok", "reason": "Nebula 回调为 0",
+                "installed": True, "paused": True,
+            }
+
+        async def start(self) -> None:
+            self.broker = object()
+
+        async def probe(self, slot: dict) -> dict:
+            return {"success": True}
+
+    async def scenario() -> None:
+        await monitor.run_worker(0, Worker(), cycle)
+        current = monitor.current[0]
+        assert current["status"] == "probing"
+        assert current["phase"] == "probe"
+        assert current["nebula"]["status"] == "ok"
+
+    asyncio.run(scenario())

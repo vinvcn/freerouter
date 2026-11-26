@@ -41,7 +41,14 @@ class FakeMonitor:
             "nodes": [{"name": "node-01", "ttft_s": 999}],
             "workers": [{
                 "worker": 1, "node": "node-02", "phase": "stream",
-                "started_ts": time.time() - 12, "reserve": True,
+                "status": "probing", "started_ts": time.time() - 12,
+                "reserve": True,
+                "nebula": {
+                    "status": "ok", "reason": "Nebula 回调为 0",
+                    "chunk": "chunks/known.js", "checked_ts": time.time(),
+                    "verified_ts": time.time(), "installed": True,
+                    "paused": True, "requests": 6, "callbacks": 0,
+                },
             }],
             "events": [{
                 "ts": 1700000100, "kind": "worker_start", "worker": 1,
@@ -195,6 +202,9 @@ def test_state_has_36_raw_backed_nodes_and_live_controller_fields(
         assert state["cycle_counts"]["pending"] == 31
         assert state["events"][0]["reason"] == "overdue planned slot"
         assert state["workers"][0]["node"] == "node-02"
+        assert state["workers"][0]["status"] == "probing"
+        assert state["workers"][0]["nebula"]["status"] == "ok"
+        assert state["workers"][0]["nebula"]["callbacks"] == 0
         first = next(row for row in state["nodes"] if row["name"] == "node-01")
         assert first["ttft_s"] == 3
         assert first["generation_tps"] == 40
