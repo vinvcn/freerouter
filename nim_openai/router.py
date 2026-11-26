@@ -25,7 +25,11 @@ from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
 from .opencode_go import OpenCodeGoBackend
-from .opencode_go_settings import OpenCodeGoSettings
+from .opencode_go_settings import (
+    OpenCodeGoSettings,
+    fetch_catalog,
+    normalize_model_id,
+)
 from .probe import measure_stream, probe_headers
 
 log = logging.getLogger(__name__)
@@ -195,9 +199,17 @@ class RouterBackend:
         self, payload: dict[str, Any],
     ) -> dict[str, Any]:
         """Atomically persist and activate one dashboard settings mutation."""
+        action = payload.get("action")
+        removed_models: list[str] = []
         async with self._go_settings_lock:
             old_key = self.opencode_go_settings.api_key
-            self.opencode_go_settings.update(payload)
+            if action == "sync_models":
+                catalog = await fetch_catalog(
+                    self._get_client(), self.opencode_go_settings.api_key,
+                )
+                removed_models = self.opencode_go_settings.sync_catalog(catalog)
+            else:
+                self.opencode_go_settings.update(payload)
             self.opencode_go.ensure_models()
             self._go_probe_generation += 1
             stale_inflight = any(
@@ -229,7 +241,65 @@ class RouterBackend:
                 log.debug("retaining Go in-flight counters until streams finish")
             if old_key != self.opencode_go_settings.api_key:
                 log.info("OpenCode Go API key changed through dashboard")
-            return self.opencode_go_settings_snapshot()
+            snapshot = self.opencode_go_settings_snapshot()
+            if action == "sync_models":
+                snapshot["sync"] = {
+                    "catalog_count": len(self.opencode_go_settings.catalog),
+                    "removed_models": [
+                        f"opencode-go/{model}" for model in removed_models
+                    ],
+                }
+                log.info(
+                    "OpenCode Go model catalog synced: %d models, %d removed",
+                    len(self.opencode_go_settings.catalog), len(removed_models),
+                )
+            return snapshot
+
+    async def test_opencode_go_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send one explicit minimal request through an enabled Go model."""
+        model = str(payload.get("model") or "")
+        model_id = normalize_model_id(model, self.opencode_go_settings.catalog)
+        if not self.opencode_go_settings.enabled:
+            raise OpenAIError(
+                "enable the OpenCode Go provider before testing a model",
+                status_code=409,
+                code="provider_disabled",
+            )
+        if model_id not in self.opencode_go_settings.models:
+            raise OpenAIError(
+                "model is not added to OpenCode Go",
+                status_code=404,
+                code="model_not_found",
+            )
+        public_id = f"opencode-go/{model_id}"
+        started = time.perf_counter()
+        response = await self.opencode_go.forward({
+            "model": public_id,
+            "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+            "max_tokens": 32,
+        }, public_id)
+        try:
+            result = json.loads(response.body)
+        except (TypeError, ValueError):
+            result = {}
+        if response.status_code >= 400:
+            error = result.get("error") if isinstance(result, dict) else None
+            message = (
+                error.get("message") if isinstance(error, dict) else None
+            ) or f"upstream returned HTTP {response.status_code}"
+            raise OpenAIError(
+                str(message)[:300],
+                status_code=response.status_code,
+                error_type="upstream_error",
+                code="model_test_failed",
+            )
+        usage = result.get("usage") if isinstance(result, dict) else None
+        return {
+            "ok": True,
+            "model": public_id,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+            "usage": usage if isinstance(usage, dict) else {},
+        }
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:

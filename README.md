@@ -631,6 +631,23 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   stream may finish, including across a key rotation. Probes for disabled or
   removed models stop and their old results leave current business views.
 
+  Use **同步最新模型** after saving the Go key to fetch the subscription's
+  current catalog from `https://opencode.ai/inference/go/v1/models`. The router
+  authenticates this public metadata request with the saved key and returns
+  only models that account can use; the key is never included in snapshots,
+  UI responses or browser storage. The router keeps the account's text chat
+  models and relies on Go's documented translation to Chat Completions for
+  models whose native API is Responses or Anthropic Messages. It persists
+  their names and limits in the settings JSON and uses the refreshed catalog
+  for validation after restart. If the
+  upstream catalog no longer contains an already-added model, that model is
+  removed; removing the last model disables the provider while preserving the
+  key. A bundled catalog is used until the first successful sync and if the
+  persisted file predates catalog synchronization. Each added model has a
+  **测试** button; while the provider is enabled it sends one explicit
+  32-token non-streaming request through that model and reports latency and
+  token usage without returning response text or the key.
+
   The router writes the dashboard configuration atomically to
   `~/.local/share/nim-openai/opencode-go-settings.json` with mode `0600` and
   restores it after restart. Set `NIM_OPENCODE_GO_SETTINGS_FILE` or pass

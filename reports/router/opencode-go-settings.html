@@ -107,6 +107,7 @@
   .text-button { padding: 0; min-height: 32px; border: 0; background: none; color: #ff7b72; font-size: 12px; }
   .text-button:hover { text-decoration: underline; }
   .models-heading { align-items: center; }
+  .model-heading-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .model-list { list-style: none; margin: 18px 0 0; padding: 0; border-top: 1px solid #21262d; }
   .model-row { display: flex; justify-content: space-between; align-items: center; gap: 16px;
                padding: 16px 0; border-bottom: 1px solid #21262d; }
@@ -115,6 +116,7 @@
   .model-id { display: block; margin-top: 3px; color: #8b949e; font-size: 12px;
               font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
   .model-meta { margin-top: 5px; color: #8b949e; font-size: 12px; }
+  .model-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
   .empty-models { margin-top: 18px; padding: 24px 16px; border: 1px dashed #30363d;
                   border-radius: 6px; text-align: center; color: #8b949e; font-size: 13px; }
   .add-model { margin-top: 16px; padding-top: 16px; border-top: 1px solid #21262d; }
@@ -277,7 +279,11 @@
             <h2 id="models-heading">模型</h2>
             <p class="sub">添加需要通过此 Provider 提供的模型，删除不影响其他模型。</p>
           </div>
-          <span class="sub" id="model-count"></span>
+          <div class="model-heading-actions">
+            <span class="sub" id="model-count"></span>
+            <button class="button" id="sync-models" type="button" disabled
+                    title="保存 API Key 后可同步账户可用模型">同步最新模型</button>
+          </div>
         </div>
         <ul class="model-list" id="model-list"></ul>
         <div class="empty-models" id="empty-models" hidden>
@@ -291,7 +297,7 @@
               <select id="model-select" aria-describedby="catalog-help"></select>
               <button class="button primary" id="add-model" type="button">添加所选模型</button>
             </div>
-            <p class="sub" id="catalog-help">仅列出支持 Chat Completions 的模型。</p>
+            <p class="sub" id="catalog-help">使用已保存的 Key 同步账户可用的全部文本模型；Go 会统一转换为 Chat Completions。</p>
             <p class="sub" id="selected-model-meta"></p>
           </div>
         </details>
@@ -335,10 +341,10 @@ document.querySelectorAll(".sidebar a[href^='/']").forEach(link => {
   const original = link.getAttribute("href");
   link.href = dashboardBase === "/" ? original : dashboardBase.replace(/\/$/, "") + original;
 });
-let CATALOG = [{"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash 1017", "context": 1000000, "output": 384000}, {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro", "context": 1000000, "output": 384000}, {"id": "glm-5.3", "name": "GLM-5.3", "context": 1000000, "output": 131072}, {"id": "glm-5.3-flash", "name": "GLM-5.3-Flash", "context": 1000000, "output": 131072}, {"id": "hy3", "name": "Hy3", "context": 256000, "output": 128000}, {"id": "hy4-preview", "name": "Hy4 preview", "context": 1024000, "output": 64000}, {"id": "kimi-k2.7-code", "name": "Kimi K2.7 Code", "context": 262144, "output": 262144}, {"id": "kimi-k3", "name": "Kimi K3", "context": 1048576, "output": 1048576}, {"id": "mimo-v2.6-flash", "name": "MiMo-V2.6-Flash", "context": 1048576, "output": 131072}, {"id": "mimo-v2.6-pro", "name": "MiMo-V2.6-Pro", "context": 1048576, "output": 131072}, {"id": "minimax-m3.1-flash", "name": "MiniMax M3.1 Flash", "context": 1000000, "output": 512000}, {"id": "step-5-preview", "name": "Step 5 Preview", "context": 1000000, "output": 65536}, {"id": "beam-free", "name": "Beam Free", "context": 1048576, "output": 131072}, {"id": "kimi-k3.1-pro", "name": "Kimi K3.1 Pro", "context": 1048576, "output": 1048576}, {"id": "iceman-contributor-free", "name": "Iceman Contributor Free", "context": 262144, "output": 131072}, {"id": "hy4", "name": "Hy4", "context": 1048576, "output": 65536}, {"id": "hy4-flash-free", "name": "Hy4 flash Free", "context": 1048576, "output": 65536}, {"id": "longcat-2.5", "name": "LongCat-2.5", "context": 1000000, "output": 262144}, {"id": "hungerg-free", "name": "HungerG Free", "context": 1000000, "output": 65536}];
+let CATALOG = [];
 const state = {
   keyConfigured: false, enabled: false, active: false, models: [],
-  loaded: false, busy: false
+  loaded: false, busy: false, testingModel: null
 };
 const byId = id => document.getElementById(id);
 const catalogModel = id => CATALOG.find(model => model.id === id);
@@ -403,15 +409,16 @@ async function loadSettings(showError = true) {
 async function mutate(action, successMessage, after) {
   if (state.busy) return;
   state.busy = true;
-  ["provider-switch", "key-visibility", "save-key", "clear-key", "add-model"]
-    .forEach(id => { byId(id).disabled = true; });
+  ["provider-switch", "key-visibility", "save-key", "clear-key", "add-model",
+   "sync-models"].forEach(id => { byId(id).disabled = true; });
   byId("model-list").querySelectorAll("button").forEach(button => { button.disabled = true; });
   byId("last-action").textContent = "正在保存设置…";
   try {
     const snapshot = await requestSettings(action);
     if (after) after();
     applySettings(snapshot);
-    note(successMessage);
+    note(typeof successMessage === "function"
+      ? successMessage(snapshot) : successMessage);
   } catch (error) {
     try { await loadSettings(false); } catch { /* Keep the original failure visible. */ }
     note(error.message || "设置未保存", true);
@@ -419,6 +426,33 @@ async function mutate(action, successMessage, after) {
     state.busy = false;
     if (state.loaded) render();
     confirmation = null;
+  }
+}
+async function testModel(id) {
+  if (state.busy || !state.active) return;
+  state.busy = true;
+  state.testingModel = id;
+  render();
+  try {
+    const response = await fetch("/api/opencode-go/test", {
+      method: "POST",
+      headers: {"content-type": "application/json"},
+      body: JSON.stringify({model: id})
+    });
+    let result;
+    try { result = await response.json(); }
+    catch { throw new Error(`测试服务返回了无效响应（HTTP ${response.status}）`); }
+    if (!response.ok) {
+      throw new Error(result?.error?.message || `测试失败（HTTP ${response.status}）`);
+    }
+    const tokens = Number(result.usage?.total_tokens || 0);
+    note(`${catalogModel(id).name} 连通正常 · ${result.latency_ms}ms · ${tokens} tokens`);
+  } catch (error) {
+    note(error.message || "模型测试失败", true);
+  } finally {
+    state.busy = false;
+    state.testingModel = null;
+    render();
   }
 }
 function renderModels() {
@@ -431,8 +465,14 @@ function renderModels() {
         <span class="model-id">opencode-go/${esc(model.id)}</span>
         <p class="model-meta">${modelMeta(model)}</p>
       </div>
-      <button class="button danger" type="button" data-delete-model="${esc(model.id)}" ${state.busy ? "disabled" : ""}
-              aria-label="删除 ${esc(model.name)}">删除</button>
+      <div class="model-actions">
+        <button class="button" type="button" data-test-model="${esc(model.id)}"
+                ${state.busy || !state.active ? "disabled" : ""}
+                title="${state.active ? "发送一条最小请求测试连通性" : "请先启用 Provider"}"
+                >${state.testingModel === model.id ? "测试中…" : "测试"}</button>
+        <button class="button danger" type="button" data-delete-model="${esc(model.id)}" ${state.busy ? "disabled" : ""}
+                aria-label="删除 ${esc(model.name)}">删除</button>
+      </div>
     </li>`;
   }).join("");
   byId("empty-models").hidden = state.models.length > 0;
@@ -467,6 +507,10 @@ function render() {
     ? "替换 API Key（可选；已保存的 Key 无法查看）" : "API Key";
   byId("save-key").textContent = state.keyConfigured ? "保存新 Key" : "保存 Key";
   byId("save-key").disabled = state.busy;
+  byId("sync-models").disabled = state.busy || !state.loaded || !state.keyConfigured;
+  byId("sync-models").title = state.keyConfigured
+    ? "从 OpenCode Go 拉取当前账户可用的最新 Chat Completions 目录"
+    : "请先保存 API Key，再同步账户可用模型";
   byId("key-visibility").disabled = state.busy || !byId("api-key").value;
   byId("clear-key").hidden = !state.keyConfigured;
   byId("clear-key").disabled = state.busy;
@@ -536,6 +580,17 @@ byId("clear-key").addEventListener("click", () => {
     );
   });
 });
+byId("sync-models").addEventListener("click", () => {
+  mutate({action: "sync_models"}, snapshot => {
+    const removed = Number(snapshot.sync?.removed_models?.length || 0);
+    let message = `模型目录已同步：${snapshot.catalog.length} 个可用模型`;
+    if (removed) {
+      message += `；已移除上游下架的 ${removed} 个模型`;
+      if (!snapshot.active) message += "，Provider 已停用";
+    }
+    return message;
+  });
+});
 byId("model-select").addEventListener("change", renderSelectedModel);
 byId("add-model").addEventListener("click", () => {
   const id = byId("model-select").value;
@@ -543,6 +598,11 @@ byId("add-model").addEventListener("click", () => {
   mutate({action: "add_model", model: id}, `${catalogModel(id).name} 已添加`);
 });
 byId("model-list").addEventListener("click", event => {
+  const testButton = event.target.closest("[data-test-model]");
+  if (testButton) {
+    testModel(testButton.dataset.testModel);
+    return;
+  }
   const button = event.target.closest("[data-delete-model]");
   if (!button) return;
   const id = button.dataset.deleteModel;

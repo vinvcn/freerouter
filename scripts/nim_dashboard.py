@@ -1443,7 +1443,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             })
         go_models.append({
             "id": model,
-            "label": OPENCODE_GO_MODEL_LABELS.get(model, model),
+            "label": (go_state.get("labels") or {}).get(
+                model, OPENCODE_GO_MODEL_LABELS.get(model, model)
+            ),
             "scope": f"opencode-go|{model}",
             "account_kind": "credential",
             "probe": model_probe(model),
@@ -3605,17 +3607,19 @@ def control_action(payload: dict) -> tuple[int, dict]:
 
 def opencode_go_settings_action(
     payload: dict | None,
+    path: str = "/control/opencode-go/settings",
 ) -> tuple[int, dict]:
-    """Forward the reviewed settings resource to the loopback router only."""
+    """Forward Go settings and tests to the loopback router only."""
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        f"{ROUTER_BASE}/control/opencode-go/settings",
+        f"{ROUTER_BASE}{path}",
         data=data,
         headers={"content-type": "application/json"},
         method="GET" if data is None else "POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        # Model catalog sync may use the router's 20s upstream timeout.
+        with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -3692,7 +3696,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
-        if path not in {"/api/control/models", "/api/opencode-go/settings"}:
+        if path not in {
+            "/api/control/models",
+            "/api/opencode-go/settings",
+            "/api/opencode-go/test",
+        }:
             self.send_error(404)
             return
         try:
@@ -3717,6 +3725,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if path == "/api/opencode-go/settings":
                     status, result = opencode_go_settings_action(payload)
+                elif path == "/api/opencode-go/test":
+                    status, result = opencode_go_settings_action(
+                        payload, "/control/opencode-go/test",
+                    )
                 else:
                     status, result = control_action(payload)
                 body = json.dumps(result).encode("utf-8")

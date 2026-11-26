@@ -374,6 +374,24 @@ async def opencode_go_settings_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(snapshot, headers={"cache-control": "no-store"})
 
 
+async def opencode_go_test_endpoint(request: Request) -> JSONResponse:
+    """Run one explicit connectivity test without exposing the Go key."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        result = await backend.test_opencode_go_model(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(result, headers={"cache-control": "no-store"})
+
+
 async def index_endpoint(request: Request) -> JSONResponse:
     cfg: Config = request.app.state.cfg
     return JSONResponse(
@@ -388,6 +406,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/health",
                 "/control/lifecycle",
                 "/control/opencode-go/settings",
+                "/control/opencode-go/test",
                 "/openapi.json",
                 "/docs",
                 "/redoc",
@@ -530,6 +549,11 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                 "/control/opencode-go/settings",
                 opencode_go_settings_endpoint,
                 methods=["GET", "POST"],
+            ),
+            Route(
+                "/control/opencode-go/test",
+                opencode_go_test_endpoint,
+                methods=["POST"],
             ),
             Route("/openapi.json", openapi_endpoint, methods=["GET"]),
             Route("/docs", docs_endpoint, methods=["GET"]),

@@ -436,6 +436,11 @@ class OpenCodeGoBackend:
             "configured": self.configured,
             "accounts": 1 if self.configured else 0,
             "models": self.public_models if self.configured else [],
+            "labels": {
+                public_model(model): self.settings.catalog[model][0]
+                for model in self.settings.models
+                if model in self.settings.catalog
+            },
             "routes_total": routes,
             "sticky_routes": sticky,
             "models_state": models_state,
