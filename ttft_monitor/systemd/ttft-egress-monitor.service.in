@@ -1,0 +1,22 @@
+[Unit]
+Description=Read-only TTFT/TPS geographic egress monitor
+After=network-online.target nim-xvfb.service
+Wants=network-online.target nim-xvfb.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=__ROOT__
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/test -s %h/.local/share/nim-openai-lab/ttft-lab/continuous/nodes.json
+ExecStartPre=/usr/bin/test -s %h/.local/share/nim-openai/xvfb/Xauthority
+ExecStart=__PYTHON__ -m ttft_monitor serve
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+KillMode=control-group
+SyslogIdentifier=ttft-egress-monitor
+
+[Install]
+WantedBy=default.target

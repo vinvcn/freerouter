@@ -51,6 +51,7 @@ WINDOW_OPTIONS = {
     21600: "6h", 43200: "12h", 86400: "24h", 172800: "48h",
 }
 DEFAULT_WINDOW_S = 300
+STATS_CACHE_TTL_S = 0.75
 NEBULA_POLL_INTERVAL_S = float(os.environ.get("NIM_NEBULA_POLL_INTERVAL_S", "30"))
 NEBULA_CHECK_TIMEOUT_S = float(os.environ.get("NIM_NEBULA_CHECK_TIMEOUT_S", "5"))
 NEBULA_KNOWN_CHUNKS = (
@@ -71,6 +72,27 @@ DEFAULT_INSTANCE = os.environ.get(
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
 TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
+EGRESS_MONITOR_PAGE = Path(__file__).with_name("egress_monitor_page.html").read_text(
+    encoding="utf-8"
+)
+EGRESS_MONITOR_SCRIPT = Path(__file__).with_name("egress_monitor_panel.js").read_text(
+    encoding="utf-8"
+)
+EGRESS_MONITOR_DIAGNOSTICS_PAGE = Path(__file__).with_name(
+    "egress_monitor_diagnostics.html"
+).read_text(encoding="utf-8")
+EGRESS_MONITOR_DIAGNOSTICS_SCRIPT = Path(__file__).with_name(
+    "egress_monitor_diagnostics.js"
+).read_text(encoding="utf-8")
+EGRESS_MONITOR_NODE_PAGE = Path(__file__).with_name(
+    "egress_monitor_node.html"
+).read_text(encoding="utf-8")
+EGRESS_MONITOR_NODE_SCRIPT = Path(__file__).with_name(
+    "egress_monitor_node.js"
+).read_text(encoding="utf-8")
+EGRESS_MONITOR_URL = os.environ.get(
+    "NIM_EGRESS_MONITOR_URL", "http://127.0.0.1:21043"
+)
 OPENCODE_GO_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]
     / "reports" / "router" / "opencode-go-settings.html"
@@ -915,6 +937,80 @@ def _fetch_json(url: str, timeout: float = 2.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def egress_monitor_api(kind: str, query: str = "") -> tuple[int, dict]:
+    """Read only the isolated monitor; never forward controls or export data."""
+    if kind == "state":
+        if query:
+            return 400, {"ok": False, "error": "state does not accept query parameters"}
+        upstream_query = ""
+    elif kind == "best":
+        values = urllib.parse.parse_qs(query, keep_blank_values=True)
+        if not set(values) <= {"count", "profile"}:
+            return 400, {"ok": False, "error": "only count and profile are accepted"}
+        count = values.get("count", [])
+        profile = values.get("profile", ["interactive"])
+        if len(count) != 1:
+            return 400, {"ok": False, "error": "exactly one count is required"}
+        try:
+            number = int(count[0])
+        except ValueError:
+            number = 0
+        if not 1 <= number <= 36 or len(profile) != 1 or profile[0] not in {
+            "interactive", "throughput", "reliability",
+        }:
+            return 400, {"ok": False, "error": "invalid count or profile"}
+        upstream_query = urllib.parse.urlencode({"count": number, "profile": profile[0]})
+    elif kind == "node":
+        values = urllib.parse.parse_qs(query, keep_blank_values=True)
+        if not set(values) <= {"name", "hours", "tps"}:
+            return 400, {"ok": False, "error": "only name, hours and tps are accepted"}
+        name = values.get("name", [])
+        hours = values.get("hours", [])
+        tps = values.get("tps", [])
+        if (
+            len(name) != 1 or not name[0] or len(name[0]) > 300
+            or len(hours) != 1 or hours[0] not in {"1", "2", "6", "12"}
+            or len(tps) != 1 or tps[0] not in {"generation", "end_to_end"}
+        ):
+            return 400, {"ok": False, "error": "invalid node, hours or tps"}
+        upstream_query = urllib.parse.urlencode({
+            "name": name[0], "hours": hours[0], "tps": tps[0],
+        })
+    else:
+        return 404, {"ok": False, "error": "unknown monitor endpoint"}
+    url = f"{EGRESS_MONITOR_URL}/api/{kind}"
+    if upstream_query:
+        url += "?" + upstream_query
+    try:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("monitor response must be a JSON object")
+            return response.status, body
+    except urllib.error.HTTPError as exc:
+        return 502, {"ok": False, "error": f"monitor upstream HTTP {exc.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return 503, {
+            "ok": False,
+            "error": f"线路检测服务不可用：{type(exc).__name__}",
+        }
+
+
+def egress_monitor_export() -> tuple[int, bytes, str]:
+    """Read sanitized raw measurements only when the user explicitly exports."""
+    try:
+        with urllib.request.urlopen(
+            f"{EGRESS_MONITOR_URL}/api/export.jsonl", timeout=30,
+        ) as response:
+            return response.status, response.read(), "application/x-ndjson; charset=utf-8"
+    except urllib.error.HTTPError as exc:
+        return 502, json.dumps({"ok": False, "error": f"monitor upstream HTTP {exc.code}"}).encode(), "application/json; charset=utf-8"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 503, json.dumps({
+            "ok": False, "error": f"线路检测服务不可用：{type(exc).__name__}",
+        }, ensure_ascii=False).encode(), "application/json; charset=utf-8"
+
+
 def poll_loop(cfg: dict[str, str]) -> None:
     name = cfg["name"]
     base = f"http://127.0.0.1:{cfg['port']}"
@@ -1608,6 +1704,72 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     return result
 
 
+_stats_cache_lock = threading.Lock()
+_stats_cache: dict[int, tuple[float, bytes]] = {}
+_stats_building: dict[int, float] = {}
+
+
+def compact_stats(result: dict) -> dict:
+    """Remove fields redundant with provider metrics for the web UI."""
+    providers = []
+    for provider in result["providers"]:
+        provider = dict(provider)
+        models = []
+        for model in provider["models"]:
+            model = dict(model)
+            model.pop("series", None)
+            leaves = []
+            for leaf in model["leaves"]:
+                leaf = dict(leaf)
+                leaf.pop("series", None)
+                leaf.pop("history", None)
+                leaf.pop("windows", None)
+                leaves.append(leaf)
+            model["leaves"] = leaves
+            models.append(model)
+        provider["models"] = models
+        providers.append(provider)
+    router = dict(result.get("router") or {})
+    router.pop("probe_history", None)
+    return {
+        **result,
+        "providers": providers,
+        "router": router,
+        # These legacy fields duplicate the provider tree used by this page.
+        "instances": [],
+        "global_tps_history": [],
+        "router_history": [],
+    }
+
+
+def stats_json(window: int) -> bytes:
+    """Share one build among concurrent clients; serve stale data during rebuild."""
+    window = window if window in WINDOW_OPTIONS else DEFAULT_WINDOW_S
+    while True:
+        now = time.monotonic()
+        with _stats_cache_lock:
+            cached = _stats_cache.get(window)
+            if cached is not None and now - cached[0] < STATS_CACHE_TTL_S:
+                return cached[1]
+            started = _stats_building.get(window)
+            if started is None:
+                _stats_building[window] = time.monotonic()
+                break
+            if cached is not None:
+                return cached[1]
+        # Wait for the single in-flight build; no stampede on the first request.
+        time.sleep(0.01)
+    try:
+        result = compact_stats(api_stats(window))
+        body = json.dumps(result, separators=(",", ":")).encode("utf-8")
+        with _stats_cache_lock:
+            _stats_cache[window] = (time.monotonic(), body)
+        return body
+    finally:
+        with _stats_cache_lock:
+            _stats_building.pop(window, None)
+
+
 PAGE = """
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -1888,6 +2050,9 @@ PAGE = """
     <a class="nav-link" href="#overview" title="全局聚合">
       <span class="nav-icon" aria-hidden="true">全</span><span class="nav-label">全局聚合</span>
     </a>
+    <a class="nav-link" href="/egress-monitor" title="线路检测">
+      <span class="nav-icon" aria-hidden="true">测</span><span class="nav-label">线路检测</span>
+    </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
     <span class="nav-section-label">Provider 设置</span>
@@ -2010,12 +2175,13 @@ function successRate(m) {
   return ((1 - (m.errors_window || 0) / m.requests_window) * 100).toFixed(1) + "%";
 }
 const tokSum = m => m && m.tokens_window ? (m.tokens_window.input || 0) + (m.tokens_window.output || 0) : null;
-const inputPoints = m => (((m && m.series) || {}).tokens_hourly || []).map(r => [r[0], r[1]]);
-const outputPoints = m => (((m && m.series) || {}).tokens_hourly || []).map(r => [r[0], r[2]]);
-const reqPoints = m => (((m && m.series) || {}).requests_hourly || [])
+const seriesOf = m => (m && (m.series || (m.metrics && m.metrics.series))) || {};
+const inputPoints = m => (seriesOf(m).tokens_hourly || []).map(r => [r[0], r[1]]);
+const outputPoints = m => (seriesOf(m).tokens_hourly || []).map(r => [r[0], r[2]]);
+const reqPoints = m => (seriesOf(m).requests_hourly || [])
   .map(r => [r[0], Math.max(0, r[1] - r[2])]);
-const errPoints = m => (((m && m.series) || {}).requests_hourly || []).map(r => [r[0], r[2]]);
-const overflowPoints = m => ((m && m.series) || {}).overflow || [];
+const errPoints = m => (seriesOf(m).requests_hourly || []).map(r => [r[0], r[2]]);
+const overflowPoints = m => seriesOf(m).overflow || [];
 function tokenLines(m, name = "") {
   return [{name: `${name}输入`, values: inputPoints(m), color: INPUT_COLOR},
           {name: `${name}输出`, values: outputPoints(m), color: OUTPUT_COLOR}];
@@ -2372,14 +2538,14 @@ function nimCells(m, level, providerLabel = "NIM API") {
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
-     ttftPoints: (m.series || {}).ttft,
+     points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
+     ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
-     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
+     points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
-     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
+     points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
     {label: "满载转移", value: "–", sub: `${short} 不提供此指标`,
      points: [], color: OVERFLOW_COLOR, empty: "不适用", chartType: "line",
@@ -2406,14 +2572,14 @@ function pgCells(m, level) {
   const who = level === "model" ? "模型" : "提供者";
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
-     points: (m.series || {}).tps, color: BLUE, chartType: "ttftCombo",
-     ttftPoints: (m.series || {}).ttft,
+     points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
+     ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
-     points: (m.series || {}).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
+     points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
-     points: (m.series || {}).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
+     points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
     {label: `满载转移 · ${windowLabel()}`, value: fmtInt(m.overflow_routes), sub: "窗口内新增次数",
      points: overflowPoints(m), color: OVERFLOW_COLOR, currentFmt: fmtInt, chartType: "line",
@@ -2908,7 +3074,7 @@ function nebulaAlertHTML(m) {
     <span>${esc(summary)}。模型服务状态独立判断；仅只读告警，不自动重启或修改页面。</span></div>`;
 }
 function updateRowCells(tr, leaf, isNode) {
-  const live = {...(leaf.metrics || {}), series: leaf.series};
+  const live = leaf.metrics || {};
   const inflight = live.inflight == null ? 0 : live.inflight;
   const st = leaf.state || {};
   let nameCell, statusCell, errText;
@@ -2951,10 +3117,10 @@ function updateRowCells(tr, leaf, isNode) {
     tr.setAttribute("aria-expanded", String(open));
     tr.setAttribute("aria-controls", detailId(leaf.scope));
   }
-  drawTtftSpark(cells[ROW_COL.TREND].querySelector("canvas.spark"), (leaf.series || {}).tps, (leaf.series || {}).ttft, leaf.metrics);
+  drawTtftSpark(cells[ROW_COL.TREND].querySelector("canvas.spark"), seriesOf(leaf).tps, seriesOf(leaf).ttft, leaf.metrics);
 }
 function rowCellsHTML(leaf, isNode) {
-  const live = {...(leaf.metrics || {}), series: leaf.series};
+  const live = leaf.metrics || {};
   const inflight = live.inflight == null ? 0 : live.inflight;
   let nameCell, statusCell, errText;
   if (isNode) {
@@ -3018,7 +3184,7 @@ function updateProbeRow(tr, m) {
   setText(cells[ROW_COL.ERRORS], row.errors);
   cells[ROW_COL.ERRORS].classList.toggle("err", Boolean(metrics.errors_window));
   setText(cells[ROW_COL.TOKENS], row.tokens);
-  drawTtftSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps, (m.series || {}).ttft, metrics);
+  drawTtftSpark(tr.querySelector("canvas.spark"), seriesOf(m).tps, seriesOf(m).ttft, metrics);
 }
 function leafRow(leaf, isNode) {
   const open = state.openLeaf.has(leaf.scope);
@@ -3028,7 +3194,7 @@ function leafRow(leaf, isNode) {
   </tr>${isNode ? nebulaDetailHTML(leaf) : ""}`;
 }
 function accountCells(leaf) {
-  const m = {...(leaf.metrics || {}), series: leaf.series};
+  const m = leaf.metrics || {};
   const cells = nimCells(m, "account", m.provider_label);
   const st = leaf.state || {};
   if (st.routes_total != null) {
@@ -3095,11 +3261,11 @@ function update(data) {
       const panel = document.querySelector(`[data-metrics="${m.scope}"]`);
       if (panel) {
         // Model objects nest their numbers under .metrics; leaf rows are flat.
-        // Models keep headline values under .metrics but chart points under
-        // .series. Merge them so the existing cell builders receive both.
+        // Models keep headline values and chart points under .metrics;
+        // seriesOf also accepts the legacy full API's top-level .series.
         const cells = p.id !== "playground"
-          ? nimCells({...(m.metrics || {}), series: m.series}, "model", p.label)
-          : pgCells({...(m.metrics || {}), series: m.series}, "model");
+          ? nimCells(m.metrics || {}, "model", p.label)
+          : pgCells(m.metrics || {}, "model");
         const probe = m.probe_metrics || {series: {}, ttft_samples: 0};
         const probeSeries = probe.series || {};
         cells.splice(1, 0,
@@ -3278,11 +3444,11 @@ document.getElementById("window-selector").addEventListener("change", event => {
 });
 let requestController = null;
 async function tick() {
-  if (requestController) requestController.abort();
+  if (document.hidden || requestController) return;
   const controller = requestController = new AbortController();
   let data;
   try {
-    const response = await fetch(`/api/stats?window=${selectedWindow}`, {signal: controller.signal});
+    const response = await fetch(`/api/stats?view=compact&window=${selectedWindow}`, {signal: controller.signal});
     data = await response.json();
   } catch (err) {
     if (err.name !== "AbortError") document.getElementById("totals").textContent = "读取失败，请检查看板服务";
@@ -3295,8 +3461,11 @@ async function tick() {
   try { update(data); }
   catch (err) { console.error("render failed", err); }
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) tick();
+});
 tick();
-setInterval(tick, 1000);
+setInterval(tick, 2000);
 </script>
 </body>
 </html>
@@ -3575,6 +3744,22 @@ def overview_page() -> str:
     )
 
 
+def egress_monitor_page() -> str:
+    return EGRESS_MONITOR_PAGE.replace("__EGRESS_MONITOR_PAGE__", EGRESS_MONITOR_SCRIPT)
+
+
+def egress_monitor_diagnostics_page() -> str:
+    return EGRESS_MONITOR_DIAGNOSTICS_PAGE.replace(
+        "__EGRESS_MONITOR_DIAGNOSTICS__", EGRESS_MONITOR_DIAGNOSTICS_SCRIPT
+    )
+
+
+def egress_monitor_node_page() -> str:
+    return EGRESS_MONITOR_NODE_PAGE.replace(
+        "__EGRESS_MONITOR_NODE__", EGRESS_MONITOR_NODE_SCRIPT
+    )
+
+
 def detail_page() -> str:
     return (
         DETAIL_PAGE.replace("__ROUTER_V1__", ROUTER_V1)
@@ -3635,8 +3820,32 @@ def opencode_go_settings_action(
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
+        split = urllib.parse.urlsplit(self.path)
+        path = split.path
+        if path == "/api/egress-monitor/export.jsonl":
+            if split.query:
+                self.send_error(400)
+                return
+            status, body, ctype = egress_monitor_export()
+            self.send_response(status)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/api/egress-monitor/"):
+            kind = path[len("/api/egress-monitor/"):]
+            status, result = egress_monitor_api(kind, split.query)
+            self.send_response(status)
+            body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_header("content-type", "application/json; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         status = 200
-        path = urllib.parse.urlsplit(self.path).path
         if path == "/api/opencode-go/settings":
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
@@ -3647,7 +3856,10 @@ class Handler(BaseHTTPRequestHandler):
                 window = int(query.get("window", [DEFAULT_WINDOW_S])[0])
             except ValueError:
                 window = DEFAULT_WINDOW_S
-            body = json.dumps(api_stats(window)).encode("utf-8")
+            if query.get("view") == ["compact"]:
+                body = stats_json(window)
+            else:
+                body = json.dumps(api_stats(window)).encode("utf-8")
             ctype = "application/json"
         elif path.startswith("/api/instance/"):
             name = urllib.parse.unquote(path[len("/api/instance/"):])
@@ -3663,6 +3875,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
         elif path in ("/", "/index.html"):
             body = overview_page().encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path in ("/egress-monitor", "/egress-monitor.html"):
+            body = egress_monitor_page().encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path == "/egress-monitor/diagnostics":
+            body = egress_monitor_diagnostics_page().encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path == "/egress-monitor/node":
+            body = egress_monitor_node_page().encode("utf-8")
             ctype = "text/html; charset=utf-8"
         elif path.startswith("/instance/"):
             body = detail_page().encode("utf-8")

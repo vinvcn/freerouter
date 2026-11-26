@@ -200,6 +200,120 @@ def test_api_stats_aggregates(dash) -> None:
     assert names == ["alpha", "beta"]
 
 
+def test_compact_stats_preserves_all_ui_metrics_without_duplicate_payload(dash) -> None:
+    dash.state["alpha"] = fake_entry("alpha")
+    dash.router_state["routing"] = {
+        "probe_history": {"playground/moonshotai/kimi-k3.1-pro": [
+            {"checked_ts": time.time() - 1, "tps": 20, "ttft_ms": 400},
+        ]},
+    }
+    dash.record_scope_sample(
+        "playground|playground/moonshotai/kimi-k3.1-pro|alpha",
+        time.time(), {"prompt_tokens": 10, "completion_tokens": 5}, 1,
+    )
+    full = dash.api_stats()
+    compact = dash.compact_stats(full)
+    model = compact["providers"][0]["models"][0]
+    leaf = model["leaves"][0]
+    assert compact["instances"] == [] and compact["router_history"] == []
+    assert "probe_history" not in compact["router"]
+    assert "series" not in model and "series" not in leaf
+    assert "tps" in model["metrics"]["series"]
+    assert "tps" in leaf["metrics"]["series"]
+    assert leaf["up"] is True and leaf["config"]["port"] == "8000"
+    assert leaf["idle_freezer"]["state"] == "frozen"
+    assert leaf["last_error"] == "boom"
+    # The compatibility API still returns its original payload and references.
+    assert full["providers"][0]["models"][0]["series"]
+    assert full["router"]["probe_history"]
+    assert full["instances"][0]["history"]
+
+
+def test_stats_json_caches_compact_serialization(dash, monkeypatch) -> None:
+    clock = iter([0.0, 0.1, 0.2, 0.3])
+    monkeypatch.setattr(dash.time, "monotonic", lambda: next(clock))
+    calls = []
+
+    def fake_stats(window):
+        calls.append(window)
+        return {"providers": [], "router": {}, "instances": [window]}
+
+    monkeypatch.setattr(dash, "api_stats", fake_stats)
+    assert json.loads(dash.stats_json(300))["instances"] == []
+    assert json.loads(dash.stats_json(300))["instances"] == []
+    assert calls == [300]
+
+
+def test_stats_json_coalesces_concurrent_builds(dash, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    building = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def fake_stats(window):
+        calls.append(window)
+        building.set()
+        assert release.wait(2)
+        return {"providers": [], "router": {}}
+
+    monkeypatch.setattr(dash, "api_stats", fake_stats)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(dash.stats_json, 300) for _ in range(3)]
+        assert building.wait(2)
+        release.set()
+        bodies = [future.result(timeout=2) for future in futures]
+    assert calls == [300] and bodies[0] == bodies[1] == bodies[2]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_compact_metrics_feed_every_chart_builder(dash) -> None:
+    page = dash.PAGE
+    parts = [page[page.index("const GLOBAL_COLOR ="):page.index("function fmtTokens(")]]
+    for start, end in (
+        ("const seriesOf =", "const state ="),
+        ("function legendHTML(", "\nfunction cellHTML("),
+        ("function nimCells(", "\nfunction drawCells("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    metrics = {
+        "tps_window": 1, "inflight": 2, "cache_rate": .5,
+        "tokens_window": {"input": 10, "output": 5},
+        "requests_window": 1, "errors_window": 0, "overflow_routes": 1,
+        "series": {
+            "tps": [[1, 1]], "active": [[1, 2]], "cache": [[1, 50]],
+            "ttft": [[1, 200, 1]], "overflow": [[1, 1]],
+            "tokens_hourly": [[1, 10, 5]], "requests_hourly": [[1, 1, 0]],
+        },
+    }
+    script = "\n".join(parts) + "\n" + r"""
+const DATA={metrics:__METRICS__,window:{label:'5min',seconds:300,bucket_s:4}};
+function windowLabel() { return DATA.window.label; }
+function trendLabel() { return DATA.window.label; }
+function fmtTokens(value) { return String(value); }
+function successRate(m) { return '100%'; }
+const tokSum = m => m.tokens_window.input + m.tokens_window.output;
+const metrics=DATA.metrics;
+for (const cells of [nimCells(metrics,'account'),nimCells(metrics,'model'),
+  pgCells(metrics,'provider'),pgCells(metrics,'model')]) {
+  for (const cell of cells) {
+    if (cell.label.includes('满载转移 ·') && cell.points.length !== 1) {
+      throw new Error('compact overflow series missing');
+    }
+    for (const key of ['points','lines']) {
+      if (!cell[key]) continue;
+      const values = key === 'points' ? cell[key] : cell[key].flatMap(l => l.values);
+      if (!values.length && cell.empty !== '不适用') {
+        throw new Error(`${cell.label}: missing ${key}`);
+      }
+    }
+  }
+}
+""".replace("__METRICS__", json.dumps(metrics))
+    subprocess.run(["node", "-e", script], check=True)
+
+
 def test_global_tps_history_aligns_samples_and_omits_stale_nodes(dash) -> None:
     alpha = fake_entry("alpha")
     beta = fake_entry("beta")
@@ -983,7 +1097,7 @@ def test_aggregate_series_colors_match_their_legends(dash) -> None:
     parts = []
     for start, end in (
         ("const GLOBAL_COLOR =", "function fmtTokens("),
-        ("const inputPoints =", "const state ="),
+        ("const seriesOf =", "const state ="),
         ("function legendHTML(", "\nfunction cellHTML("),
     ):
         begin = page.index(start)
@@ -1200,8 +1314,11 @@ def test_http_routes(dash) -> None:
             assert ".aggregate-panel.is-charts-only > .table-wrap { display: none; }" in html
             assert 'classList.toggle("is-charts-only", state.openTrends)' in html
             # Model metrics are nested but their chart series are top-level.
-            assert 'nimCells({...(m.metrics || {}), series: m.series}, "model", p.label)' in html
-            assert 'pgCells({...(m.metrics || {}), series: m.series}, "model")' in html
+            assert 'nimCells(m.metrics || {}, "model", p.label)' in html
+            assert 'pgCells(m.metrics || {}, "model")' in html
+            assert 'const seriesOf = m => (m && (m.series || (m.metrics && m.metrics.series))) || {};' in html
+            assert '(m.series || {})' not in html
+            assert 'leaf.series' not in html
             # Single hourly buckets must survive the drawing normalization.
             assert "alwaysVisible: l.alwaysVisible" in html
             assert "const {ctx} = prepare(canvas);" in html
@@ -1211,7 +1328,7 @@ def test_http_routes(dash) -> None:
             assert html.count("showChartTooltip(canvas, event,") == 6
             assert 'canvas.onmouseleave = () => hideChartTooltip(canvas)' in html
             assert 'role", "tooltip"' in html
-            assert 'drawTtftSpark(tr.querySelector("canvas.spark"), (m.series || {}).tps, (m.series || {}).ttft, metrics)' in html
+            assert 'drawTtftSpark(tr.querySelector("canvas.spark"), seriesOf(m).tps, seriesOf(m).ttft, metrics)' in html
             assert "const next = base + part.value" in html
             assert "Math.max(0, r[1] - r[2])" in html
             assert "堆叠柱状图" in html
@@ -1263,9 +1380,11 @@ def test_http_routes(dash) -> None:
             assert '全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)}' in html
             assert 'providers.map(p => ` · ${p.short} ${fmtInt(p.metrics.requests_window)} / ${fmtInt(p.metrics.errors_window)}`)' in html
             assert '<option value="900">' not in html
-            assert "fetch(`/api/stats?window=${selectedWindow}`" in html
+            assert "fetch(`/api/stats?view=compact&window=${selectedWindow}`" in html
             assert 'localStorage.setItem("nim.statsWindow"' in html
-            assert "requestController.abort()" in html
+            assert "document.hidden || requestController" in html
+            assert 'addEventListener("visibilitychange"' in html
+            assert "setInterval(tick, 2000)" in html
             assert "未积累部分不计为零" in html
             assert "tps_window" in html and "requests_window" in html
             # Unified-route probes add one fixed row and two columns.
@@ -1308,6 +1427,16 @@ def test_http_routes(dash) -> None:
             assert stats["totals"]["instances"] == 1
             # NIM provider omitted while no API keys are configured
             assert [p["id"] for p in stats["providers"]] == ["playground"]
+
+        # The compact UI API preserves the provider/leaf data used to render.
+        with urllib.request.urlopen(base + "/api/stats?view=compact", timeout=5) as resp:
+            compact = json.load(resp)
+            assert compact["instances"] == []
+            assert compact["totals"]["instances"] == 1
+            leaf = compact["providers"][0]["models"][0]["leaves"][0]
+            assert "tps" in leaf["metrics"]["series"]
+            assert leaf["config"]["port"] == "8000"
+            assert "history" not in leaf and "series" not in leaf
 
         # The API honors the same window parameter and falls back safely.
         with urllib.request.urlopen(base + "/api/stats?window=172800", timeout=5) as resp:
@@ -1606,7 +1735,7 @@ def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
     dash.nebula_state[("alpha", dash.DEFAULT_MODEL)] = {"status": "missing"}
     dash.nebula_state[("alpha", step)] = {"status": "ok"}
     dash.state["alpha"] = fake_entry("alpha")
-    stats = dash.api_stats()
+    stats = dash.compact_stats(dash.api_stats())
     leaf = stats["providers"][0]["models"][0]["leaves"][0]
     assert leaf["nebula"]["status"] == "missing"
     assert dash.nebula_state[("alpha", step)]["status"] == "ok"

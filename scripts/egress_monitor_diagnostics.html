@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>线路完整诊断 — NIM</title>
+<style>
+  :root { color-scheme: dark; --bg: #0a0f16; --surface: #111924;
+          --raised: #172230; --line: #283647; --ink: #e3ebf2;
+          --muted: #91a2b3; --accent: #74c9ec; --warning: #ddb471; --danger: #f2938e; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: #c6d1dc;
+         font: 14px/1.5 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+         font-variant-numeric: tabular-nums; }
+  a { color: var(--accent); text-decoration-color: #74c9ec55; text-underline-offset: 3px; }
+  a:hover { text-decoration-color: currentColor; }
+  a:focus-visible, summary:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 3px; }
+  header { display: flex; align-items: center; justify-content: space-between;
+           gap: 16px 24px; flex-wrap: wrap; padding: 27px 32px 25px;
+           border-top: 3px solid var(--accent); border-bottom: 1px solid var(--line);
+           background: var(--surface); }
+  h1 { font-size: 30px; font-weight: 650; margin: 0; color: var(--ink); letter-spacing: -.035em; }
+  h2 { font-size: 21px; font-weight: 600; margin: 0; color: var(--ink); letter-spacing: -.015em; }
+  .sub, .muted { color: var(--muted); font-size: 13px; }
+  .monitor-heading p { margin: 6px 0 0; }
+  .monitor-heading nav { margin-top: 10px; font-size: 13px; }
+  #monitor-export { display: inline-flex; align-items: center; min-height: 38px; padding: 6px 13px;
+                    border: 1px solid #3a4a5d; border-radius: 6px; background: #0d1520;
+                    text-decoration: none; }
+  #monitor-export:hover { border-color: var(--accent); background: #172a38; }
+  main { max-width: 1600px; margin: auto; padding: 0 32px 40px; }
+  .monitor-status { display: flex; align-items: baseline; gap: 10px 18px; flex-wrap: wrap;
+                    padding: 15px 1px 17px; font-size: 13px; color: var(--muted); }
+  .monitor-status strong { color: var(--ink); font-weight: 600; }
+  .monitor-status > span:first-child strong { display: inline-flex; align-items: center; gap: 7px; }
+  .monitor-status > span:first-child strong:before { content: ""; width: 7px; height: 7px;
+                    border-radius: 50%; background: #72c7a5; }
+  .monitor-status[data-state="paused"] > span:first-child strong:before { background: var(--warning); }
+  .monitor-status[data-state="stopped"] > span:first-child strong:before { background: var(--danger); }
+  .monitor-status[data-state="loading"] > span:first-child strong:before { background: var(--muted); }
+  .monitor-alert { padding: 12px 15px; margin-bottom: 14px; border: 1px solid #743f46;
+                   border-left: 3px solid var(--danger); border-radius: 6px;
+                   color: #ffc0ba; background: #24171e; font-size: 13px; }
+  .cycle-strip { display: grid; grid-template-columns: minmax(240px, 1.8fr) repeat(5, minmax(100px, 1fr));
+                 border: 1px solid var(--line); border-radius: 10px;
+                 background: var(--surface); overflow: hidden; }
+  .cycle-cell { padding: 18px 19px; border-left: 1px solid var(--line); }
+  .cycle-cell:first-child { border-left: 0; }
+  .cycle-cell .label { display: block; color: var(--muted); font-size: 12px; }
+  .cycle-cell strong { display: block; margin: 7px 0 4px; color: var(--ink);
+                       font-size: 23px; font-weight: 600; }
+  .cycle-cell:first-child strong { font-size: 18px; color: #9adbf5; }
+  #count-success { color: #8bd3b2; }
+  #count-failed { color: var(--danger); }
+  #count-running { color: var(--accent); }
+  .cycle-cell small { display: block; color: var(--muted); }
+  .operations { display: flex; align-items: center; justify-content: space-between;
+                gap: 12px; flex-wrap: wrap; margin: 28px 0 13px; }
+  .operations p { margin: 4px 0; color: var(--muted); }
+  select { min-height: 38px; border: 1px solid #3a4a5d; border-radius: 6px;
+           background: #0d1520; color: var(--ink); padding: 6px 10px; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px;
+                background: var(--surface); scrollbar-color: #3a4a5d transparent; }
+  .monitor-subpanel > .table-wrap { border: 0; border-radius: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 12px 15px; border-bottom: 1px solid #233040; text-align: left;
+           vertical-align: middle; }
+  th { color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap;
+       background: #0d1520; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: #ffffff03; }
+  .monitor-table { min-width: 1080px; }
+  .monitor-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .monitor-table td:nth-child(2) { color: #9adbf5; }
+  .node-link { font-weight: 600; text-decoration: none; }
+  .node-link:hover { text-decoration: underline; }
+  .node-meta { color: var(--muted); font-size: 11px; }
+  .monitor-error-text { display: block; max-width: 250px; overflow: hidden;
+                        text-overflow: ellipsis; white-space: nowrap; color: var(--danger); }
+  .monitor-subpanel { margin-top: 14px; border: 1px solid var(--line); border-radius: 8px;
+                      background: var(--surface); }
+  .monitor-subpanel > summary { padding: 14px 18px; cursor: pointer; color: var(--ink); font-weight: 550; }
+  .monitor-subpanel > summary:hover { color: var(--accent); }
+  .monitor-subpanel > :not(summary) { margin-left: 18px; margin-right: 18px; }
+  .monitor-subpanel > :last-child { margin-bottom: 18px; }
+  #lane-summary { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .monitor-workers { font-size: 13px; color: var(--muted); padding-left: 22px; }
+  .monitor-workers li { margin: 8px 0; }
+  .event-reason { color: var(--warning); }
+  .monitor-footnote { font-size: 12px; color: var(--muted); max-width: 90ch; margin: 20px 0; }
+  @media (max-width: 900px) {
+    header, main { padding-left: 18px; padding-right: 18px; }
+    header { padding-top: 22px; padding-bottom: 20px; }
+    h1 { font-size: 28px; }
+    .cycle-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cycle-cell { border-top: 1px solid var(--line); }
+    .cycle-cell:nth-child(odd) { border-left: 0; }
+    .cycle-cell:first-child { grid-column: 1 / -1; border-top: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="monitor-heading"><div><h1>线路完整诊断</h1><p class="sub">周期、完整节点日志、通道事件与原始导出 · 只读</p></div>
+    <nav><a href="/egress-monitor">← 线路总览</a> · <a href="/">主看板</a></nav></div>
+  <a id="monitor-export" href="/api/egress-monitor/export.jsonl" download="ttft-continuous.jsonl">下载 JSONL（按需）</a>
+</header>
+<main>
+  <div id="monitor-status" class="monitor-status" data-state="loading" role="status">正在连接独立检测服务…</div>
+  <div id="monitor-error" class="monitor-alert" role="alert" hidden></div>
+  <section class="cycle-strip" aria-label="当前周期">
+    <div class="cycle-cell"><span class="label">当前周期</span><strong id="cycle-id">等待周期数据</strong><small id="cycle-time">—</small></div>
+    <div class="cycle-cell"><span class="label">成功</span><strong id="count-success">—</strong></div>
+    <div class="cycle-cell"><span class="label">失败</span><strong id="count-failed">—</strong></div>
+    <div class="cycle-cell"><span class="label">运行中</span><strong id="count-running">—</strong></div>
+    <div class="cycle-cell"><span class="label">待测</span><strong id="count-pending">—</strong></div>
+    <div class="cycle-cell"><span class="label">节点覆盖</span><strong id="node-coverage">—</strong><small>每 5 秒更新状态</small></div>
+  </section>
+  <section aria-labelledby="nodes-heading">
+    <div class="operations"><div><h2 id="nodes-heading">节点运行日志</h2><p>点击节点名称打开独立详情页；图表与最近 20 次记录不会在此页预加载。</p></div>
+      <label class="sub" for="node-sort">排序 <select id="node-sort"><option value="ttft">TTFT 从低到高</option><option value="generation_tps">生成 TPS 从高到低</option><option value="end_to_end_tps">端到端 TPS 从高到低</option><option value="latest">最近尝试优先</option><option value="error_rate">1 小时错误率优先</option></select></label></div>
+    <div class="table-wrap"><table class="monitor-table"><thead><tr><th>节点 / 地区</th><th class="num">最新成功 TTFT</th><th class="num">生成 TPS</th><th class="num">端到端 TPS</th><th class="num">完成 tokens</th><th>最近尝试</th><th>最近错误</th><th class="num">1h 成功率</th></tr></thead><tbody id="nodes"><tr><td colspan="8">正在读取节点…</td></tr></tbody></table></div>
+  </section>
+  <details class="monitor-subpanel" id="lane-details"><summary>通道状态与启停原因 <span id="lane-summary"></span></summary>
+    <section><h3>当前通道</h3><ul id="lanes" class="monitor-workers"></ul></section>
+    <section><h3>运行事件（新到旧）</h3><ol id="events" class="monitor-workers"></ol></section>
+  </details>
+  <p class="monitor-footnote">左轴为 TTFT 秒数，右轴为所选 TPS；两图独立缩放。每格标注成功数 / 总请求数，空白格表示没有可用成功样本。<br>本页不提供暂停、停止或切换线路功能；原始 JSONL 不含凭据或令牌。</p>
+</main>
+<script>
+const esc = value => String(value).replace(/[&<>"']/g, char => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
+const monitorElement = id => document.getElementById(id);
+const monitorText = (value, digits = 2) => value == null || !Number.isFinite(Number(value))
+  ? "–" : Number(value).toFixed(digits);
+const monitorPercent = value => value == null ? "–" : `${(Number(value) * 100).toFixed(1)}%`;
+const monitorAge = value => value == null ? "无成功"
+  : value < 60 ? "刚刚" : value < 3600 ? `${Math.floor(value / 60)} 分钟前`
+  : `${monitorText(value / 3600, 1)} 小时前`;
+const monitorTime = value => value == null ? "–" : new Date(Number(value) * 1000)
+  .toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
+const monitorDate = value => value == null ? "–" : new Date(Number(value) * 1000)
+  .toLocaleString("zh-CN", {hour12: false});
+async function monitorFetch(path) {
+  const response = await fetch(path, {cache: "no-store"});
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error(`看板代理返回 HTTP ${response.status}`); }
+  if (!response.ok) throw new Error(data.error || `看板代理返回 HTTP ${response.status}`);
+  return data;
+}
+function monitorError(message) {
+  const box = monitorElement("monitor-error");
+  box.textContent = message;
+  box.hidden = false;
+}
+__EGRESS_MONITOR_DIAGNOSTICS__
+</script>
+</body>
+</html>

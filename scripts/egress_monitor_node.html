@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>节点测量详情 — NIM</title>
+<style>
+  :root { color-scheme: dark; --bg: #0a0f16; --surface: #111924;
+          --raised: #172230; --line: #283647; --ink: #e3ebf2;
+          --muted: #91a2b3; --accent: #74c9ec; --warning: #ddb471; --danger: #f2938e; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: #c6d1dc;
+         font: 14px/1.5 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+         font-variant-numeric: tabular-nums; }
+  a { color: var(--accent); text-decoration-color: #74c9ec55; text-underline-offset: 3px; }
+  a:hover { text-decoration-color: currentColor; }
+  a:focus-visible, summary:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 3px; }
+  header { display: flex; align-items: center; justify-content: space-between;
+           gap: 16px 24px; flex-wrap: wrap; padding: 27px 32px 25px;
+           border-top: 3px solid var(--accent); border-bottom: 1px solid var(--line);
+           background: var(--surface); }
+  h1 { font-size: 30px; font-weight: 650; margin: 0; color: var(--ink); letter-spacing: -.035em; }
+  h3 { font-size: 16px; margin: 0; color: var(--ink); }
+  h4 { font-size: 14px; margin: 0; color: var(--ink); font-weight: 600; }
+  .sub, .muted { color: var(--muted); font-size: 13px; }
+  .detail-head { min-width: 0; }
+  .detail-head p { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+  header nav { font-size: 13px; }
+  main { max-width: 1600px; margin: auto; padding: 20px 32px 40px; }
+  .detail-controls { display: flex; align-items: center; justify-content: space-between;
+                     gap: 14px; flex-wrap: wrap; }
+  #detail-controls { padding: 12px 14px; margin-bottom: 18px;
+                     border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+  .tabs { display: flex; gap: 5px; flex-wrap: wrap; }
+  .tab, select { min-height: 38px; border: 1px solid #3a4a5d; border-radius: 6px;
+                 background: #0d1520; color: #c6d1dc; padding: 6px 13px; }
+  .tab { cursor: pointer; }
+  .tab:hover { border-color: var(--accent); }
+  .tab[aria-pressed="true"] { border-color: #4e94b2; color: #b5e6fa; background: #1c3444; }
+  .monitor-alert { padding: 12px 15px; margin-bottom: 14px; border: 1px solid #743f46;
+                   border-left: 3px solid var(--danger); border-radius: 6px;
+                   color: #ffc0ba; background: #24171e; font-size: 13px; }
+  .metric-ledger { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+                   border: 1px solid var(--line); border-radius: 10px;
+                   background: var(--surface); overflow: hidden; }
+  .metric-ledger > span { color: var(--muted); font-size: 12px; padding: 18px 20px;
+                          border-left: 1px solid var(--line); }
+  .metric-ledger > span:first-child { border-left: 0; }
+  .metric-ledger strong { display: block; margin-top: 6px; color: var(--ink);
+                          font-size: 23px; font-weight: 600; }
+  .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+  .chart { min-width: 0; padding: 19px; border: 1px solid var(--line); border-radius: 10px;
+           background: var(--surface); }
+  .chart.ttft { border-top: 2px solid var(--accent); }
+  .chart.tps { border-top: 2px solid #b59adb; }
+  .chart-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .scale { color: var(--muted); font-size: 12px; }
+  .legend { display: flex; gap: 16px; margin: 12px 0; font-size: 12px; color: var(--muted); }
+  .legend span:before { content: ""; display: inline-block; width: 9px; height: 9px;
+                        margin-right: 6px; background: #6bbce0; border-radius: 2px; }
+  .legend .p90:before { background: #b59adb; }
+  .plot { display: flex; align-items: flex-end; gap: 3px; height: 220px; padding: 12px 3px 0;
+          border-bottom: 1px solid #35475a;
+          background: repeating-linear-gradient(to top, transparent 0, transparent 48px, #233040 49px, transparent 50px); }
+  .bucket { display: flex; flex: 1 1 0; flex-direction: column; align-items: stretch;
+            justify-content: flex-end; height: 100%; min-width: 0; text-align: center; }
+  .bars { display: flex; align-items: flex-end; justify-content: center; gap: 2px; flex: 1; min-height: 0; }
+  .bar-slot { display: flex; align-items: flex-end; width: 36%; height: 100%; }
+  .bar { display: block; width: 100%; min-height: 0; background: #6bbce0; border-radius: 2px 2px 0 0; }
+  .bar.p90 { background: #b59adb; }
+  .bucket:hover .bar { filter: brightness(1.2); }
+  .bucket-count { color: var(--muted); font-size: 10px; margin-top: 5px; }
+  .bucket-time { color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; }
+  .chart-note { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+  .history-grid { display: grid; grid-template-columns: 1fr; gap: 16px; margin-top: 18px; }
+  .history { min-width: 0; padding: 18px; border: 1px solid var(--line); border-radius: 10px;
+             background: var(--surface); }
+  .history > h4 { margin-bottom: 13px; }
+  .table-wrap { overflow-x: auto; scrollbar-color: #3a4a5d transparent; }
+  table { border-collapse: collapse; width: 100%; min-width: 1050px; font-size: 12px; }
+  th, td { padding: 11px 12px; border-bottom: 1px solid #233040; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; background: #0d1520; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: #ffffff03; }
+  td:last-child { max-width: 290px; }
+  .good { color: #8bd3b2; }
+  .bad { color: var(--danger); }
+  .empty { color: var(--muted); padding: 20px 0; }
+  .monitor-footnote { font-size: 12px; color: var(--muted); max-width: 90ch; margin: 20px 0; }
+  @media (max-width: 900px) {
+    header, main { padding-left: 18px; padding-right: 18px; }
+    header { padding-top: 22px; padding-bottom: 20px; }
+    h1 { font-size: 28px; }
+    .metric-ledger { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric-ledger > span { border-top: 1px solid var(--line); }
+    .metric-ledger > span:nth-child(odd) { border-left: 0; }
+    .metric-ledger > span:first-child, .metric-ledger > span:nth-child(2) { border-top: 0; }
+    .charts { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 480px) {
+    .chart { padding: 15px 12px; }
+    .plot { gap: 2px; height: 195px; }
+    .bucket-count { font-size: 9px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="detail-head"><h1 id="detail-title">节点测量详情</h1><p id="detail-subtitle">按需读取一个节点的图表、尝试和错误记录</p></div>
+  <nav><a href="/egress-monitor/diagnostics">← 完整诊断</a> · <a href="/egress-monitor">线路总览</a> · <a href="/">主看板</a></nav>
+</header>
+<main>
+  <div id="monitor-error" class="monitor-alert" role="alert" hidden></div>
+  <div id="detail-controls" hidden>
+    <div class="detail-controls">
+      <div class="tabs" role="group" aria-label="图表时间窗口">
+        <button class="tab" type="button" data-hours="1" aria-pressed="true">1 小时</button>
+        <button class="tab" type="button" data-hours="2" aria-pressed="false">2 小时</button>
+        <button class="tab" type="button" data-hours="6" aria-pressed="false">6 小时</button>
+        <button class="tab" type="button" data-hours="12" aria-pressed="false">12 小时</button>
+      </div>
+      <label class="sub" for="detail-tps">右侧 TPS 口径 <select id="detail-tps"><option value="generation">生成 TPS</option><option value="end_to_end">端到端 TPS</option></select></label>
+    </div>
+  </div>
+  <div id="detail-content"><p class="muted">正在读取节点详情…</p></div>
+  <p class="monitor-footnote">左轴为 TTFT 秒数，右轴为所选 TPS；两图独立缩放。每格标注成功数 / 总请求数，空白格表示没有可用成功样本。<br>本页不提供暂停、停止或切换线路功能。</p>
+</main>
+<script>
+__EGRESS_MONITOR_NODE__
+</script>
+</body>
+</html>
