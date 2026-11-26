@@ -74,7 +74,7 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
     ctx.fillText(label, labelX, h - 7);
   }
   const timestamps = [...new Set(tps.flatMap(s => s.values.map(p => p[0])))].sort((a, b) => a - b);
-  const bucketS = (DATA.window || {}).bucket_s || 1;
+  const bucketS = ((typeof DATA !== "undefined" && DATA && DATA.window) || {}).bucket_s || 1;
   const availableW = t1 > t0 ? Math.abs(x(t0 + bucketS) - x(t0)) : plotW;
   const barW = Math.min(28, Math.max(1, Math.floor(availableW * 0.72 / Math.max(1, tps.length))));
   for (const ts of timestamps) {

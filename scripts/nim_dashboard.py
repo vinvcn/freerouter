@@ -13,22 +13,26 @@ wrapper traffic and can run while the web dashboard remains in systemd.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
+import websocket
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from nim_openai.models import model_for_instance  # noqa: E402
+from nim_openai.models import model_by_public_id, model_for_instance  # noqa: E402
+from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
 from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS  # noqa: E402
 
 INSTANCES_DIR = os.path.expanduser(
@@ -47,6 +51,12 @@ WINDOW_OPTIONS = {
     21600: "6h", 43200: "12h", 86400: "24h", 172800: "48h",
 }
 DEFAULT_WINDOW_S = 300
+NEBULA_POLL_INTERVAL_S = float(os.environ.get("NIM_NEBULA_POLL_INTERVAL_S", "30"))
+NEBULA_CHECK_TIMEOUT_S = float(os.environ.get("NIM_NEBULA_CHECK_TIMEOUT_S", "5"))
+NEBULA_KNOWN_CHUNKS = (
+    "chunks/2byb0u2k1gvgd.js",
+    "chunks/2pu-5ges11duc.js",
+)
 
 # Unified router (nim-router.service): what clients get told to call.
 ROUTER_PORT = int(os.environ.get("NIM_ROUTER_PORT", "8011"))
@@ -79,6 +89,13 @@ _pollers: dict[str, threading.Thread] = {}
 # api_stats treating the router entry as a wrapper instance.
 router_state: dict = {"routing": None, "updated": 0.0}
 control_state: dict = {"ok": False, "models": [], "updated": 0.0, "error": None}
+# (instance, public model) -> read-only controller check. Kept separate from
+# wrapper health: an animation failure never changes the request route.
+nebula_state: dict[tuple[str, str], dict] = {}
+_nebula_cdp_ports: dict[str, int] = {}
+_nebula_executor = ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="nebula-readonly",
+)
 router_history: deque = deque(maxlen=RAW_HISTORY_LEN)
 router_minutes: deque = deque(maxlen=MINUTE_HISTORY_LEN)
 _router_cum_valid = False
@@ -877,6 +894,15 @@ def discover() -> list[dict[str, str]]:
                 "model": public_model,
                 "freeze_enabled": env.get("NIM_FREEZE_IDLE", "1").lower()
                 not in {"0", "false", "no", "off"},
+                "cdp_port": env.get("NIM_PH_CHROME_PORT"),
+                "chrome_instance": env.get("NIM_CHROME_INSTANCE") or instance,
+                "nebula_pause": env.get("NIM_NEBULA_PAUSE", "1").strip().lower()
+                not in {"0", "false", "no", "off"},
+                "nebula_pause_models": (
+                    {item.strip() for item in env.get(
+                        "NIM_NEBULA_PAUSE_PAGES", "",
+                    ).split(",") if item.strip()} or None
+                ),
             }
         )
     return found
@@ -975,6 +1001,235 @@ def rescan_loop() -> None:
         for cfg in discover():
             ensure_poller(cfg)
         time.sleep(RESCAN_INTERVAL_S)
+
+
+# -- Playground Nebula health (read-only; no model probes) ----------------
+
+def nebula_enabled(cfg: dict, public_model: str) -> bool:
+    if not cfg.get("nebula_pause", True):
+        return False
+    selected = cfg.get("nebula_pause_models")
+    return selected is None or public_model in selected
+
+
+def classify_nebula(state: dict | None) -> dict:
+    """Classify evidence only; never install, pause, resume or reload."""
+    if not isinstance(state, dict):
+        return {"status": "unverified", "reason": "控制器状态不可读"}
+    if state.get("chunkEvidence"):
+        return {
+            "status": "unknown_chunk",
+            "reason": f"站点更新，优化未生效：{state['chunkEvidence']}",
+            "chunk": state["chunkEvidence"],
+        }
+    if not state.get("installed"):
+        if state.get("error"):
+            return {"status": "unverified", "reason": state["error"]}
+        return {"status": "missing", "reason": "控制器丢失或旧页面未安装"}
+    if state.get("paused") is not True:
+        return {"status": "resumed", "reason": "控制器意外恢复，Nebula 正在运行"}
+    callbacks = state.get("nebulaCallbacks")
+    if callbacks:
+        return {"status": "callbacks", "reason": f"Nebula 回调为 {callbacks}"}
+    if not state.get("nebulaRequests"):
+        return {"status": "unverified", "reason": "尚未观测到精确 Nebula 请求"}
+    return {
+        "status": "ok", "reason": "Nebula 回调为 0",
+        "chunk": state.get("chunkSource"),
+    }
+
+
+class NebulaPageCDP:
+    """One bounded read-only page connection; never a browser-level session."""
+
+    def __init__(self, ws_url: str) -> None:
+        self.ws = websocket.create_connection(
+            ws_url, timeout=NEBULA_CHECK_TIMEOUT_S, suppress_origin=True,
+        )
+        # The page connection is short-lived; never wait indefinitely to close.
+        self.ws.sock.settimeout(1)
+        self.ids = itertools.count(1)
+        self.scripts: dict[str, str] = {}
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        request_id = next(self.ids)
+        self.ws.send(json.dumps({"id": request_id, "method": method,
+                                 "params": params or {}}))
+        while True:
+            message = json.loads(self.ws.recv())
+            if message.get("method") == "Debugger.scriptParsed":
+                script = message.get("params") or {}
+                self.scripts[str(script.get("scriptId"))] = script.get("url") or ""
+            if message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise RuntimeError(str(message["error"])[:200])
+            result = message.get("result") or {}
+            if result.get("exceptionDetails"):
+                raise RuntimeError("页面只读表达式无法执行")
+            return result
+
+    def evaluate(self, expression: str, *, by_value: bool = True) -> dict:
+        return (self.call("Runtime.evaluate", {
+            "expression": expression, "awaitPromise": False,
+            "returnByValue": by_value, "userGesture": False,
+        }).get("result") or {})
+
+    def chunk_evidence(self) -> str | None:
+        """Resolve the mounted Nebula component's script URL, not its source.
+
+        Debugger.enable only emits metadata here; no breakpoints, code
+        injection, script source, callback scheduling or DOM mutation.
+        """
+        self.call("Debugger.enable", {"maxScriptsCacheSize": 1000})
+        element = self.evaluate(
+            'document.querySelector(\'[data-testid="nv-nebula"]\')',
+            by_value=False,
+        )
+        if not element.get("objectId"):
+            return None
+        props = self.call("Runtime.getProperties", {
+            "objectId": element["objectId"], "ownProperties": True,
+        }).get("result") or []
+        fiber = next((item.get("value") for item in props
+                      if item.get("name", "").startswith("__reactFiber")), None)
+        for _ in range(12):
+            if not fiber or fiber.get("type") != "object":
+                return None
+            props = self.call("Runtime.getProperties", {
+                "objectId": fiber["objectId"], "ownProperties": True,
+            }).get("result") or []
+            values = {item.get("name"): item.get("value") for item in props}
+            component = values.get("type") or {}
+            if component.get("type") == "function":
+                internal = self.call("Runtime.getProperties", {
+                    "objectId": component["objectId"], "ownProperties": False,
+                }).get("internalProperties") or []
+                location = next((item["value"].get("value") for item in internal
+                                 if item.get("name") == "[[FunctionLocation]]"), None)
+                if not location:
+                    return None
+                url = self.scripts.get(str(location.get("scriptId")), "")
+                chunk = next((part for part in url.split("/")
+                              if part.endswith(".js")), "")
+                if chunk and not any(url.endswith(name) for name in NEBULA_KNOWN_CHUNKS):
+                    return f"chunks/{chunk}"
+                return None
+            fiber = values.get("return")
+        return None
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except OSError:
+            pass
+
+
+def read_nebula_state(cfg: dict, model: str) -> dict:
+    """Bound one page read without involving the wrapper's request threads."""
+    future = _nebula_executor.submit(_read_nebula_state, cfg, model)
+    return future.result(timeout=NEBULA_CHECK_TIMEOUT_S + 3)
+
+
+def _read_nebula_state(cfg: dict, model: str) -> dict:
+    """Read an existing page through its own endpoint, then disconnect.
+
+    This never shares or replaces the wrapper's browser-level CDP connection.
+    No call installs code, schedules a frame or sends a model request.
+    """
+    public_model = model_by_public_id(model)
+    if public_model is None:
+        raise ValueError(f"Unknown Playground model: {model}")
+    port = _nebula_cdp_ports.get(cfg.get("chrome_instance") or cfg["name"])
+    if port is None:
+        raise ValueError("共享 Chrome 的 CDP 端口尚未发现")
+    targets = _fetch_json(f"http://127.0.0.1:{port}/json/list")
+    page = next((target for target in targets
+                 if target.get("type") == "page"
+                 and public_model.page_url_substr in (target.get("url") or "")), None)
+    if page is None:
+        return {"installed": False, "error": "目标 Playground 页面不存在"}
+    ws_url = page.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise ValueError("Playground 页面没有 CDP 地址")
+    cdp = NebulaPageCDP(ws_url)
+    try:
+        state = cdp.evaluate(NEBULA_RAF_STATE_JS).get("value")
+        result = state if isinstance(state, dict) else {"installed": False}
+        try:
+            chunk = cdp.chunk_evidence()
+        except (OSError, RuntimeError, ValueError):
+            chunk = None
+        if chunk:
+            result["chunkEvidence"] = chunk
+        return result
+    finally:
+        try:
+            cdp.close()
+        except OSError:
+            pass
+
+
+def check_nebula(cfg: dict, health: dict | None) -> dict:
+    """Update one node's cached health without changing the page or wrapper."""
+    key = (cfg["name"], cfg.get("model") or DEFAULT_MODEL)
+    now = time.time()
+    previous = dict(nebula_state.get(key) or {})
+    frozen = (health or {}).get("idle_freezer", {}).get("state") == "frozen"
+    if not nebula_enabled(cfg, key[1]):
+        result = {"status": "disabled", "reason": "节点已明确关闭 Nebula 暂停"}
+    elif frozen:
+        result = {**previous, "frozen": True}
+        if previous.get("status") in {"ok", "missing", "unknown_chunk",
+                                      "resumed", "callbacks"}:
+            result["reason"] = previous["reason"].removeprefix("冻结前最后验证：")
+        else:
+            result.update(status="unverified", reason="页面冻结，尚无有效验证")
+    else:
+        try:
+            result = classify_nebula(read_nebula_state(cfg, key[1]))
+        except Exception as exc:  # one CDP failure never blocks other nodes
+            result = {"status": "unverified",
+                      "reason": f"只读检测失败：{type(exc).__name__}"}
+        if result["status"] == "ok":
+            result["verified_ts"] = now
+        elif previous.get("status") == "ok":
+            result["verified_ts"] = previous.get("verified_ts")
+        result["frozen"] = False
+    result.update(checked_ts=now, frozen=frozen)
+    nebula_state[key] = result
+    return result
+
+
+def nebula_poll_loop() -> None:
+    """Low-frequency checks; stats requests only read this cached snapshot."""
+    while True:
+        configs = discover()
+        _nebula_cdp_ports.clear()
+        for cfg in configs:
+            if cfg.get("cdp_port"):
+                _nebula_cdp_ports[cfg["name"]] = int(cfg["cdp_port"])
+        checks = []
+        for cfg in configs:
+            name = cfg["name"]
+            with _lock:
+                entry = state.get(name)
+                health = (entry or {}).get("health")
+                control = {
+                    str(model.get("id")): model
+                    for model in control_state.get("models") or []
+                    if isinstance(model, dict) and model.get("id")
+                }
+            model = control.get(cfg["model"]) or {}
+            if model and model.get("enabled") is False:
+                nebula_state[(name, cfg["model"])] = {
+                    "status": "disabled", "reason": "模型已停用，未执行检测",
+                    "checked_ts": time.time(), "frozen": False,
+                }
+            else:
+                checks.append((cfg, health))
+        list(_nebula_executor.map(lambda item: check_nebula(*item), checks))
+        time.sleep(NEBULA_POLL_INTERVAL_S)
 
 
 # -- reporting ----------------------------------------------------------
@@ -1228,6 +1483,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 ),
             },
             "idle_freezer": (inst["health"] or {}).get("idle_freezer"),
+            "nebula": dict(nebula_state.get((inst["name"], model)) or {
+                "status": "unverified", "reason": "等待首轮只读检测",
+            }),
             "windows": m.get("windows") or {},
             "active_cap": 2,
             "history": inst["history"],
@@ -1492,6 +1750,29 @@ PAGE = """
   .control-toggle:disabled { opacity: .45; cursor: wait; }
   .control-error { margin: 0; padding: 0 18px 12px; color: #f85149; font-size: 12px; }
   .model-lifecycle .control-error { padding: 6px 0 0; }
+  .nebula-alert { margin:0 18px 10px; padding:9px 12px; border:1px solid #a44040;
+    border-left:3px solid #f85149; border-radius:6px; background:#2d1418; color:#ffa198; }
+  .nebula-alert strong { display:block; font-size:13px; }
+  .nebula-alert span { color:#e6b8b4; font-size:12px; }
+  .nebula-state { display:flex; align-items:center; flex-wrap:wrap; gap:3px 6px; margin-top:5px;
+    white-space:normal; font-size:12px; font-weight:600; }
+  .nebula-state.ok { color:#3fb950; }
+  .nebula-state.bad { color:#ff7b72; }
+  .nebula-state.warn { color:#d29922; }
+  .nebula-state.disabled { color:#8b949e; }
+  .nebula-state .dot { flex:0 0 7px; width:7px; height:7px; margin-right:0; }
+  .nebula-frozen { color:#79c0ff; font-weight:400; }
+  .nebula-toggle { padding:0; border:0; background:transparent; color:#79c0ff;
+    font:inherit; font-weight:400; cursor:pointer; }
+  .nebula-toggle:hover { text-decoration:underline; }
+  .nebula-toggle:focus-visible { outline:2px solid #58a6ff; outline-offset:2px; }
+  .nebula-reason { color:#ff7b72; font-size:11px; line-height:1.5; margin-top:2px; }
+  .nebula-detail td { padding:10px 18px; background:#0d1117; border-top:1px solid #21262d; }
+  .nebula-detail dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 24px; margin:0; }
+  .nebula-detail dt { color:#8b949e; font-size:11px; }
+  .nebula-detail dd { margin:2px 0 0; color:#c9d1d9; font-size:12px; overflow-wrap:anywhere; }
+  .nebula-detail code { overflow-wrap:anywhere; }
+  @media (max-width:650px) { .nebula-detail dl { grid-template-columns:1fr; } }
   .control-offline { margin: 0; padding: 12px 18px 16px; color: #d29922; font-size: 13px; }
   .dot.warn { background: #d29922; }
   .model-card { background: #10161f; border: 1px solid #30363d; border-radius: 8px;
@@ -2260,6 +2541,7 @@ function modelHTML(m) {
       </div>
     </div>
     <div class="model-lifecycle" data-model-lifecycle="${m.scope}"></div>
+    ${isNode ? `<div data-nebula-alert="${esc(m.scope)}">${nebulaAlertHTML(m)}</div>` : ""}
     ${hasLeaves ? `<div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
     <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
       <table class="account-table">
@@ -2586,6 +2868,45 @@ function nodeStatusHTML(leaf) {
     <span class="sub">${(inflight || 0) >= (leaf.active_cap || 2) ? "已满" : "可接收"} ·
     <span class="idle-state ${idle.kind}" title="${esc(idle.title)}">${esc(idle.label)}</span></span>`;
 }
+const NEBULA_LABELS = {
+  ok: "Nebula 已暂停", missing: "Nebula 失效 · 控制器丢失",
+  unknown_chunk: "Nebula 失效 · 未知 chunk", resumed: "Nebula 失效 · 意外恢复",
+  callbacks: "Nebula 失效 · 回调非零", unverified: "Nebula 未确认",
+  disabled: "Nebula 暂停未启用",
+};
+function nebulaId(leaf) { return "nebula-" + leaf.scope.replace(/[^a-zA-Z0-9-]/g, "_"); }
+function nebulaStatusHTML(leaf) {
+  const n = leaf.nebula || {status:"unverified",reason:"等待首轮只读检测"};
+  const kind = n.status === "ok" ? "ok" : n.status === "disabled" ? "disabled"
+    : ["missing","unknown_chunk","resumed","callbacks"].includes(n.status) ? "bad" : "warn";
+  return `<div class="nebula-state ${kind}"><span class="dot ${kind === "ok" ? "ok" : kind === "bad" ? "down" : kind === "warn" ? "warn" : ""}"></span>
+    <span>${esc(NEBULA_LABELS[n.status] || NEBULA_LABELS.unverified)}${n.frozen ? '<span class="nebula-frozen">（冻结前）</span>' : ""}</span>
+    <button class="nebula-toggle" type="button" data-nebula-toggle="${esc(nebulaId(leaf))}"
+      aria-expanded="false" aria-controls="${esc(nebulaId(leaf))}">详情</button></div>
+    <div class="${kind === "bad" ? "nebula-reason" : "sub"}">${esc(n.reason || "")}</div>`;
+}
+function nebulaDetailHTML(leaf) {
+  const n = leaf.nebula || {};
+  const fmtTime = ts => ts == null ? "尚无" : new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+  return `<tr class="nebula-detail" id="${esc(nebulaId(leaf))}" hidden><td colspan="11"><dl>
+    <div><dt>判断依据</dt><dd>${esc(n.reason || "等待首轮只读检测")}</dd></div>
+    <div><dt>观测到的 chunk</dt><dd><code>${esc(n.chunk || "未确认")}</code></dd></div>
+    <div><dt>本轮只读检测</dt><dd>${fmtTime(n.checked_ts)} · 每 30 秒</dd></div>
+    <div><dt>最后有效验证</dt><dd>${n.frozen ? "冻结前 · " : ""}${fmtTime(n.verified_ts)}</dd></div>
+  </dl></td></tr>`;
+}
+function nebulaAlertHTML(m) {
+  const states = m.leaves.filter(leaf => leaf.nebula).map(leaf => leaf.nebula);
+  const bad = states.filter(n => ["missing","unknown_chunk","resumed","callbacks"].includes(n.status));
+  const warn = states.filter(n => n.status === "unverified").length;
+  if (!bad.length && !warn) return "";
+  const count = bad.length ? `Nebula 优化异常：${bad.length} 个节点失效` : "Nebula 优化未确认";
+  const summary = m.leaves.filter(leaf => leaf.nebula &&
+    (bad.includes(leaf.nebula) || leaf.nebula.status === "unverified"))
+    .map(leaf => `${(leaf.config || {}).node || leaf.id} ${NEBULA_LABELS[leaf.nebula.status].replace("Nebula ", "")}`).join(" · ");
+  return `<div class="nebula-alert" role="status"><strong>${esc(count)}${warn ? `，${warn} 个未确认` : ""}</strong>
+    <span>${esc(summary)}。模型服务状态独立判断；仅只读告警，不自动重启或修改页面。</span></div>`;
+}
 function updateRowCells(tr, leaf, isNode) {
   const live = {...(leaf.metrics || {}), series: leaf.series};
   const inflight = live.inflight == null ? 0 : live.inflight;
@@ -2594,7 +2915,7 @@ function updateRowCells(tr, leaf, isNode) {
   if (isNode) {
     nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
       <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
-    statusCell = nodeStatusHTML(leaf);
+    statusCell = nodeStatusHTML(leaf) + nebulaStatusHTML(leaf);
     errText = leaf.last_error || leaf.error || "";
   } else {
     const note = st.last_error ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
@@ -2639,7 +2960,7 @@ function rowCellsHTML(leaf, isNode) {
   if (isNode) {
     nameCell = `<a class="name" href="/instance/${encodeURIComponent(leaf.id)}">${leaf.id}</a><br>
       <span class="sub">${(leaf.config || {}).node ?? "–"} · 端口 ${(leaf.config || {}).port ?? "–"} · ${(leaf.config || {}).proxy ?? "–"}</span>`;
-    statusCell = nodeStatusHTML(leaf);
+    statusCell = nodeStatusHTML(leaf) + nebulaStatusHTML(leaf);
     errText = leaf.last_error || leaf.error || "";
   } else {
     const st = leaf.state || {};
@@ -2704,7 +3025,7 @@ function leafRow(leaf, isNode) {
   return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
       data-leaf-scope="${leaf.scope}">
     ${rowCellsHTML(leaf, isNode)}
-  </tr>`;
+  </tr>${isNode ? nebulaDetailHTML(leaf) : ""}`;
 }
 function accountCells(leaf) {
   const m = {...(leaf.metrics || {}), series: leaf.series};
@@ -2736,6 +3057,17 @@ function fillAccountsTable(m) {
     if (!leaf) return;
     // Keep the row, cells and spark canvas stable across polling ticks.
     updateRowCells(tr, leaf, isNode);
+    if (isNode) {
+      const detail = document.getElementById(nebulaId(leaf));
+      const button = tr.querySelector("[data-nebula-toggle]");
+      const open = button && button.getAttribute("aria-expanded") === "true";
+      if (detail) detail.outerHTML = nebulaDetailHTML(leaf);
+      if (button && open) {
+        const updatedDetail = document.getElementById(nebulaId(leaf));
+        if (updatedDetail) updatedDetail.hidden = false;
+        button.textContent = "收起";
+      }
+    }
   });
   const probeRow = body.querySelector("tr.probe-row");
   if (probeRow) updateProbeRow(probeRow, m);
@@ -2795,6 +3127,8 @@ function update(data) {
           drawCells(panel, cells);
         }
       }
+      const nebulaAlert = document.querySelector(`[data-nebula-alert="${m.scope}"]`);
+      if (nebulaAlert) nebulaAlert.innerHTML = nebulaAlertHTML(m);
       fillAccountsTable(m);
     }
   }
@@ -2899,6 +3233,15 @@ document.addEventListener("click", event => {
   }
   if (el.closest("#mobile-nav-open")) return setMobileNav(true);
   if (el.closest("#aggregate-toggle")) return toggleAggregate();
+  const nebulaToggle = el.closest("[data-nebula-toggle]");
+  if (nebulaToggle) {
+    const row = document.getElementById(nebulaToggle.dataset.nebulaToggle);
+    if (!row) return;
+    row.hidden = !row.hidden;
+    nebulaToggle.setAttribute("aria-expanded", String(!row.hidden));
+    nebulaToggle.textContent = row.hidden ? "详情" : "收起";
+    return;
+  }
   const pt = el.closest("[data-provider-toggle]");
   if (pt) return toggleProvider(pt.dataset.providerToggle);
   const mt = el.closest("[data-metrics-toggle]");
@@ -3399,6 +3742,7 @@ def main() -> None:
     threading.Thread(target=rescan_loop, daemon=True).start()
     threading.Thread(target=router_poll_loop, daemon=True).start()
     threading.Thread(target=control_poll_loop, daemon=True).start()
+    threading.Thread(target=nebula_poll_loop, daemon=True).start()
     print(
         f"nim dashboard: http://127.0.0.1:{PORT} "
         f"(scanning {INSTANCES_DIR})",

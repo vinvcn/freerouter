@@ -1542,6 +1542,152 @@ if (!empty.includes('class="probe-tps">–</td>') ||
     subprocess.run(["node", "-e", script], check=True)
 
 
+def test_nebula_status_classifies_controller_and_unknown_chunk(dash) -> None:
+    assert dash.classify_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 4, "chunkSource": "chunks/2byb0u2k1gvgd.js",
+    })["status"] == "ok"
+    assert dash.classify_nebula({
+        "installed": False, "chunkEvidence": "chunks/unknown.js",
+    })["status"] == "unknown_chunk"
+    assert dash.classify_nebula({"installed": False})["status"] == "missing"
+    assert dash.classify_nebula({
+        "installed": True, "paused": False, "nebulaCallbacks": 61,
+    })["status"] == "resumed"
+    assert dash.classify_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 2,
+    })["status"] == "callbacks"
+    assert dash.classify_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 0,
+    })["status"] == "unverified"
+
+
+def test_nebula_frozen_uses_last_verified_without_cdp(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {
+        "status": "ok", "checked_ts": 100.0, "verified_ts": 99.0,
+        "reason": "Nebula 回调为 0",
+    }
+    dash.nebula_state[("frozen-new", dash.DEFAULT_MODEL)] = {
+        "status": "unverified", "checked_ts": 100.0, "verified_ts": None,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+        AssertionError("frozen pages must not open CDP")
+    ))
+    for name, verified in (("alpha", 99.0), ("frozen-new", None)):
+        cfg = {"name": name, "model": dash.DEFAULT_MODEL, "cdp_port": "9333"}
+        result = dash.check_nebula(cfg, {"idle_freezer": {"state": "frozen"}})
+        assert result["frozen"] is True
+        assert result["verified_ts"] == verified
+    assert dash.check_nebula(cfg, {})["status"] == "unverified"
+
+
+def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
+    def fake_read(cfg, model):
+        if cfg["name"] == "alpha":
+            raise OSError("CDP unavailable")
+        return {"installed": True, "paused": True, "nebulaCallbacks": 0,
+                "nebulaRequests": 2}
+    monkeypatch.setattr(dash, "read_nebula_state", fake_read)
+    dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert dash.nebula_state[("alpha", dash.DEFAULT_MODEL)]["status"] == "unverified"
+    dash.check_nebula({"name": "beta", "model": dash.DEFAULT_MODEL}, {})
+    assert dash.nebula_state[("beta", dash.DEFAULT_MODEL)]["status"] == "ok"
+
+
+def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
+    step = "playground/stepfun-ai/step-5-preview"
+    assert dash.nebula_enabled({"nebula_pause": False}, step) is False
+    assert dash.nebula_enabled({"nebula_pause": True}, step) is True
+    assert dash.nebula_enabled(
+        {"nebula_pause_models": [dash.DEFAULT_MODEL]}, step,
+    ) is False
+    dash.nebula_state[("alpha", dash.DEFAULT_MODEL)] = {"status": "missing"}
+    dash.nebula_state[("alpha", step)] = {"status": "ok"}
+    dash.state["alpha"] = fake_entry("alpha")
+    stats = dash.api_stats()
+    leaf = stats["providers"][0]["models"][0]["leaves"][0]
+    assert leaf["nebula"]["status"] == "missing"
+    assert dash.nebula_state[("alpha", step)]["status"] == "ok"
+
+
+def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None:
+    step = "playground/stepfun-ai/step-5-preview"
+    dash._nebula_cdp_ports["kimi-k3.1-pro-ph01"] = 9333
+    calls = []
+
+    class FakePageCDP:
+        def __init__(self, url):
+            calls.append(url)
+        def evaluate(self, expression):
+            assert expression == dash.NEBULA_RAF_STATE_JS
+            return {"value": {"installed": True, "paused": True,
+                              "nebulaCallbacks": 0, "nebulaRequests": 2}}
+        def chunk_evidence(self):
+            return None
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(dash, "NebulaPageCDP", FakePageCDP)
+    monkeypatch.setattr(dash, "_fetch_json", lambda url: [
+        {"type": "page", "url": "https://build.nvidia.com/stepfun-ai/step-5-preview/playground",
+         "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/step"},
+    ])
+    result = dash.read_nebula_state({
+        "name": "ph01__step-5-preview", "port": "7911",
+        "chrome_instance": "kimi-k3.1-pro-ph01",
+    }, step)
+    assert result["paused"] is True
+    assert calls == ["ws://127.0.0.1:9333/devtools/page/step", "closed"]
+
+
+def test_nebula_page_is_scoped_to_playground_model_and_node(dash) -> None:
+    page = dash.overview_page()
+    assert "function nebulaStatusHTML(" in page
+    assert "function nebulaAlertHTML(" in page
+    assert "leaf.nebula" in page
+    assert "m.leaves.filter(leaf => leaf.nebula)" in page
+    assert "Nebula 优化异常" in page
+    assert "colspan=\"11\"" in page
+    assert 'p.id !== "playground"' in page or "playground|" in page
+
+
+def test_first_chart_paint_before_data_assignment_is_safe(dash) -> None:
+    assert 'typeof DATA !== "undefined" && DATA && DATA.window' in dash.TTFT_CHARTS
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_nebula_status_and_alert_presentation(dash) -> None:
+    page = dash.overview_page()
+    begin = page.index("const NEBULA_LABELS =")
+    end = page.index("function updateRowCells(", begin)
+    script = "const esc = value => String(value);\n" + page[begin:end] + r"""
+const leaves = [
+  {id:"a",scope:"a",config:{node:"A"},nebula:{status:"ok",frozen:true,verified_ts:10}},
+  {id:"b",scope:"b",config:{node:"B"},nebula:{status:"unknown_chunk",reason:"站点更新",chunk:"chunks/unknown.js"}},
+  {id:"c",scope:"c",config:{node:"C"},nebula:{status:"resumed",reason:"意外恢复"}},
+  {id:"d",scope:"d",config:{node:"D"},nebula:{status:"unverified",reason:"CDP 失败"}},
+];
+for (const [leaf, expected] of leaves.map((leaf, i) => [leaf, ["ok", "bad", "bad", "warn"][i]])) {
+  const html = nebulaStatusHTML(leaf);
+  if (!html.includes(`nebula-state ${expected}`)) throw new Error(html);
+  if (!nebulaDetailHTML(leaf).includes('colspan="11"')) throw new Error("detail colspan");
+}
+if (!nebulaStatusHTML(leaves[0]).includes("冻结前")) throw new Error("frozen marker missing");
+const alert = nebulaAlertHTML({leaves});
+if (!alert.includes("2 个节点失效") || !alert.includes("1 个未确认") ||
+    alert.includes("chunks/unknown.js")) throw new Error(alert);
+if (nebulaAlertHTML({leaves:[{nebula:{status:"disabled"}}]}) !== "") {
+  throw new Error("disabled model must not alert");
+}
+if (nebulaAlertHTML({leaves:[{nebula:{status:"ok"}}]}) !== "") {
+  throw new Error("healthy model must not alert");
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
 def test_overview_page_javascript_parses(dash, tmp_path) -> None:
     html = dash.overview_page()
