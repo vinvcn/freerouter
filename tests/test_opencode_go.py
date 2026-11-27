@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 import asyncio
+import time
 
 from nim_openai import opencode_go
 from nim_openai.config import Config
@@ -920,6 +921,11 @@ async def test_non_stream_forwards_headers_and_restores_public_model(
     assert leaf.requests == 1 and leaf.errors == 0 and leaf.inflight == 0
     assert (leaf.prompt, leaf.completion, leaf.cached) == (11, 4, 3)
     assert "go-secret" not in (await client.get("/metrics")).text
+    event = (await client.get("/usage-events")).json()["events"][0]
+    assert event["stream"] is False
+    assert event["first_token_ts"] is None
+    assert event["start_ts"] <= event["end_ts"]
+    assert event["status"] == "ok"
     await client.aclose()
     await backend.close()
 
@@ -931,6 +937,7 @@ async def test_stream_records_usage_and_ttft_and_derives_stable_session(
     stream = FakeStreamResponse(200, (
         b'data: {"model":"deepseek-v4.1-flash","choices":[{"delta":{"content":"hi"',
         b'}}]}\n\n',
+        b'data: {"usage":{"prompt_tokens":7,"completion_tokens":4}}\n\n',
         b'data: {"usage":{"prompt_tokens":7,"comp',
         b'letion_tokens":9}}\n\n',
         b"data: [DONE]\n\n",
@@ -964,6 +971,52 @@ async def test_stream_records_usage_and_ttft_and_derives_stable_session(
     assert (leaf.prompt, leaf.completion) == (14, 18)
     assert leaf.ttft_samples == 2
     assert leaf.ttft_ms_total >= 0
+    first_events = (await client.get("/usage-events")).json()
+    assert first_events["ok"] is True
+    assert first_events["dropped"] == 0
+    assert len(first_events["events"]) == 2
+    event = first_events["events"][0]
+    assert event["provider"] == "opencode-go"
+    assert event["model"] == GO_MODEL
+    assert event["account"] == "account-1"
+    assert event["stream"] is True
+    assert event["prompt_tokens"] == 7
+    assert event["completion_tokens"] == 9
+    assert event["cached_tokens"] == 0
+    assert event["start_ts"] <= event["first_token_ts"] <= event["end_ts"]
+    assert event["first_token_ts"] <= time.time()
+    assert first_events["events"][1]["end_ts"] >= event["end_ts"]
+    assert (await client.get("/usage-events?since=2")).json()["events"] == []
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_cancellation_marks_partial_usage_as_cancelled(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+        b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await backend.proxy_chat({
+        "model": GO_MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }, session="ses_cancel")
+    async for chunk in response.body_iterator:
+        if b'"usage"' in chunk:
+            break
+    await response.body_iterator.aclose()
+    events = (await client.get("/usage-events")).json()["events"]
+    assert len(events) == 1
+    assert events[0]["completion_tokens"] == 9
+    assert events[0]["status"] == "cancelled"
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.completion == 9 and leaf.errors == 0 and leaf.inflight == 0
     await client.aclose()
     await backend.close()
 

@@ -26,7 +26,8 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .errors import OpenAIError
 from .probe import empty_measurement, upstream_error_text
-from .sse import SseTokenDetector
+from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
+from .usage_events import UsageEventLog
 
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
@@ -127,9 +128,12 @@ class _Leaf:
 class NimKeyPool:
     """Route NIM API models over the configured accounts; no failover."""
 
-    def __init__(self, cfg: Any, keys: list[str]) -> None:
+    def __init__(
+        self, cfg: Any, keys: list[str], usage_events: UsageEventLog | None = None
+    ) -> None:
         self.cfg = cfg
         self.keys = list(keys)
+        self.usage_events = usage_events
         self.accounts = account_labels(len(self.keys))
         self._client: httpx.AsyncClient | None = None
         self._select_lock = asyncio.Lock()
@@ -293,6 +297,20 @@ class NimKeyPool:
         details = usage.get("prompt_tokens_details") or {}
         leaf.cached += int(details.get("cached_tokens") or 0)
 
+    def _commit_usage(
+        self, model: str, index: int, usage: Any, *, started: float,
+        first_token_s: float | None, stream: bool, status: str,
+    ) -> None:
+        if not isinstance(usage, dict):
+            return
+        self._record_usage(model, index, usage)
+        if self.usage_events is not None:
+            self.usage_events.record(
+                provider="nim", model=model, account=self.accounts[index],
+                started=started, first_token_s=first_token_s, stream=stream,
+                status=status, usage=usage,
+            )
+
     def _record_end(
         self, model: str, index: int, *, ok: bool, error: str | None,
         ttft_s: float | None = None,
@@ -305,20 +323,6 @@ class NimKeyPool:
             leaf.errors += 1
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
-
-    def _observe_sse(self, model: str, index: int, chunk: bytes) -> None:
-        # Upstream usage events are complete JSON SSE events; normalize CRLF
-        # so accounts are also counted when an upstream uses Windows endings.
-        for block in chunk.replace(b"\r\n", b"\n").split(b"\n\n"):
-            if not block.startswith(b"data:"):
-                continue
-            raw = block[5:].strip()
-            if raw == b"[DONE]":
-                continue
-            try:
-                self._record_usage(model, index, json.loads(raw).get("usage"))
-            except (ValueError, AttributeError, TypeError):
-                continue
 
     # -- forwarding ------------------------------------------------------
 
@@ -394,23 +398,57 @@ class NimKeyPool:
                 first_token_s: float | None = None
                 detector = SseTokenDetector()
                 completed = False
+                final_usage: dict[str, Any] | None = None
+                stream_error: str | None = None
+                event_status = "cancelled"
+                sse_buffer = b""
+
+                def consume(event: bytes) -> bytes:
+                    nonlocal final_usage, stream_error, completed, event_status
+                    # Imported lazily: router.py imports this module at load time.
+                    from .router import _restore_stream_model
+
+                    error, usage = observe_sse_event(event)
+                    if usage is not None:
+                        final_usage = usage
+                    if error and stream_error is None:
+                        stream_error = error
+                        event_status = "error"
+                    if sse_done(event):
+                        completed = True
+                    return _restore_stream_model(event, public_model)
+
                 try:
                     async for chunk in upstream.aiter_bytes():
-                        from .router import _restore_stream_model
-
                         if first_token_s is None and detector.observe(chunk):
                             first_token_s = time.perf_counter() - started
-                        chunk = _restore_stream_model(chunk, public_model)
-                        self._observe_sse(base, index, chunk)
-                        yield chunk
+                        sse_buffer += chunk
+                        events, sse_buffer = complete_sse_events(sse_buffer)
+                        for event in events:
+                            yield consume(event)
+                    if sse_buffer:
+                        yield consume(sse_buffer)
                     if first_token_s is None and detector.finish():
                         first_token_s = time.perf_counter() - started
                     completed = True
+                    event_status = "ok"
+                except (asyncio.CancelledError, GeneratorExit):
+                    event_status = "ok" if completed else "cancelled"
+                    raise
+                except Exception as exc:
+                    stream_error = f"{type(exc).__name__}: {exc}"[:300]
+                    event_status = "error"
+                    raise
                 finally:
                     await cm.__aexit__(None, None, None)
                     self._release(base, index)
-                    # Only a normally exhausted stream contributes a TTFT
-                    # sample; cancellation and upstream failures do not.
+                    self._commit_usage(
+                        base, index, final_usage, started=started,
+                        first_token_s=first_token_s, stream=True,
+                        status=event_status,
+                    )
+                    # Preserve the pool's existing stream error accounting;
+                    # event status above distinguishes cancellation/errors.
                     self._record_end(
                         base, index, ok=True, error=None,
                         ttft_s=first_token_s if completed else None,
@@ -425,8 +463,12 @@ class NimKeyPool:
                 result = response.json()
             except ValueError:
                 result = {"error": {"message": response.text[:400]}}
-            self._record_usage(base, index, result.get("usage"))
             ok = response.status_code < 400
+            self._commit_usage(
+                base, index, result.get("usage"), started=started,
+                first_token_s=None, stream=False,
+                status="ok" if ok else "error",
+            )
             self._record_end(
                 base,
                 index,

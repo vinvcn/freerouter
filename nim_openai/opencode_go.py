@@ -19,7 +19,8 @@ from .errors import OpenAIError
 from .nim_pool import _Leaf
 from .opencode_go_settings import OpenCodeGoSettings, public_model
 from .probe import empty_measurement, measure_stream, upstream_error_text
-from .sse import SseTokenDetector
+from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
+from .usage_events import UsageEventLog
 
 OPENCODE_GO_UPSTREAM = (
     "https://opencode.ai/inference/go/openai/v1/chat/completions"
@@ -62,37 +63,16 @@ def session_id(value: str | None, body: dict[str, Any]) -> str:
     return f"ses_{session_key(body)}"
 
 
-def _sse_done(event: bytes) -> bool:
-    """Whether one complete SSE event carries the upstream end marker."""
-    for line in event.replace(b"\r\n", b"\n").split(b"\n"):
-        if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
-            return True
-    return False
-
-
-def _complete_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
-    """Split complete SSE events from a partial trailing event."""
-    events: list[bytes] = []
-    start = 0
-    while True:
-        lf = data.find(b"\n\n", start)
-        crlf = data.find(b"\r\n\r\n", start)
-        candidates = [value for value in (lf, crlf) if value >= 0]
-        if not candidates:
-            return events, data[start:]
-        end = min(candidates)
-        delimiter = 4 if end == crlf else 2
-        stop = end + delimiter
-        events.append(data[start:stop])
-        start = stop
-
-
 class OpenCodeGoBackend:
     """Forward dashboard-selected Go models with one server-side key."""
 
-    def __init__(self, cfg: Any, settings: OpenCodeGoSettings) -> None:
+    def __init__(
+        self, cfg: Any, settings: OpenCodeGoSettings,
+        usage_events: UsageEventLog | None = None,
+    ) -> None:
         self.cfg = cfg
         self.settings = settings
+        self.usage_events = usage_events
         self._client: httpx.AsyncClient | None = None
         # Deleted models keep their counters until active streams finish, but
         # are not listed or selectable for new requests.
@@ -161,24 +141,19 @@ class OpenCodeGoBackend:
         details = usage.get("prompt_tokens_details") or {}
         leaf.cached += int(details.get("cached_tokens") or 0)
 
-    def _observe_sse(self, base: str, chunk: bytes) -> str | None:
-        error: str | None = None
-        for block in chunk.replace(b"\r\n", b"\n").split(b"\n\n"):
-            if not block.startswith(b"data:"):
-                continue
-            raw = block[5:].strip()
-            if raw == b"[DONE]":
-                continue
-            try:
-                payload = json.loads(raw)
-            except (ValueError, AttributeError, TypeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            if payload.get("error"):
-                error = json.dumps(payload["error"], ensure_ascii=False)[:500]
-            self._record_usage(base, payload.get("usage"))
-        return error
+    def _commit_usage(
+        self, base: str, usage: Any, *, started: float,
+        first_token_s: float | None, stream: bool, status: str,
+    ) -> None:
+        if not isinstance(usage, dict):
+            return
+        self._record_usage(base, usage)
+        if self.usage_events is not None:
+            self.usage_events.record(
+                provider="opencode-go", model=base, account=_ACCOUNT_LABEL,
+                started=started, first_token_s=first_token_s, stream=stream,
+                status=status, usage=usage,
+            )
 
     def _record_end(
         self,
@@ -287,15 +262,21 @@ class OpenCodeGoBackend:
                 sse_buffer = b""
                 completed = False
                 error_text: str | None = None
+                final_usage: dict[str, Any] | None = None
+                event_status = "cancelled"
 
                 def consume(event: bytes) -> bytes:
-                    nonlocal first_token_s, error_text, completed
+                    nonlocal final_usage, first_token_s, error_text, completed
+                    nonlocal event_status
                     if first_token_s is None and detector.observe(event):
                         first_token_s = time.perf_counter() - started
-                    sse_error = self._observe_sse(base, event)
+                    sse_error, usage = observe_sse_event(event)
+                    if usage is not None:
+                        final_usage = usage
                     if sse_error and error_text is None:
                         error_text = sse_error
-                    if _sse_done(event):
+                        event_status = "error"
+                    if sse_done(event):
                         # Clients stop reading after [DONE]; mark the upstream
                         # complete before GeneratorExit can skip the loop tail.
                         completed = True
@@ -304,7 +285,7 @@ class OpenCodeGoBackend:
                 try:
                     async for chunk in upstream.aiter_bytes():
                         sse_buffer += chunk
-                        events, sse_buffer = _complete_sse_events(sse_buffer)
+                        events, sse_buffer = complete_sse_events(sse_buffer)
                         for event in events:
                             yield consume(event)
                     if sse_buffer:
@@ -312,14 +293,22 @@ class OpenCodeGoBackend:
                     if first_token_s is None and detector.finish():
                         first_token_s = time.perf_counter() - started
                     completed = True
-                except asyncio.CancelledError:
+                    event_status = "ok"
+                except (asyncio.CancelledError, GeneratorExit):
+                    event_status = "ok" if completed else "cancelled"
                     raise
                 except Exception as exc:
                     error_text = f"{type(exc).__name__}: {exc}"[:300]
+                    event_status = "error"
                     raise
                 finally:
                     await cm.__aexit__(None, None, None)
                     self._release(base)
+                    self._commit_usage(
+                        base, final_usage, started=started,
+                        first_token_s=first_token_s, stream=True,
+                        status=event_status,
+                    )
                     if error_text is not None:
                         self._record_end(base, ok=False, error=error_text)
                     elif completed:
@@ -340,10 +329,14 @@ class OpenCodeGoBackend:
                 result: Any = response.json()
             except ValueError:
                 result = {"error": {"message": response.text[:400]}}
-            self._record_usage(base, result.get("usage"))
             ok = response.status_code < 400
             error = None if ok else upstream_error_text(
                 result, response.status_code,
+            )
+            self._commit_usage(
+                base, result.get("usage"), started=started,
+                first_token_s=None, stream=False,
+                status="ok" if ok else "error",
             )
             self._record_end(
                 base,

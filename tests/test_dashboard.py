@@ -385,6 +385,170 @@ def test_router_history_ignores_missing_data_and_counter_reset(dash) -> None:
     assert [dash.router_history[i][-1] for i in (2, 3, 4)] == [7, 0, 1]
 
 
+def test_api_usage_event_spreads_completion_over_generation_interval(dash) -> None:
+    now = 1_002_240.0
+    scope = "opencode-go|opencode-go/hy4-flash-free|account-1"
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": [{
+        "seq": 1, "provider": "opencode-go",
+        "model": "opencode-go/hy4-flash-free", "account": "account-1",
+        "start_ts": now - 140, "first_token_ts": now - 120, "end_ts": now,
+        "stream": True, "prompt_tokens": 140, "completion_tokens": 28513,
+        "cached_tokens": 0,
+    }]})
+    result = dash.scope_window([scope], now, 120)
+    assert result["tps_window"] == pytest.approx(28513 / 120, abs=0.001)
+    assert result["tokens_window"]["output"] == 28513
+    assert len(result["series"]["tps"]) == 60
+    assert result["series"]["tps"][0][1] == pytest.approx(28513 / 120, abs=0.001)
+    partial = dash.scope_window([scope], now, 60)
+    assert partial["tokens_window"]["output"] == pytest.approx(28513 / 2, abs=0.5)
+    assert partial["tps_window"] == pytest.approx(28513 / 120, abs=0.001)
+
+
+def test_api_usage_event_supports_minute_history_and_end_to_end_rate(dash) -> None:
+    now = 1_008_000.0
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": [{
+        "seq": 1, "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": now - 120,
+        "first_token_ts": None, "end_ts": now - 20, "stream": False,
+        "prompt_tokens": 10, "completion_tokens": 1200, "cached_tokens": 3,
+    }]})
+    result = dash.scope_window([scope], now, 3600)
+    assert result["tokens_window"]["output"] == 1200
+    assert result["tps_window"] == pytest.approx(1200 / 3600, abs=0.001)
+    assert len(result["series"]["tps"]) == 3
+    assert sum(point[1] * 38 for point in result["series"]["tps"]) == pytest.approx(
+        1200, abs=0.01
+    )
+
+
+def test_usage_event_cursor_detects_restart_without_recounting(dash) -> None:
+    event = {
+        "seq": 1, "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": 1000, "first_token_ts": 1001,
+        "end_ts": 1011, "stream": True, "completion_tokens": 100,
+    }
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": [event]})
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    assert dash.scope_window([scope], 1011, 60)["tokens_window"]["output"] == 100
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": []})
+    assert dash.scope_window([scope], 1011, 60)["tokens_window"]["output"] == 100
+    dash.consume_usage_events({"ok": False})
+    assert dash._api_usage_cursor == 1
+    restarted = dict(event, seq=1, start_ts=2000, first_token_ts=2001,
+                     end_ts=2011, completion_tokens=60)
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": [restarted]})
+    assert dash.usage_event_health() == {"available": True, "seq": 1, "dropped": 1}
+    assert dash.scope_window([scope], 2011, 60)["tokens_window"]["output"] == 60
+    assert dash.scope_window([scope], 1011, 60)["tokens_window"]["output"] == 0
+
+
+def test_api_tps_stays_blank_until_usage_endpoint_is_available(dash) -> None:
+    now = 2_000_000.0
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    dash.record_scope_sample(scope, now, {
+        "prompt_tokens": 10, "completion_tokens": 100,
+        "cached_tokens": 0, "requests": 1, "errors": 0,
+    }, 0)
+    dash.router_state["routing"] = {
+        "nim": {"configured": True, "accounts": 1,
+                "models": ["nim/z-ai/glm-5.3-flash"], "models_state": {
+            "nim/z-ai/glm-5.3-flash": {"accounts": {"account-1": {
+                "prompt_tokens_total": 10, "completion_tokens_total": 100,
+                "cached_tokens_total": 0, "requests_total": 1,
+                "errors_total": 0, "inflight": 0,
+            }}},
+        }},
+    }
+    result = dash.api_stats(60)
+    nim = next(p for p in result["providers"] if p["id"] == "nim")
+    assert nim["metrics"]["tps_window"] is None
+    assert nim["metrics"]["tokens_window"]["output"] == 0
+    assert result["usage_events"]["available"] is False
+
+
+def test_usage_window_does_not_assume_completion_order(dash) -> None:
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    events = [{
+        "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": 1010, "first_token_ts": 1010,
+        "end_ts": 1030, "stream": True, "completion_tokens": 200,
+    }, {
+        "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": 1000, "first_token_ts": 1000,
+        "end_ts": 1000, "stream": False, "completion_tokens": 100,
+    }]
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 2,
+                               "dropped": 0, "events": events})
+    assert dash.scope_window([scope], 1030, 15)["tokens_window"]["output"] == 150
+
+
+def test_usage_endpoint_outage_hides_api_tps(dash, monkeypatch) -> None:
+    now = 2_000_000.0
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    event = {
+        "seq": 1, "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": now - 10, "first_token_ts": now - 10,
+        "end_ts": now, "stream": True, "completion_tokens": 100,
+    }
+    dash.consume_usage_events({"ok": True, "generation": "one", "first_seq": 1,
+                               "seq": 1, "dropped": 0, "events": [event]})
+    assert dash.scope_window([scope], now, 60)["tps_window"] == pytest.approx(
+        100 / 60, abs=0.001
+    )
+
+    def offline(url, timeout=2.0):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(dash, "_fetch_json", offline)
+    dash.poll_usage_events()
+    assert dash.usage_event_health()["available"] is False
+    result = dash.scope_window([scope], now, 60)
+    assert result["tps_window"] is None
+    assert result["tokens_window"]["output"] == 0
+
+
+def test_totals_include_nim_go_and_playground(dash, monkeypatch) -> None:
+    now = float(int(time.time()))
+    monkeypatch.setattr(dash.time, "time", lambda: now)
+    dash.state["alpha"] = fake_entry("alpha")
+    dash.router_state["routing"] = {
+        "nim": {
+            "configured": True, "accounts": 1,
+            "models": ["nim/z-ai/glm-5.3-flash"],
+            "models_state": {"nim/z-ai/glm-5.3-flash": {"accounts": {
+                "account-1": {"inflight": 0},
+            }}},
+        },
+        "opencode_go": {
+            "configured": True, "accounts": 1,
+            "models": ["opencode-go/deepseek-v4.1-flash"],
+            "models_state": {"opencode-go/deepseek-v4.1-flash": {"accounts": {
+                "account-1": {"inflight": 0},
+            }}},
+        },
+    }
+    dash.consume_usage_events({"ok": True, "generation": "one", "first_seq": 1,
+                               "seq": 2, "dropped": 0, "events": [{
+        "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": now - 1, "end_ts": now,
+        "first_token_ts": now - 1, "stream": True, "completion_tokens": 100,
+    }, {
+        "provider": "opencode-go", "model": "opencode-go/deepseek-v4.1-flash",
+        "account": "account-1", "start_ts": now - 1, "end_ts": now,
+        "first_token_ts": now - 1, "stream": True, "completion_tokens": 200,
+    }]})
+    totals = dash.api_stats(60)["totals"]
+    assert totals["tps_10s"] == pytest.approx(2.5 + 100 / 10 + 200 / 10)
+    assert totals["tps_60s"] == pytest.approx(2.4 + 100 / 60 + 200 / 60)
+
+
 def test_scope_live_windows_cache_and_reset(dash) -> None:
     now = time.time()
     for i in range(30, 0, -1):
@@ -514,8 +678,9 @@ def test_scope_windows_expire_old_samples_at_boundaries(dash) -> None:
                for ts, _ in dash.scope_series(["windowed"], now)["tps"])
 
 
-def test_api_stats_builds_provider_hierarchy(dash) -> None:
-    now = time.time()
+def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
+    now = float(int(time.time()))
+    monkeypatch.setattr(dash.time, "time", lambda: now)
     dash.state["alpha"] = fake_entry("alpha")
     models_state = {
         "nim/z-ai/glm-5.3-flash": {
@@ -581,7 +746,14 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
             "prompt_tokens": 10 + 2 * i, "completion_tokens": 5,
             "cached_tokens": 2 + i, "requests": 5, "errors": 0,
         }, None)
-    stats = dash.api_stats()
+    dash.consume_usage_events({"ok": True, "generation": "test", "first_seq": 1,
+                               "seq": 2, "dropped": 0, "events": [{
+        "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "start_ts": now - 1, "end_ts": now,
+        "stream": True, "first_token_ts": now - 1,
+        "completion_tokens": 10,
+    }]})
+    stats = dash.api_stats(1)
     providers = {p["id"]: p for p in stats["providers"]}
     assert list(providers) == ["nim", "playground"]
     nim = providers["nim"]
@@ -592,7 +764,9 @@ def test_api_stats_builds_provider_hierarchy(dash) -> None:
     assert glm["metrics"]["inflight"] == 2
     # Deltas exclude baselines; compatibility names follow the selected window.
     assert glm["metrics"]["requests_24h"] == 4  # 2 + 2
-    assert glm["metrics"]["tokens_24h"] == {"input": 20, "output": 10, "cached": 8}
+    assert glm["metrics"]["tokens_24h"] == pytest.approx(
+        {"input": 20, "output": 10, "cached": 8}, abs=0.1
+    )
     assert glm["metrics"]["errors_24h"] == 1
     assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
     assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
@@ -678,8 +852,9 @@ def test_probe_window_filters_missing_and_out_of_range_samples(dash) -> None:
     }
 
 
-def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
-    now = time.time()
+def test_api_stats_aggregates_opencode_go_provider(dash, monkeypatch) -> None:
+    now = float(int(time.time()))
+    monkeypatch.setattr(dash.time, "time", lambda: now)
     model = "opencode-go/deepseek-v4.1-flash"
     dash.router_state["routing"] = {
         "inflight": {}, "overflow_routes": 0,
@@ -744,9 +919,18 @@ def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
     assert go["probe_metrics"]["ttft_samples"] == 1
     assert stats["probe_metrics"]["tps_window"] == 12.5
     assert go["metrics"]["requests_window"] == 1
+    dash.consume_usage_events({"ok": True, "generation": "test", "first_seq": 1,
+                               "seq": 1, "dropped": 0, "events": [{
+        "provider": "opencode-go", "model": model, "account": "account-1",
+        "start_ts": now - 1, "end_ts": now, "stream": True,
+        "first_token_ts": now - 1, "completion_tokens": 10,
+    }]})
+    stats = dash.api_stats(1)
+    go = {p["id"]: p for p in stats["providers"]}["opencode-go"]
     assert go["metrics"]["tokens_window"] == {
         "input": 20, "output": 10, "cached": 2,
     }
+    assert stats["totals"]["tps_10s"] == pytest.approx(1.0)
     assert stats["totals"]["api_accounts"] == 1
 
 
@@ -987,6 +1171,12 @@ def test_dynamic_api_scope_counts_its_first_observed_business_totals(dash) -> No
         },
         0, source_uptime=101.0, baseline=False,
     )
+    dash.consume_usage_events({"ok": True, "first_seq": 1, "seq": 1,
+                               "dropped": 0, "events": [{
+        "provider": "opencode-go", "model": "opencode-go/deepseek-v4.1-flash",
+        "account": "account-1", "start_ts": now, "end_ts": now + 1,
+        "stream": True, "first_token_ts": now, "completion_tokens": 43,
+    }]})
     result = dash.scope_window([scope], now + 1, 60)
     assert result["requests_window"] == 2
     assert result["errors_window"] == 0

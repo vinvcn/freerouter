@@ -200,6 +200,176 @@ _scope_started: dict[str, float] = {}
 _scope_ttft_rows: dict[str, deque] = {}
 _scope_ttft_minutes: dict[str, deque] = {}
 _scope_ttft_cum: dict[str, tuple[float, int]] = {}
+# API completion tokens arrive only in final usage. Keep their independently
+# attributed generation intervals separate from completion-time counter diffs.
+_api_usage_events: deque = deque()
+_api_usage_cursor = 0
+_api_usage_available = False
+_api_usage_dropped = 0
+_api_usage_generation: str | None = None
+
+
+def _is_api_scope(scope: str) -> bool:
+    return scope.startswith(("nim|", "opencode-go|"))
+
+
+def _api_scopes(scopes: list[str]) -> list[str]:
+    return [scope for scope in scopes if _is_api_scope(scope)]
+
+
+def _counter_scopes(scopes: list[str]) -> list[str]:
+    return [scope for scope in scopes if not _is_api_scope(scope)]
+
+
+def _usage_interval(event: dict) -> tuple[float, float, float] | None:
+    try:
+        start = float(event["start_ts"])
+        end = max(start, float(event["end_ts"]))
+        first = event.get("first_token_ts")
+        generation_start = (
+            float(first) if event.get("stream") and first is not None else start
+        )
+        tokens = max(0, int(event.get("completion_tokens") or 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (start, end, generation_start)):
+        return None
+    return min(end, max(start, generation_start)), end, tokens
+
+
+def _usage_overlap(event: dict, start: float, end: float) -> float:
+    interval = _usage_interval(event)
+    if interval is None:
+        return 0.0
+    generation_start, generation_end, tokens = interval
+    overlap = max(0.0, min(end, generation_end) - max(start, generation_start))
+    if generation_end > generation_start:
+        return tokens * overlap / (generation_end - generation_start)
+    return tokens if start <= generation_start <= end else 0.0
+
+
+def _usage_window(scopes: list[str], start: float, end: float,
+                  events: tuple | None = None) -> float:
+    selected = set(_api_scopes(scopes))
+    total = 0.0
+    for event in reversed(_api_usage_events if events is None else events):
+        scope = f"{event.get('provider')}|{event.get('model')}|{event.get('account')}"
+        if scope in selected:
+            total += _usage_overlap(event, start, end)
+    return total
+
+
+def _usage_bucket_sums(
+    scopes: list[str], now: float, window: float, events: tuple,
+) -> dict[int, float]:
+    """Intersect each event once with the stable grid, including the live edge."""
+    selected = set(_api_scopes(scopes))
+    step = chart_bucket_s(window)
+    cut = now - window
+    result: dict[int, float] = {}
+    for event in events:
+        scope = f"{event.get('provider')}|{event.get('model')}|{event.get('account')}"
+        if scope not in selected:
+            continue
+        interval = _usage_interval(event)
+        if interval is None:
+            continue
+        generation_start, generation_end, tokens = interval
+        if generation_end < cut or generation_start > now:
+            continue
+        if generation_end == generation_start:
+            if cut <= generation_start <= now:
+                bucket = int(generation_start // step) * step
+                result[bucket] = result.get(bucket, 0.0) + tokens
+            continue
+        start = max(cut, generation_start)
+        end = min(now, generation_end)
+        if end <= start:
+            continue
+        rate = tokens / (generation_end - generation_start)
+        bucket = int(start // step) * step
+        while bucket < end:
+            overlap = max(0.0, min(end, bucket + step) - start)
+            if overlap:
+                result[bucket] = result.get(bucket, 0.0) + rate * overlap
+            start = bucket + step
+            bucket += step
+    return result
+
+
+def consume_usage_events(payload: dict) -> None:
+    """Advance the cursor only after every returned event has been stored."""
+    global _api_usage_cursor, _api_usage_available, _api_usage_dropped
+    global _api_usage_generation
+    if not payload.get("ok"):
+        return
+    try:
+        first_seq = int(payload.get("first_seq") or 0)
+        dropped = max(0, int(payload.get("dropped") or 0))
+        events = payload.get("events") or []
+    except (TypeError, ValueError):
+        return
+    generation = payload.get("generation")
+    previous_generation = _api_usage_generation
+    restarted = (
+        _api_usage_available and (
+            generation is not None and generation != previous_generation
+            or generation is None and events
+            and events[0].get("seq") <= _api_usage_cursor
+        )
+    )
+    if _api_usage_available and restarted:
+        _api_usage_events.clear()
+        _api_usage_dropped += max(dropped, first_seq - _api_usage_cursor - 1, 1)
+    elif _api_usage_available and first_seq > _api_usage_cursor + 1:
+        # Only the returned events are attributable after an overflow. Older
+        # events might overlap the lost generation interval, so do not mix
+        # them into a fake complete history; the gap remains visible.
+        _api_usage_events.clear()
+        _api_usage_dropped += max(dropped, first_seq - _api_usage_cursor - 1)
+    elif dropped:
+        _api_usage_dropped += dropped
+    for event in events:
+        record_usage_event(event)
+    _api_usage_cursor = int(payload.get("seq") or _api_usage_cursor)
+    _api_usage_available = True
+    _api_usage_generation = generation
+
+
+def usage_event_health() -> dict:
+    return {
+        "available": _api_usage_available,
+        "seq": _api_usage_cursor,
+        "dropped": _api_usage_dropped,
+    }
+
+
+def set_usage_events_available(available: bool) -> None:
+    """Reflect endpoint availability without discarding an incremental cursor."""
+    global _api_usage_available
+    _api_usage_available = available
+
+
+def prune_usage_events(now: float) -> None:
+    """Bound memory even when the router has been idle for a long time."""
+    cutoff = now - 172800
+    while (
+        _api_usage_events
+        and float(_api_usage_events[0].get("end_ts") or 0) < cutoff
+    ):
+        _api_usage_events.popleft()
+
+
+def record_usage_event(event: dict) -> None:
+    """Keep one final usage event for later interval-average aggregation."""
+    if not isinstance(event, dict):
+        return
+    if event.get("provider") not in ("nim", "opencode-go"):
+        return
+    if _usage_interval(event) is None:
+        return
+    _api_usage_events.append(dict(event))
+    prune_usage_events(float(event["end_ts"]))
 
 
 def record_scope_sample(
@@ -587,6 +757,41 @@ def scope_window(
     scope_started = history[2] if history else _scope_started
     cache_scopes = cache_from if cache_from is not None else scopes
     slots = _scope_buckets(scopes, now, window, scope_rows, scope_minutes)
+    for cell in slots.values():
+        cell["sums"][1] = 0
+    # API counters keep request/error/input/TTFT. Their completion component
+    # is replaced by the final usage event's generation-time attribution.
+    usage_events = history[7] if history and len(history) > 7 else _api_usage_events
+    usage_available = (
+        history[8] if history and len(history) > 8
+        else history is not None or _api_usage_available
+    )
+    step = chart_bucket_s(window)
+    if usage_available:
+        for ts, value in _usage_bucket_sums(
+            scopes, now, window, usage_events
+        ).items():
+            cell = slots.setdefault(
+                ts, {"latest": ts, "gauges": {}, "sums": [0] * 5}
+            )
+            cell["sums"][1] += value
+    # Playground has already recorded token deltas as chunks arrive.
+    playground_source = scope_minutes if window > RAW_HISTORY_LEN else scope_rows
+    for scope in _counter_scopes(scopes):
+        for row in playground_source.get(scope) or ():
+            if window > RAW_HISTORY_LEN:
+                ts, value = row[0], row[3]
+                if ts + 60 <= now - window or ts >= now:
+                    continue
+            else:
+                ts, value = row[0], row[1]
+                if value is None or ts < now - window or ts >= now:
+                    continue
+            bucket = int(ts // step) * step
+            cell = slots.setdefault(
+                bucket, {"latest": ts, "gauges": {}, "sums": [0] * 5}
+            )
+            cell["sums"][1] += value
     ttft_rows = history[5] if history and len(history) > 5 else _scope_ttft_rows
     ttft_minutes = (
         history[6] if history and len(history) > 6 else _scope_ttft_minutes
@@ -637,10 +842,14 @@ def scope_window(
                 inflight += row[6]
                 any_inflight = True
                 break
-    elapsed = min(window, max(
-        1.0, now - min((scope_started.get(s, now) for s in scopes), default=now)
-    ))
-    tps_value = round(ctok / elapsed, 3) if slots else None
+    # Scope discovery is not zero throughput. The selected window always
+    # determines the average; coverage separately exposes partial history.
+    elapsed = window
+    tps_value = (
+        round(ctok / elapsed, 3)
+        if slots and (not _api_scopes(scopes) or usage_available)
+        else None
+    )
     ttft_ms_total = sum(cell[0] for cell in ttft_slots.values())
     ttft_samples = int(sum(cell[1] for cell in ttft_slots.values()))
     ttft_series = [
@@ -655,7 +864,9 @@ def scope_window(
         "tps_window": tps_value,
         "ttft_ms": round(ttft_ms_total / ttft_samples, 3) if ttft_samples else None,
         "ttft_samples": ttft_samples,
-        "tokens_window": {"input": ptok, "output": ctok, "cached": cached},
+        "tokens_window": {
+            "input": round(ptok), "output": round(ctok), "cached": round(cached)
+        },
         "requests_window": reqs,
         "errors_window": errs,
         "cache_rate": round(cache_cached / cache_ptok, 4) if cache_ptok > 0 else None,
@@ -781,8 +992,24 @@ def probe_window(samples, now: float, window: float = DEFAULT_WINDOW_S) -> dict:
     }])
 
 
+def poll_usage_events() -> None:
+    """Fetch one incremental page and reflect endpoint availability."""
+    try:
+        payload = _fetch_json(
+            f"{ROUTER_BASE}/usage-events?since={_api_usage_cursor}"
+        )
+    except (urllib.error.URLError, OSError, ValueError):
+        payload = None
+    with _lock:
+        if payload is not None and payload.get("ok"):
+            consume_usage_events(payload)
+            set_usage_events_available(True)
+        else:
+            set_usage_events_available(False)
+
+
 def router_poll_loop() -> None:
-    """Poll only /metrics: never wake a Playground tab for the dashboard."""
+    """Poll metrics and incremental final usage without waking browser tabs."""
     url = f"http://127.0.0.1:{ROUTER_PORT}/metrics"
     router_uptime: float | None = None
     baseline_round = True
@@ -793,6 +1020,7 @@ def router_poll_loop() -> None:
             routing = metrics.get("routing")
         except (urllib.error.URLError, OSError, ValueError):
             routing = None
+        poll_usage_events()
         with _lock:
             now = time.time()
             record_router_sample(routing, now)
@@ -1399,6 +1627,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     now = time.time()
     window = window if window in WINDOW_OPTIONS else DEFAULT_WINDOW_S
     with _lock:
+        prune_usage_events(now)
         instances = [
             _instance_snapshot(name, entry, now)
             for name, entry in sorted(state.items())
@@ -1422,10 +1651,12 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 scope: tuple(rows)
                 for scope, rows in _scope_ttft_minutes.items()
             },
+            tuple(_api_usage_events),
+            _api_usage_available,
         )
-        # Probe events are independent samples, not business counter rows.
-        # Snapshot them separately so the existing seven-part history contract
-        # and all business aggregations remain unchanged.
+        # Probe and usage events are independent samples, not counter rows.
+        # Legacy history indices 0..6 stay stable; index 7 is raw API usage,
+        # index 8 records whether the endpoint handshake has succeeded.
         probe_history = {
             model: tuple(samples)
             for model, samples in ((routing or {}).get("probe_history") or {}).items()
@@ -1443,7 +1674,8 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     # Cache identical scope groups (Playground model/provider share one).
     (
         scope_rows, scope_minutes, scope_started, overflow_history,
-        overflow_minutes, _ttft_history, _ttft_minute_history,
+        overflow_minutes, _ttft_history, _ttft_minute_history, _usage_events,
+        _usage_available,
     ) = history
     payload_cache: dict[tuple, dict] = {}
 
@@ -1608,6 +1840,8 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     global_cache_from = api_scopes + ["playground"]
     global_scopes = pg_scopes + api_scopes
     global_metrics = payload(global_scopes, global_cache_from)["metrics"]
+    total_tps_10s += _usage_window(api_scopes, now - 10, now, _usage_events) / 10
+    total_tps_60s += _usage_window(api_scopes, now - 60, now, _usage_events) / 60
     coverage_scopes = [
         scope for scope in [*global_scopes, *global_cache_from]
         if scope in scope_started
@@ -1697,6 +1931,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         "global_tps_history": global_tps_history(instances, now),
         "router": routing,
         "control": control,
+        "usage_events": usage_event_health(),
         # Keep legacy live views bounded; window trends use the compact series.
         "router_history": list(overflow_history)[-HISTORY_LEN:],
         "metrics": global_metrics,
@@ -2539,7 +2774,8 @@ function nimCells(m, level, providerLabel = "NIM API") {
   const cacheSub = level === "account" ? "本账号缓存输入 / 总输入"
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
-    {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
+    {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window),
+     sub: `tokens / 秒（${windowLabel()} 平均；按生成区间归属，结束后回填）`,
      points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
@@ -3250,9 +3486,14 @@ function update(data) {
     `${t.instances_up ?? "–"} / ${t.instances ?? "–"} 个节点正常 · ${t.api_accounts || 0} 个 API 账号`;
   const w = data.window || {label: "5min", seconds: DEFAULT_WINDOW_S, coverage_s: 0};
   document.getElementById("window-selector").value = String(w.seconds);
-  document.getElementById("window-coverage").textContent = w.coverage_s + 1 < w.seconds
-    ? `本次进程已积累 ${formatCoverage(w.coverage_s)}，未积累部分不计为零`
-    : `已覆盖完整 ${w.label}`;
+  const usageHealth = data.usage_events || {};
+  document.getElementById("window-coverage").textContent = !usageHealth.available
+    ? "API usage 事件不可用：请先升级 Router；API TPS 暂缺"
+    : usageHealth.dropped
+      ? `API usage 历史存在 ${usageHealth.dropped} 条断档，未归属部分不计为零`
+      : w.coverage_s + 1 < w.seconds
+        ? `本次进程已积累 ${formatCoverage(w.coverage_s)}，未积累部分不计为零`
+        : `已覆盖完整 ${w.label}`;
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
   renderTopology(data);
