@@ -250,6 +250,8 @@ class OpenCodeGoBackend:
         *,
         started: float | None = None,
         session: str | None = None,
+        timeout: float | None = None,
+        redact_errors: bool = False,
     ) -> JSONResponse | StreamingResponse:
         """Forward one Go chat request without exposing the subscription key."""
         self.resolve(base)
@@ -329,8 +331,10 @@ class OpenCodeGoBackend:
             return StreamingResponse(stream(), media_type="text/event-stream")
 
         try:
+            request_options = {} if timeout is None else {"timeout": timeout}
             response = await client.post(
                 OPENCODE_GO_UPSTREAM, json=payload, headers=headers,
+                **request_options,
             )
             try:
                 result: Any = response.json()
@@ -338,11 +342,15 @@ class OpenCodeGoBackend:
                 result = {"error": {"message": response.text[:400]}}
             self._record_usage(base, result.get("usage"))
             ok = response.status_code < 400
+            error = None if ok else upstream_error_text(
+                result, response.status_code,
+            )
             self._record_end(
                 base,
                 ok=ok,
-                error=None if ok else upstream_error_text(
-                    result, response.status_code,
+                error=(
+                    f"upstream returned HTTP {response.status_code}"
+                    if redact_errors and not ok else error
                 ),
             )
             return JSONResponse(
@@ -354,7 +362,14 @@ class OpenCodeGoBackend:
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - count then re-raise
-            self._record_end(base, ok=False, error=repr(exc)[:300])
+            self._record_end(
+                base,
+                ok=False,
+                error=(
+                    "upstream transport failure" if redact_errors
+                    else repr(exc)[:300]
+                ),
+            )
             raise
         finally:
             self._release(base)

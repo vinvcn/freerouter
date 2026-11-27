@@ -203,15 +203,39 @@ class RouterBackend:
         removed_models: list[str] = []
         async with self._go_settings_lock:
             old_key = self.opencode_go_settings.api_key
+            settings_before = self.opencode_go_settings.state_snapshot()
+            probe_generation = self._go_probe_generation
+            settings_saved = False
             if action == "sync_models":
                 catalog = await fetch_catalog(
                     self._get_client(), self.opencode_go_settings.api_key,
                 )
-                removed_models = self.opencode_go_settings.sync_catalog(catalog)
-            else:
-                self.opencode_go_settings.update(payload)
-            self.opencode_go.ensure_models()
-            self._go_probe_generation += 1
+            try:
+                if action == "sync_models":
+                    removed_models = self.opencode_go_settings.sync_catalog(catalog)
+                else:
+                    self.opencode_go_settings.update(payload)
+                settings_saved = True
+                self.opencode_go.ensure_models()
+                self._go_probe_generation += 1
+                snapshot = self.opencode_go_settings_snapshot()
+            except BaseException:
+                # Roll back before cancelling probes, which cannot be undone.
+                if settings_saved:
+                    settings = self.opencode_go_settings
+                    settings.api_key = settings_before["api_key"]
+                    settings.enabled = settings_before["enabled"]
+                    settings.models = list(settings_before["models"])
+                    settings.catalog = dict(settings_before["catalog"])
+                    self._go_probe_generation = probe_generation
+                    try:
+                        settings.save()
+                        self.opencode_go.ensure_models()
+                    except Exception:
+                        log.exception(
+                            "cannot restore OpenCode Go settings after activation failure"
+                        )
+                raise
             stale_inflight = any(
                 model not in self.opencode_go.public_models
                 for model, leaf in self.opencode_go._leaves.items()
@@ -241,7 +265,6 @@ class RouterBackend:
                 log.debug("retaining Go in-flight counters until streams finish")
             if old_key != self.opencode_go_settings.api_key:
                 log.info("OpenCode Go API key changed through dashboard")
-            snapshot = self.opencode_go_settings_snapshot()
             if action == "sync_models":
                 snapshot["sync"] = {
                     "catalog_count": len(self.opencode_go_settings.catalog),
@@ -273,23 +296,34 @@ class RouterBackend:
             )
         public_id = f"opencode-go/{model_id}"
         started = time.perf_counter()
-        response = await self.opencode_go.forward({
-            "model": public_id,
-            "messages": [{"role": "user", "content": "Reply with exactly OK."}],
-            "max_tokens": 32,
-        }, public_id)
+        try:
+            response = await self.opencode_go.forward({
+                "model": public_id,
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "max_tokens": 32,
+            }, public_id, timeout=20, redact_errors=True)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise OpenAIError(
+                "model connectivity test timed out after 20 seconds",
+                status_code=504,
+                error_type="upstream_error",
+                code="model_test_timeout",
+            ) from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise OpenAIError(
+                "cannot reach the OpenCode Go model endpoint",
+                status_code=502,
+                error_type="upstream_error",
+                code="model_test_failed",
+            ) from exc
         try:
             result = json.loads(response.body)
         except (TypeError, ValueError):
             result = {}
         if response.status_code >= 400:
-            error = result.get("error") if isinstance(result, dict) else None
-            message = (
-                error.get("message") if isinstance(error, dict) else None
-            ) or f"upstream returned HTTP {response.status_code}"
             raise OpenAIError(
-                str(message)[:300],
-                status_code=response.status_code,
+                f"OpenCode Go model test failed with HTTP {response.status_code}",
+                status_code=502,
                 error_type="upstream_error",
                 code="model_test_failed",
             )

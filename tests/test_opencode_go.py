@@ -110,6 +110,8 @@ class FakeClient:
         self.get_calls: list[
             tuple[str, dict[str, str], float | None]
         ] = []
+        self.post_timeouts: list[float | None] = []
+        self.post_timeout_supplied: list[bool] = []
 
     async def get(
         self, url: str, headers: dict[str, str] | None = None,
@@ -135,8 +137,11 @@ class FakeClient:
         url: str,
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> FakeHTTPResponse:
         self.post_calls.append((url, json or {}, headers or {}))
+        self.post_timeouts.append(timeout)
+        self.post_timeout_supplied.append(timeout is not None)
         return self.responses[url]
 
 
@@ -368,10 +373,89 @@ async def test_model_connectivity_test_uses_selected_go_model(
     assert payload["model"] == GO_UPSTREAM_MODEL
     assert payload["max_tokens"] == 32 and not payload.get("stream")
     assert headers["authorization"] == "Bearer go-secret"
+    assert fake.post_timeouts == [20]
     account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
         "accounts"]["account-1"
     ]
     assert account["requests_total"] == 1 and account["errors_total"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_sanitizes_upstream_error(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: FakeHTTPResponse(
+            403, {"error": {"message": "denied for go-secret"}},
+        )},
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "model_test_failed"
+    assert "go-secret" not in response.text
+    assert "denied" not in response.text
+    account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
+        "accounts"]["account-1"
+    ]
+    assert "go-secret" not in json.dumps(account)
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_handles_transport_failure(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            self.post_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ReadTimeout("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: FailingClient({}),
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "model_test_timeout"
+    assert "go-secret" not in response.text
+    account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
+        "accounts"]["account-1"
+    ]
+    assert account["errors_total"] == 1 and account["inflight"] == 0
+    assert "go-secret" not in json.dumps(account)
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_handles_network_failure(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            self.post_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ConnectError("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    failing_client = FailingClient({})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: failing_client,
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "model_test_failed"
+    assert failing_client.post_timeouts == [20]
+    assert "go-secret" not in response.text
+    assert "go-secret" not in json.dumps(backend.opencode_go.snapshot())
     await client.aclose()
     await backend.close()
 
@@ -513,6 +597,33 @@ async def test_sync_models_failure_leaves_catalog_and_configuration_unchanged(
     after = (await client.get("/control/opencode-go/settings")).json()
     assert after["catalog"] == before["catalog"]
     assert after["models"] == before["models"]
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_activation_failure_restores_settings_and_probes(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_CATALOG_URL: FakeHTTPResponse(
+            200, _sync_payload(("new-chat", "New Chat")),
+        )},
+    )
+    path = tmp_path / "opencode-go-settings.json"
+    original = path.read_bytes()
+    backend._probes[GO_MODEL] = {"status": "healthy", "checked_ts": 123}
+    before = backend.opencode_go_settings.snapshot()
+
+    def fail_activation() -> None:
+        raise RuntimeError("activation failed")
+
+    monkeypatch.setattr(backend.opencode_go, "ensure_models", fail_activation)
+    with pytest.raises(RuntimeError, match="activation failed"):
+        await backend.update_opencode_go_settings({"action": "sync_models"})
+    assert path.read_bytes() == original
+    assert backend.opencode_go_settings.snapshot() == before
+    assert GO_MODEL in backend.routing_metrics()["probes"]
     await client.aclose()
     await backend.close()
 
@@ -922,6 +1033,9 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
     leaf = backend.opencode_go._leaves[GO_MODEL]
     assert leaf.errors == 1 and leaf.inflight == 0
     assert leaf.last_error == message
+    if not stream:
+        # Business requests inherit the configured client timeout.
+        assert fake.post_timeout_supplied == [False]
     await client.aclose()
     await backend.close()
 

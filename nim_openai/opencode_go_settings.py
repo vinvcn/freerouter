@@ -307,6 +307,15 @@ class OpenCodeGoSettings:
             except FileNotFoundError:
                 pass
 
+    def state_snapshot(self) -> dict[str, Any]:
+        """Capture the full mutable state for one router-owned transaction."""
+        return {
+            "api_key": self.api_key,
+            "enabled": self.enabled,
+            "models": list(self.models),
+            "catalog": dict(self.catalog),
+        }
+
     def sync_catalog(
         self, catalog: dict[str, tuple[str, int, int]],
     ) -> list[str]:

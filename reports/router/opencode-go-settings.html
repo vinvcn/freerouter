@@ -332,8 +332,8 @@
 </dialog>
 
 <script>
-// Catalog snapshot: https://opencode.ai/inference/go/v1/models
-// Only official entries with api["chat-completions"] are included.
+// The server loads the account's type=chat catalog from this endpoint.
+// Go translates these text models to OpenAI Chat Completions requests.
 const dashboardBase = location.protocol === "file:" ? "http://127.0.0.1:8010/" : "/";
 const dashboardLink = document.querySelector("[data-dashboard-link]");
 dashboardLink.href = dashboardBase === "/" ? "/" : dashboardBase;

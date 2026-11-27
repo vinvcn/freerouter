@@ -646,7 +646,10 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   persisted file predates catalog synchronization. Each added model has a
   **测试** button; while the provider is enabled it sends one explicit
   32-token non-streaming request through that model and reports latency and
-  token usage without returning response text or the key.
+  token usage without returning response text or the key. Tests have a
+  20-second timeout; upstream error bodies are not returned by the test API
+  or recorded as test error metrics. Failed catalog activation restores the
+  previous settings file and in-memory configuration before probes are reset.
 
   The router writes the dashboard configuration atomically to
   `~/.local/share/nim-openai/opencode-go-settings.json` with mode `0600` and
