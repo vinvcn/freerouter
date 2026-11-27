@@ -597,6 +597,76 @@ def test_stop_persists_cancelled_probe_without_retry(tmp_path: Path) -> None:
     assert stored == records
 
 
+def test_pause_reaps_finished_probe_without_starting_next(tmp_path: Path) -> None:
+    nodes = [node("a"), node("b")]
+    (tmp_path / "nodes.json").write_text(json.dumps(nodes))
+    monitor = continuous.ContinuousMonitor(tmp_path)
+    start = time.time() // continuous.CYCLE_SECONDS * continuous.CYCLE_SECONDS
+    cycle, _ = monitor.load_cycle(start, now=start)
+    for slot in cycle["slots"]:
+        slot["planned_ts"] = time.time() - 1
+    asyncio.run(monitor.store.save_cycle(cycle))
+    first = min(cycle["slots"], key=lambda slot: slot["planned_ts"])
+    started: list[str] = []
+    finish = asyncio.Event()
+
+    class Worker:
+        def __init__(self, lane: int, processes: object) -> None:
+            self.lane = lane
+            self.broker = None
+
+        async def start(self) -> None:
+            self.broker = object()
+
+        async def probe(self, slot: dict) -> dict:
+            started.append(slot["name"])
+            await finish.wait()
+            return {
+                "attempt_id": slot["attempt_id"], "cycle_id": slot["cycle_id"],
+                "node": slot["name"], "region": slot["region"],
+                "region_zh": slot["region_zh"], "worker": self.lane,
+                "kind": "measure", "started_ts": time.time(),
+                "success": True, "error_type": None,
+            }
+
+        async def close(self) -> None:
+            self.broker = None
+
+    monitor.processes.start_mihomo = Mock()
+    monitor.processes.close = Mock()
+    monitor.store.cleanup = Mock()
+
+    async def scenario() -> None:
+        with patch.object(continuous, "ProbeWorker", Worker):
+            task = asyncio.create_task(monitor.run())
+            try:
+                for _ in range(200):
+                    if first["status"] == "running":
+                        break
+                    await asyncio.sleep(0.01)
+                assert first["status"] == "running"
+                monitor.pause()
+                finish.set()
+                for _ in range(200):
+                    if monitor.store.results and first["status"] == "success":
+                        break
+                    await asyncio.sleep(0.01)
+                assert monitor.state()["paused"] is True
+                assert monitor.current == {}
+                assert cycle["slots"][1]["status"] == "pending"
+                assert started == [first["name"]]
+            finally:
+                monitor.resume()
+                monitor.request_stop()
+                try:
+                    await asyncio.wait_for(task, 5)
+                except TimeoutError:
+                    pass
+
+    asyncio.run(scenario())
+    assert len(monitor.store.results) == 1
+
+
 def test_classify_worker_nebula_matches_controller_evidence() -> None:
     assert continuous.classify_worker_nebula({
         "installed": True, "paused": True, "nebulaRequests": 6,

@@ -588,6 +588,45 @@ The current worktree has uncommitted production-baseline and monitor changes;
 no commit, merge or push is implied by this deployment. Screenshots and HTTP
 acceptance evidence remain in `/tmp/opencode/ttft-dashboard-acceptance`.
 
+### Stable monitor release and pause reaping fix (2026-11-27)
+
+The monitor now runs from the stable release
+`~/.local/share/ttft-egress-monitor/releases/8f0153a-pause1` through the
+`current` symlink. The release is based on `origin/main` `8f0153a` plus the
+reviewed pause-reaping fix; its `release-manifest.json` records every source
+hash. The unit's `WorkingDirectory` remains the stable `current` path, not a
+removable worktree. Raw records, cycle claims and indexes remain under
+`~/.local/share/nim-openai-lab/ttft-lab/continuous` and were neither copied nor
+moved.
+
+The deployed pause behavior had a separate defect: the controller waited on
+the pause event before reaping completed probe tasks. An in-flight probe could
+finish normally, but its record, slot state and worker removal stayed pending
+until resume. The loop now always reaps finished probes first and pauses only
+before claiming or starting another slot. Existing sampling limits, the 90-second
+probe deadline, sent-request no-retry policy and success-rate denominator are
+unchanged.
+
+Verification at deployment:
+
+- **385 pytest tests passed**, including the new regression test that pauses a
+  monitor while a probe is active and requires the completed record to persist
+  without starting the next pending slot. Ruff, Python `compileall` and
+  `git diff --check` passed.
+- Live acceptance paused the first probe of cycle `20261127T010000Z`. The probe
+  completed in 62.917 seconds and was persisted while paused
+  (`attempt_id 60422ab0-d6ff-4366-941f-e10bfc1e5f96`, success, 20 completion
+  tokens); no next slot started; resume then continued with 35 pending slots.
+- The monitor restarted as the stable release at 08:59:54 with no probe active.
+  It is active on loopback 21043 with `NRestarts=0`; the previous release
+  `8f0153a` and earlier releases remain available for rollback.
+- Production `nim-dashboard` stayed active; its monitor page and proxy returned
+  HTTP 200, and the production dashboard/Clash hashes remained unchanged.
+
+The pause fix and deployment docs are present in this worktree but were not
+committed, merged or pushed by this deployment. The generated release manifest
+is the authoritative list of the deployed source files.
+
 ## Reproduction
 
 ```bash

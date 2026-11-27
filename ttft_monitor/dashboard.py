@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import statistics
 import threading
@@ -334,7 +333,6 @@ $('node-sort').addEventListener('change',event=>{sortKey=event.target.value;rend
 
 def serve_monitor_dashboard(
     monitor: MonitorControl, *, port: int = DASHBOARD_PORT,
-    loop: asyncio.AbstractEventLoop | None = None,
 ) -> ThreadingHTTPServer:
     """Serve the monitor on loopback and run its HTTP loop in a daemon thread."""
 
@@ -414,11 +412,7 @@ def serve_monitor_dashboard(
             if monitor.state().get("running") is not True:
                 self.send_json({"error": "monitor service is not running"}, 409)
                 return
-            if loop is not None:
-                # asyncio.Event is not thread-safe; wake its owning loop explicitly.
-                loop.call_soon_threadsafe(method)
-            else:
-                method()
+            method()
             self.send_json({"ok": True, "action": self.path.rsplit("/", 1)[-1]})
 
         def log_message(self, format: str, *args: Any) -> None:

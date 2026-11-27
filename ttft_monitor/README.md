@@ -34,6 +34,12 @@ python3 -m ttft_monitor stop
 
 Dashboard: `http://127.0.0.1:21043/`.
 
+`pause` stops claiming or starting new slots. Probes already in flight continue
+to their normal deadline, and their completed records are still persisted while
+paused. `resume` then continues the remaining pending slots. Pause does not
+cancel an active NVIDIA request; use a service stop when cancellation is the
+intended operation.
+
 ```text
 GET /api/state
 GET /api/best?count=3&profile=interactive

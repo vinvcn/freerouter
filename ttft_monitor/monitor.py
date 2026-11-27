@@ -1527,7 +1527,6 @@ class ContinuousMonitor:
                 tasks: dict[int, asyncio.Task[Any]] = {}
                 try:
                     while not self.stop_event.is_set():
-                        await self.pause_event.wait()
                         self.publish_state()
                         pending = [
                             slot for slot in cycle["slots"] if slot["status"] == "pending"
@@ -1562,6 +1561,11 @@ class ContinuousMonitor:
                             (slot for slot in cycle["slots"] if slot["status"] == "pending"),
                             key=lambda slot: slot["planned_ts"],
                         )
+                        if not self.pause_event.is_set():
+                            # Keep reaping finished probes while paused, but do
+                            # not claim or start any new slot.
+                            await asyncio.sleep(0.5)
+                            continue
                         active = set(tasks)
                         now = time.time()
                         if pending and 0 not in active:
