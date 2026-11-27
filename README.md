@@ -801,6 +801,22 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   re-scans every 15s for new instances), and serves `/` (dark HTML
   table with per-instance sparklines) and `/api/stats` on port 8010
   (`NIM_DASHBOARD_PORT` to change).
+- API business TPS uses the router's bounded, in-memory final-usage events.
+  `GET /usage-events?since=<seq>` returns only new events, a process
+  `generation`, and an explicit dropped-event count; full event history is
+  never added to the one-second `/metrics` polling response. Streamed output
+  is evenly attributed from the measured first token to the end of the
+  request; non-stream output uses the full request interval, including TTFT.
+  This is an interval average, not an instantaneous per-token speed. Long
+  answers are backfilled only when their final usage arrives. Playground
+  continues to record incremental token deltas as described above.
+- API events retain 48 hours in memory, up to 20,000 requests in the router,
+  and disappear on restart. A changed generation or expired cursor clears
+  incompatible API history and marks a gap; the dashboard never mixes the old
+  completion-second counter delta back into TPS. If `/usage-events` is not
+  available, API TPS remains blank and the page asks for a router upgrade.
+  Deploy the router before the dashboard. The displayed window total counts
+  only output generated during that window, not the whole final response.
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
 - Provider hierarchy includes **OpenCode Go** as a separate single-credential

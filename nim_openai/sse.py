@@ -85,6 +85,54 @@ class SseTokenDetector:
         return payload_has_token(payload)
 
 
+def sse_done(event: bytes) -> bool:
+    """Whether one complete SSE event carries the upstream end marker."""
+    for line in event.replace(b"\r\n", b"\n").split(b"\n"):
+        if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
+            return True
+    return False
+
+
+def complete_sse_events(data: bytes) -> tuple[list[bytes], bytes]:
+    """Split complete SSE events, preserving their original bytes."""
+    events: list[bytes] = []
+    start = 0
+    while True:
+        lf = data.find(b"\n\n", start)
+        crlf = data.find(b"\r\n\r\n", start)
+        candidates = [value for value in (lf, crlf) if value >= 0]
+        if not candidates:
+            return events, data[start:]
+        end = min(candidates)
+        delimiter = 4 if end == crlf else 2
+        stop = end + delimiter
+        events.append(data[start:stop])
+        start = stop
+
+
+def observe_sse_event(event: bytes) -> tuple[str | None, dict[str, Any] | None]:
+    """Observe the last cumulative usage and error in one complete SSE event."""
+    error: str | None = None
+    usage: dict[str, Any] | None = None
+    for block in event.replace(b"\r\n", b"\n").split(b"\n\n"):
+        if not block.startswith(b"data:"):
+            continue
+        raw = block[5:].strip()
+        if raw == b"[DONE]":
+            continue
+        try:
+            payload = json.loads(raw)
+        except (ValueError, AttributeError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("error"):
+            error = json.dumps(payload["error"], ensure_ascii=False)[:500]
+        if isinstance(payload.get("usage"), dict):
+            usage = payload["usage"]
+    return error, usage
+
+
 def parse_sse_lines(lines: Iterable[str]) -> list[str]:
     """Turn SSE lines into event data strings.
 

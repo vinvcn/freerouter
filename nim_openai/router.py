@@ -30,6 +30,7 @@ from .opencode_go_settings import (
     fetch_catalog,
     normalize_model_id,
 )
+from .usage_events import UsageEventLog
 from .probe import measure_stream, probe_headers
 
 log = logging.getLogger(__name__)
@@ -159,7 +160,9 @@ class RouterBackend:
         self._sticky_routes = 0
         self._overflow_routes = 0
         self._prompt_tokens_total = 0
+        self._completion_tokens_total = 0
         self._cached_tokens_total = 0
+        self.usage_events = UsageEventLog()
         self._lifecycle: dict[str, dict[str, Any]] = {}
         self._lifecycle_managed = False
         self._failure_state: dict[str, dict[str, Any]] = {}
@@ -180,7 +183,9 @@ class RouterBackend:
                         exc,
                     )
         keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
-        self.nim_pool = NimKeyPool(cfg, load_api_keys(keys_file))
+        self.nim_pool = NimKeyPool(
+            cfg, load_api_keys(keys_file), self.usage_events
+        )
         if self.nim_pool.keys:
             log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), keys_file)
         self.opencode_go_settings = OpenCodeGoSettings(
@@ -188,7 +193,9 @@ class RouterBackend:
         )
         self._go_settings_lock = asyncio.Lock()
         self._go_probe_generation = 0
-        self.opencode_go = OpenCodeGoBackend(cfg, self.opencode_go_settings)
+        self.opencode_go = OpenCodeGoBackend(
+            cfg, self.opencode_go_settings, self.usage_events
+        )
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
 
@@ -956,6 +963,7 @@ class RouterBackend:
         if not isinstance(usage, dict):
             return
         self._prompt_tokens_total += int(usage.get("prompt_tokens") or 0)
+        self._completion_tokens_total += int(usage.get("completion_tokens") or 0)
         details = usage.get("prompt_tokens_details") or {}
         self._cached_tokens_total += int(details.get("cached_tokens") or 0)
 
@@ -983,6 +991,7 @@ class RouterBackend:
             "sticky_routes": self._sticky_routes,
             "overflow_routes": self._overflow_routes,
             "prompt_tokens_total": self._prompt_tokens_total,
+            "completion_tokens_total": self._completion_tokens_total,
             "cached_tokens_total": self._cached_tokens_total,
             "cache_hit_rate": round(
                 self._cached_tokens_total / self._prompt_tokens_total, 4

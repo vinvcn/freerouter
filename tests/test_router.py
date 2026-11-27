@@ -532,6 +532,41 @@ async def test_router_streams_nim_api_and_counts_usage(tmp_path, monkeypatch) ->
 
 
 @pytest.mark.asyncio
+async def test_nim_cumulative_stream_usage_commits_only_final_event(
+    tmp_path, monkeypatch,
+) -> None:
+    token = b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+    sse = FakeStreamResponse(200, (
+        token + b'data: {"usage":{"prompt_tokens":7,"completion_tokens":1}}\n\n'
+        + b'data: {"usage":{"prompt_tokens":7,"comp',
+        b'letion_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}}\n\n'
+        + b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9,'
+        b'"prompt_tokens_details":{"cached_tokens":3}}}\n\n'
+        + b'data: [DONE]\n\n',
+    ))
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: sse}, api_keys="k1"
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    })
+    assert response.status_code == 200
+    leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
+    assert (leaf.prompt, leaf.completion, leaf.cached) == (7, 9, 3)
+    payload = (await client.get("/usage-events")).json()
+    assert len(payload["events"]) == 1
+    event = payload["events"][0]
+    assert event["provider"] == "nim"
+    assert event["model"] == "nim/z-ai/glm-5.3-flash"
+    assert event["account"] == "account-1"
+    assert event["completion_tokens"] == 9
+    assert event["cached_tokens"] == 3
+    assert event["start_ts"] <= event["first_token_ts"] <= event["end_ts"]
+    assert (await client.get("/usage-events?since=1")).json()["events"] == []
+
+
+@pytest.mark.asyncio
 async def test_nim_ttft_records_first_token_once_after_normal_completion(
     tmp_path, monkeypatch
 ) -> None:
@@ -560,6 +595,34 @@ async def test_nim_ttft_records_first_token_once_after_normal_completion(
 
 
 @pytest.mark.asyncio
+async def test_nim_stream_records_completion_when_client_stops_after_done(
+    tmp_path, monkeypatch,
+) -> None:
+    sse = FakeStreamResponse(200, (
+        b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+        b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9}}\n\n'
+        + b'data: [DONE]\n\n',
+    ))
+    backend, _, _ = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: sse}, api_keys="k1"
+    )
+    result = await backend.nim_pool.forward({
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    }, "nim/z-ai/glm-5.3-flash", None)
+    async for chunk in result.body_iterator:
+        if b"data: [DONE]" in chunk:
+            break
+    await result.body_iterator.aclose()
+    leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
+    assert leaf.ttft_samples == 1
+    assert leaf.errors == 0
+    assert leaf.completion == 9
+    assert len(backend.usage_events.snapshot()["events"]) == 1
+    await backend.close()
+
+
+@pytest.mark.asyncio
 async def test_nim_ttft_excludes_client_cancellation(tmp_path, monkeypatch) -> None:
     started = False
 
@@ -567,6 +630,7 @@ async def test_nim_ttft_excludes_client_cancellation(tmp_path, monkeypatch) -> N
         nonlocal started
         started = True
         yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+        yield b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9}}\n\n'
         raise RuntimeError("client cancelled")
 
     response = FakeStreamResponse(200)
@@ -585,6 +649,11 @@ async def test_nim_ttft_excludes_client_cancellation(tmp_path, monkeypatch) -> N
     leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
     assert leaf.requests == 1 and leaf.ttft_samples == 0
     assert leaf.inflight == 0
+    assert leaf.errors == 0  # Preserve the pool's pre-existing stream accounting.
+    events = backend.usage_events.snapshot()["events"]
+    assert len(events) == 1
+    assert events[0]["completion_tokens"] == 9
+    assert events[0]["status"] == "error"
     await backend.close()
 
 

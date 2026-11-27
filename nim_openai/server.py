@@ -511,6 +511,18 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+async def usage_events_endpoint(request: Request) -> JSONResponse:
+    backend = request.app.state.backend
+    log = getattr(backend, "usage_events", None)
+    if log is None:
+        return JSONResponse({"ok": False, "error": "not a router"}, status_code=404)
+    try:
+        since = max(0, int(request.query_params.get("since", "0")))
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid since"}, status_code=400)
+    return JSONResponse(log.snapshot(since))
+
+
 def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     if backend is None:
         backend = build_backend(cfg)
@@ -544,6 +556,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/healthz", health_endpoint, methods=["GET"]),
             Route("/health", health_endpoint, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
+            Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
             Route(
                 "/control/opencode-go/settings",
