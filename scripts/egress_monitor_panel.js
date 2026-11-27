@@ -5,6 +5,7 @@ const monitorUI = {
   best: null,
   stateRequest: null,
   bestRequest: null,
+  selectedWorker: 0,
 };
 const monitorElement = id => document.getElementById(id);
 const monitorText = (value, digits = 2) => value == null || !Number.isFinite(Number(value))
@@ -68,6 +69,103 @@ function renderMonitorBest(data) {
     : '<p class="sub">没有排除节点。</p>';
 }
 
+const monitorWorkerStates = {
+  starting: {label: "启动中", kind: "starting"},
+  probing: {label: "采样中", kind: "running"},
+  paused: {label: "已暂停", kind: "starting"},
+  idle: {label: "空闲", kind: "idle"},
+  error: {label: "异常", kind: "bad"},
+};
+const monitorNebulaStates = {
+  ok: {label: "Nebula 已暂停", kind: "ok"},
+  unverified: {label: "Nebula 未确认", kind: "warn"},
+  missing: {label: "Nebula 失效 · 控制器丢失", kind: "bad"},
+  unknown_chunk: {label: "Nebula 失效 · 未知 chunk", kind: "bad"},
+  resumed: {label: "Nebula 失效 · 意外恢复", kind: "bad"},
+  callbacks: {label: "Nebula 失效 · 回调非零", kind: "bad"},
+  disabled: {label: "Nebula 暂停未启用", kind: "idle"},
+  not_running: {label: "未运行", kind: "idle"},
+};
+
+function monitorWorkerLanes(workers) {
+  const byLane = new Map((workers || []).map(worker => [Number(worker.worker), worker]));
+  return [0, 1, 2].map(lane => byLane.get(lane) || {
+    worker: lane, reserve: lane > 0, status: "idle",
+    node: null, phase: null, elapsed_s: null,
+    nebula: {status: "not_running", reason: "通道未启动，无 Playground 页面"},
+  });
+}
+
+function monitorNebulaBadge(nebula) {
+  const meta = monitorNebulaStates[(nebula || {}).status] || monitorNebulaStates.unverified;
+  return `<span class="monitor-nebula-badge ${meta.kind}"><i class="worker-dot ${meta.kind}"></i>${esc(meta.label)}</span>`;
+}
+
+function monitorWorkerState(worker) {
+  return monitorWorkerStates[worker.status] || monitorWorkerStates.idle;
+}
+
+function monitorWorkerRow(worker, selected) {
+  const state = monitorWorkerState(worker);
+  const nebula = worker.nebula || {};
+  return `<tr class="monitor-worker-row" tabindex="0" role="button"
+      aria-selected="${selected}" data-worker="${worker.worker}">
+    <td><span class="monitor-worker-lane"><strong>L${worker.worker}</strong>
+      <span class="monitor-worker-role ${worker.reserve ? "" : "base"}">${worker.reserve ? "备用" : "基础"}</span></span></td>
+    <td><span class="monitor-worker-state ${state.kind}"><i class="worker-dot ${state.kind}"></i>${state.label}</span></td>
+    <td>${worker.node ? `<span class="monitor-worker-node">${esc(worker.node)}</span>
+      <span class="monitor-worker-phase">${esc(worker.phase || "—")}</span>` : '<span class="sub">—</span>'}</td>
+    <td class="monitor-worker-elapsed">${worker.elapsed_s == null ? "—" : `${monitorText(worker.elapsed_s, 1)}s`}</td>
+    <td>${monitorNebulaBadge(nebula)}</td>
+    <td class="monitor-worker-select">${selected ? "已选中" : "查看"}</td>
+  </tr>`;
+}
+
+function monitorWorkerDetail(worker) {
+  const state = monitorWorkerState(worker);
+  const nebula = worker.nebula || {};
+  const cell = (label, value, mono = false, wide = false) =>
+    `<div class="monitor-worker-detail-cell${wide ? " wide" : ""}"><dt>${label}</dt>
+      <dd class="${mono ? "mono" : ""}">${value}</dd></div>`;
+  const body = nebula.status === "not_running"
+    ? `${cell("Nebula 状态", monitorNebulaBadge(nebula), false, true)}
+       ${cell("判断依据", esc(nebula.reason || "通道未启动，无 Playground 页面"), false, true)}`
+    : `${cell("Nebula 状态", monitorNebulaBadge(nebula), false, true)}
+       ${cell("判断依据", esc(nebula.reason || "等待只读检测"), false, true)}
+       ${cell("Chunk", esc(nebula.chunk || "—"), true)}
+       ${cell("本轮检测", monitorTime(nebula.checked_ts), true)}
+       ${cell("最后有效验证", monitorTime(nebula.verified_ts), true)}
+       ${cell("控制器", nebula.installed ? "installed = true" : "installed = false", true)}
+       ${cell("暂停状态", nebula.paused ? "paused = true" : "paused = false", true)}
+       ${cell("Nebula 请求 / 回调", `${monitorText(nebula.requests, 0)} / ${monitorText(nebula.callbacks, 0)}`, true, true)}`;
+  return `<aside class="monitor-worker-detail" aria-live="polite">
+    <div class="monitor-worker-detail-head"><h4>L${worker.worker} · ${worker.reserve ? "备用" : "基础"}</h4>
+      <span>${worker.node ? esc(worker.node) : "未启动"}</span></div>
+    <p>${worker.node
+      ? `当前 ${state.label}，阶段 ${esc(worker.phase || "—")}，已运行 ${monitorText(worker.elapsed_s, 1)} 秒。`
+      : "该通道当前没有活动任务；备用通道只在追赶逾期槽位时启动。"}</p>
+    <div class="monitor-worker-detail-grid">${body}</div>
+    <p class="monitor-worker-note">状态来自页面只读 CDP 检测；这里不安装、不恢复、也不唤醒页面。</p>
+  </aside>`;
+}
+
+function renderMonitorWorkers() {
+  const workers = monitorWorkerLanes((monitorUI.state || {}).workers);
+  if (!workers.some(worker => worker.worker === monitorUI.selectedWorker)) {
+    monitorUI.selectedWorker = (workers.find(worker => worker.status !== "idle") || workers[0]).worker;
+  }
+  const selected = workers.find(worker => worker.worker === monitorUI.selectedWorker) || workers[0];
+  const active = workers.filter(worker => worker.status !== "idle").length;
+  monitorElement("monitor-lanes").innerHTML = `<p class="sub">${active} 个活动通道；点击通道查看只读检测明细。</p>
+    <div class="monitor-worker-layout">
+      <div class="monitor-worker-table-wrap"><table class="monitor-worker-table">
+        <thead><tr><th>通道</th><th>Worker 状态</th><th>节点 / 阶段</th><th>运行时长</th><th>Nebula</th><th></th></tr></thead>
+        <tbody>${workers.map(worker => monitorWorkerRow(worker, worker.worker === selected.worker)).join("")}</tbody>
+      </table></div>
+      ${monitorWorkerDetail(selected)}
+    </div>`;
+}
+
 function renderMonitorState(data) {
   monitorUI.state = data;
   const counts = data.cycle_counts || {};
@@ -84,10 +182,7 @@ function renderMonitorState(data) {
     <td>${monitorAge(node.data_age_s)}<br><span class="sub">${monitorTime(node.latest_success_ts)}</span></td>
     <td><span class="monitor-error-text" title="${esc(node.latest_error || "")}">${esc(node.latest_error_code || node.latest_error_type || "–")}</span></td></tr>`
   ).join("") : '<tr><td colspan="7">暂无节点测量数据。</td></tr>';
-  const workers = data.workers || [];
-  monitorElement("monitor-lanes").innerHTML = workers.length ? `<ul>${workers.map(worker =>
-    `<li>通道 ${worker.worker} · ${worker.reserve ? "备用" : "基础"} · ${esc(worker.node || "等待节点")} · ${esc(worker.phase || "未知阶段")} · ${monitorText(worker.elapsed_s, 1)}s</li>`
-  ).join("")}</ul>` : '<p>当前没有活动通道；备用通道只在追赶逾期槽位时启动。</p>';
+  renderMonitorWorkers();
 }
 
 async function refreshMonitorState() {
@@ -125,6 +220,20 @@ async function refreshMonitorBest() {
   await monitorUI.bestRequest;
 }
 
+monitorElement("monitor-lanes").addEventListener("click", event => {
+  const row = event.target.closest("[data-worker]");
+  if (!row) return;
+  monitorUI.selectedWorker = Number(row.dataset.worker);
+  renderMonitorWorkers();
+});
+monitorElement("monitor-lanes").addEventListener("keydown", event => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("[data-worker]");
+  if (!row) return;
+  event.preventDefault();
+  monitorUI.selectedWorker = Number(row.dataset.worker);
+  renderMonitorWorkers();
+});
 monitorElement("monitor-refresh").addEventListener("click", refreshMonitorBest);
 monitorElement("monitor-profile").addEventListener("change", refreshMonitorBest);
 monitorElement("monitor-count").addEventListener("change", refreshMonitorBest);

@@ -34,7 +34,9 @@ if str(ROOT) not in sys.path:
 
 from nim_openai.cdp import CDPClient  # noqa: E402
 from nim_openai.config import Config  # noqa: E402
-from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
+from nim_openai.nebula_raf import (  # noqa: E402
+    NEBULA_RAF_STATE_JS, navigate_with_nebula_control,
+)
 from nim_openai.errors import (  # noqa: E402
     TokenUnavailable, UpstreamHTTPError, UpstreamProtocolError, UpstreamTimeout,
 )
@@ -1106,8 +1108,16 @@ class ProbeWorker:
         pages = await self.cdp.find_pages(Config.page_url_substr)
         # Chrome exits when its last page closes. Create the replacement first,
         # otherwise the later IP-verification tab can become the last page and
-        # closing it kills the persistent baseline browser.
-        await self.cdp.create_target(Config.page_url)
+        # closing it kills the persistent baseline browser. Match ph_chrome's
+        # default path: install the Nebula pause hook before navigation.
+        created = await self.cdp.send("Target.createTarget", {
+            "url": "about:blank", "background": True,
+        })
+        target_id = str(created["targetId"])
+        await navigate_with_nebula_control(
+            self.cdp, target_id, Config.page_url, paused=True,
+        )
+        await self.refresh_nebula_state()
         for page in pages:
             await self.cdp.send("Target.closeTarget", {"targetId": page["targetId"]})
         self.broker = TokenBroker(
@@ -1492,11 +1502,14 @@ class ContinuousMonitor:
             "claimed_ts": time.time(), "attempt_id": str(uuid.uuid4()),
         })
         await self.store.save_cycle(cycle)
-        self.current[lane].update({
+        current = self.current[lane]
+        current.update({
             "node": slot["name"], "started_ts": slot["claimed_ts"],
             "planned_ts": slot["planned_ts"], "phase": "probe",
             "status": "probing", "nebula": worker_nebula_state(worker),
         })
+        if not self.pause_event.is_set():
+            current["status"] = "paused"
         return slot, await worker.probe(slot)
 
     async def run(self) -> None:

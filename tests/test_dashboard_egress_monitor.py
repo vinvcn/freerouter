@@ -25,7 +25,15 @@ def monitor_upstream():
                     "cycle_id": "cycle-one", "planned_node_count": 36,
                     "cycle_counts": {"success": 30, "failed": 2, "running": 1, "pending": 3},
                     "nodes": [{"name": "node-01", "ttft_s": 2.5}],
-                    "workers": [{"worker": 0, "node": "node-01", "phase": "probe"}],
+                    "workers": [{
+                        "worker": 0, "node": "node-01", "phase": "probe",
+                        "status": "probing",
+                        "nebula": {
+                            "status": "ok", "reason": "Nebula 回调为 0",
+                            "chunk": "chunks/known.js", "installed": True,
+                            "paused": True, "requests": 6, "callbacks": 0,
+                        },
+                    }],
                 }
             elif self.path == "/api/best?count=3&profile=throughput":
                 status, body = 200, {
@@ -81,6 +89,8 @@ def test_monitor_proxy_only_forwards_valid_read_requests(monitor_upstream) -> No
     dash.EGRESS_MONITOR_URL, calls = monitor_upstream
     status, body = dash.egress_monitor_api("state")
     assert status == 200 and body["planned_node_count"] == 36
+    assert body["workers"][0]["status"] == "probing"
+    assert body["workers"][0]["nebula"]["status"] == "ok"
     status, body = dash.egress_monitor_api(
         "best", "count=3&profile=throughput&ignored=stop",
     )
@@ -169,6 +179,8 @@ def test_separate_monitor_page_and_http_proxy_preserve_main_routes(monitor_upstr
             'id="monitor-profile"', 'value="throughput"', 'value="reliability"',
             'id="monitor-count"', 'id="monitor-nodes"', 'id="monitor-watchlist"',
             'id="monitor-excluded"', 'id="monitor-lanes"', 'id="monitor-detail-link"',
+            'class="monitor-worker-table"', "function monitorNebulaBadge(",
+            "Nebula 已暂停", "Worker 状态",
             'monitorFetch("/api/egress-monitor/state")',
             'monitorFetch(`/api/egress-monitor/best?${query}`)',
             "只读展示，不修改生产路由",
@@ -247,6 +259,37 @@ def test_monitor_page_javascript_parses(tmp_path: Path) -> None:
     target.write_text(script)
     import subprocess
     subprocess.run(["node", "--check", str(target)], check=True)
+
+
+def test_worker_status_helpers_use_dashboard_vocabulary() -> None:
+    import subprocess
+
+    dash = load_dashboard()
+    source = dash.EGRESS_MONITOR_SCRIPT
+    begin = source.index("const monitorWorkerStates =")
+    end = source.index("function renderMonitorState", begin)
+    script = "const esc = value => String(value);\n" + source[begin:end] + r"""
+const lanes = monitorWorkerLanes([
+  {worker: 0, status: "probing", node: "node-01", phase: "probe",
+   elapsed_s: 1.2, nebula: {status: "ok"}},
+  {worker: 2, status: "idle", nebula: {status: "not_running"}},
+]);
+if (lanes.length !== 3) throw new Error("expected three lanes");
+if (lanes[1].status !== "idle") throw new Error("missing idle lane");
+if (!monitorNebulaBadge({status: "ok"}).includes("monitor-nebula-badge ok")) {
+  throw new Error("healthy badge style missing");
+}
+if (!monitorNebulaBadge({status: "missing"}).includes("控制器丢失")) {
+  throw new Error("missing controller label absent");
+}
+if (!monitorNebulaBadge({status: "unverified"}).includes("Nebula 未确认")) {
+  throw new Error("unverified label absent");
+}
+if (monitorWorkerState({status: "paused"}).label !== "已暂停") {
+  throw new Error("paused worker must not be shown as probing");
+}
+"""
+    subprocess.run(["node", "-e", script], check=True)
 
 
 def test_diagnostic_and_node_page_javascript_parse(tmp_path: Path) -> None:

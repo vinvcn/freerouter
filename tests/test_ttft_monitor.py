@@ -138,6 +138,9 @@ def test_probe_recovers_captcha_within_same_budget(tmp_path: Path) -> None:
     lease = type("Lease", (), {"value": "secret"})()
     worker.broker = FakeBroker([TokenUnavailable("widget missing"), lease])
     worker.cdp = AsyncMock()
+    worker.cdp.send.return_value = {
+        "identifier": "nebula-script", "targetId": "new-page",
+    }
     worker.cdp.find_pages = AsyncMock(return_value=[])
     original_recover = worker.recover
 
@@ -164,7 +167,10 @@ def test_probe_recovers_captcha_within_same_budget(tmp_path: Path) -> None:
     assert record["recoveries"][0]["type"] == "browser_tab_renew"
     assert record["recoveries"][0]["cause"]["code"] == "captcha_unavailable"
     assert record["recoveries"][0]["status"] == "completed"
-    worker.cdp.create_target.assert_awaited_once_with(continuous.Config.page_url)
+    navigate = next(call for call in worker.cdp.send.await_args_list
+                    if call.args[0] == "Page.navigate")
+    assert navigate.args[1] == {"url": continuous.Config.page_url}
+    assert navigate.kwargs["session_id"] == worker.cdp.attach.return_value
     assert record["first_failure"]["code"] == "captcha_unavailable"
     assert stream.await_count == 1
     assert "secret" not in json.dumps(record)
@@ -180,6 +186,9 @@ def test_verification_fallback_uses_same_node(tmp_path: Path) -> None:
     lease = type("Lease", (), {"value": "secret"})()
     worker.broker = FakeBroker([lease])
     worker.cdp = AsyncMock()
+    worker.cdp.send.return_value = {
+        "identifier": "nebula-script", "targetId": "new-page",
+    }
     worker.cdp.find_pages = AsyncMock(return_value=[])
     original_recover = worker.recover
 
@@ -293,6 +302,9 @@ def test_browser_egress_mismatch_prevents_mint(tmp_path: Path) -> None:
 def test_renew_browser_keeps_shared_cdp_connection(tmp_path: Path) -> None:
     worker = continuous.ProbeWorker(0, continuous.LabProcesses(tmp_path))
     cdp = AsyncMock()
+    cdp.send.return_value = {
+        "identifier": "nebula-script", "targetId": "new-page",
+    }
     cdp.find_pages = AsyncMock(return_value=[{"targetId": "page-one"}])
     worker.cdp = cdp
     worker.broker = Mock()
@@ -300,10 +312,13 @@ def test_renew_browser_keeps_shared_cdp_connection(tmp_path: Path) -> None:
     asyncio.run(worker.renew_browser_egress())
     assert worker.cdp is original_cdp
     cdp.close.assert_not_awaited()
-    cdp.create_target.assert_awaited_once_with(continuous.Config.page_url)
-    cdp.send.assert_awaited_once_with("Target.closeTarget", {"targetId": "page-one"})
-    calls = [call[0] for call in cdp.mock_calls if call[0] in {"create_target", "send"}]
-    assert calls.index("create_target") < calls.index("send")
+    navigate = next(call for call in cdp.send.await_args_list
+                    if call.args[0] == "Page.navigate")
+    assert navigate.args[1] == {"url": continuous.Config.page_url}
+    assert navigate.kwargs["session_id"] == cdp.attach.return_value
+    cdp.send.assert_any_await("Target.closeTarget", {"targetId": "page-one"})
+    methods = [call.args[0] for call in cdp.send.await_args_list]
+    assert methods.index("Target.createTarget") < methods.index("Page.navigate")
     assert worker.broker is not None
 
 
@@ -768,3 +783,76 @@ def test_run_worker_exposes_worker_status_and_nebula(tmp_path: Path) -> None:
         assert current["nebula"]["status"] == "ok"
 
     asyncio.run(scenario())
+
+
+def test_run_worker_pause_marks_active_worker_without_new_probe(tmp_path: Path) -> None:
+    (tmp_path / "nodes.json").write_text(json.dumps([node("a")]))
+    monitor = continuous.ContinuousMonitor(tmp_path)
+    start = time.time() // continuous.CYCLE_SECONDS * continuous.CYCLE_SECONDS
+    cycle, _ = monitor.load_cycle(start, now=start)
+    cycle["slots"][0].update({
+        "planned_ts": time.time() - 1, "status": "pending",
+    })
+    monitor.pause()
+
+    class Worker:
+        def __init__(self) -> None:
+            self.broker = object()
+            self.nebula_state = {"status": "ok", "installed": True, "paused": True}
+
+        async def probe(self, slot: dict) -> dict:
+            return {"success": True}
+
+    async def scenario() -> None:
+        await monitor.run_worker(0, Worker(), cycle)
+        assert monitor.current[0]["status"] == "paused"
+
+    asyncio.run(scenario())
+
+
+def test_renew_browser_egress_uses_nebula_pause_navigation() -> None:
+    calls: list[tuple[str, object]] = []
+
+    class FakeCDP:
+        async def find_pages(self, needle: str) -> list[dict[str, str]]:
+            return [{"targetId": "old-page"}]
+
+        async def send(
+            self, method: str, params: dict[str, object] | None = None, **kwargs: object,
+        ) -> dict[str, object]:
+            calls.append((method, params if params is not None else kwargs))
+            if method == "Target.createTarget":
+                return {"targetId": "new-page"}
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "nebula-script"}
+            return {}
+
+        async def attach(self, target_id: str) -> str:
+            calls.append(("Target.attachToTarget", {"targetId": target_id}))
+            return "session-new"
+
+        async def evaluate(self, session_id: str, expression: str, **kwargs: object) -> dict:
+            calls.append(("Runtime.evaluate", {"sessionId": session_id, "expression": expression}))
+            return {
+                "installed": True, "paused": True,
+                "nebulaRequests": 6, "nebulaCallbacks": 0,
+            }
+
+    worker = continuous.ProbeWorker(0, Mock())
+    worker.cdp = FakeCDP()
+    worker.broker = object()
+
+    async def scenario() -> None:
+        await worker.renew_browser_egress()
+        assert worker.nebula_state["status"] == "ok"
+
+    asyncio.run(scenario())
+    methods = [method for method, _ in calls]
+    assert methods[:3] == ["Target.createTarget", "Target.attachToTarget", "Page.enable"]
+    create = next(params for method, params in calls if method == "Target.createTarget")
+    assert create["url"] == "about:blank"
+    assert any(method == "Page.addScriptToEvaluateOnNewDocument" for method, _ in calls)
+    navigate = next(params for method, params in calls if method == "Page.navigate")
+    assert navigate["url"] == continuous.Config.page_url
+    assert ("Target.closeTarget", {"targetId": "old-page"}) in calls
+    assert any(method == "Target.detachFromTarget" for method, _ in calls)

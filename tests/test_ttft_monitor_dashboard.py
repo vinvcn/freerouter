@@ -1,21 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-
 import pytest
 
-from ttft_monitor.monitor import select_best_nodes
+from ttft_monitor.monitor import ContinuousMonitor, select_best_nodes
 from ttft_monitor.dashboard import (
     PAGE,
     best_nodes,
     node_detail,
+    merged_monitor_state,
     serve_monitor_dashboard,
     without_tokens,
 )
@@ -40,7 +42,14 @@ class FakeMonitor:
             "nodes": [{"name": "node-01", "ttft_s": 999}],
             "workers": [{
                 "worker": 1, "node": "node-02", "phase": "stream",
-                "started_ts": time.time() - 12, "reserve": True,
+                "status": "probing", "started_ts": time.time() - 12,
+                "reserve": True,
+                "nebula": {
+                    "status": "ok", "reason": "Nebula 回调为 0",
+                    "chunk": "chunks/known.js", "checked_ts": time.time(),
+                    "verified_ts": time.time(), "installed": True,
+                    "paused": True, "requests": 6, "callbacks": 0,
+                },
             }],
             "events": [{
                 "ts": 1700000100, "kind": "worker_start", "worker": 1,
@@ -122,6 +131,56 @@ def monitor(tmp_path: Path) -> FakeMonitor:
     return FakeMonitor(lab)
 
 
+def test_http_resume_wakes_paused_event_loop(tmp_path: Path) -> None:
+    (tmp_path / "nodes.json").write_text("[]")
+    monitor = ContinuousMonitor(tmp_path)
+    monitor.pause()
+    loop = asyncio.new_event_loop()
+    runtime: dict[str, object] = {
+        "ready": threading.Event(),
+        "waiting": threading.Event(),
+        "resumed": threading.Event(),
+    }
+
+    async def wait_for_resume() -> None:
+        runtime["waiting"].set()
+        await monitor.pause_event.wait()
+        runtime["resumed"].set()
+
+    def run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        server = serve_monitor_dashboard(monitor, port=0, loop=loop)
+        runtime["port"] = server.server_address[1]
+        runtime["ready"].set()
+        try:
+            loop.run_until_complete(wait_for_resume())
+        finally:
+            server.shutdown()
+            server.server_close()
+            loop.close()
+
+    thread = threading.Thread(target=run_loop)
+    thread.start()
+    try:
+        assert runtime["ready"].wait(5)
+        assert runtime["waiting"].wait(5)
+        status, state = get_json(runtime["port"], "/api/state")
+        assert status == 200
+        assert state["paused"] is True
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{runtime['port']}/api/resume",
+            method="POST", data=b"",
+        )
+        with urllib.request.urlopen(request) as response:
+            assert response.status == 200
+        assert runtime["resumed"].wait(1), "HTTP resume did not wake the event loop"
+    finally:
+        if not runtime["resumed"].is_set():
+            loop.call_soon_threadsafe(monitor.resume)
+        thread.join(5)
+        assert not thread.is_alive()
+
+
 def get_json(port: int, path: str) -> tuple[int, dict]:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}") as response:
@@ -144,6 +203,9 @@ def test_state_has_36_raw_backed_nodes_and_live_controller_fields(
         assert state["cycle_counts"]["pending"] == 31
         assert state["events"][0]["reason"] == "overdue planned slot"
         assert state["workers"][0]["node"] == "node-02"
+        assert state["workers"][0]["status"] == "probing"
+        assert state["workers"][0]["nebula"]["status"] == "ok"
+        assert state["workers"][0]["nebula"]["callbacks"] == 0
         first = next(row for row in state["nodes"] if row["name"] == "node-01")
         assert first["ttft_s"] == 3
         assert first["generation_tps"] == 40
@@ -157,6 +219,14 @@ def test_state_has_36_raw_backed_nodes_and_live_controller_fields(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_paused_worker_is_not_reported_as_probing(monitor: FakeMonitor) -> None:
+    monitor.live["paused"] = True
+    state = merged_monitor_state(monitor)
+    assert state["paused"] is True
+    assert state["workers"][0]["status"] == "paused"
+    assert state["workers"][0]["nebula"]["status"] == "ok"
 
 
 def test_node_detail_has_window_metrics_buckets_and_last_attempts(
