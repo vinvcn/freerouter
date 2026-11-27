@@ -183,3 +183,20 @@ release cannot be started safely, leave the monitor disabled; the production
 dashboard remains independent and serves its localized monitor-unavailable
 state. Raw measurement data must not be restored, duplicated or rewritten as
 part of either path.
+
+### Current release and history cleanup (2026-11-27)
+
+The verified monitor release is `releases/98fc23e`, selected by `current`. Its
+36-file source manifest matches `origin/main` `98fc23e`; it includes pause-time
+probe persistence, thread-safe HTTP controls and paused-worker Nebula state.
+The earlier `8f0153a-pause1` snapshot remains a rollback point. The follow-up
+repository cleanup is documentation-only for the running service and does not
+require a monitor restart or a new release.
+
+Commit `3e001b3` accidentally added 14 local files under
+`reports/ttft-lab/raw/` while creating the pause fix from a populated index.
+A later ordinary commit removes those experiment artifacts from the current
+Git tree and ignores that directory; it deliberately preserves both commits in
+remote history. This is not a history rewrite or force-push, and it does not
+delete the independent local experiment files. Continuous measurements remain
+only in the runtime directory above, never in this report-artifact directory.

@@ -590,14 +590,16 @@ acceptance evidence remain in `/tmp/opencode/ttft-dashboard-acceptance`.
 
 ### Stable monitor release and pause reaping fix (2026-11-27)
 
-The monitor now runs from the stable release
-`~/.local/share/ttft-egress-monitor/releases/8f0153a-pause1` through the
-`current` symlink. The release is based on `origin/main` `8f0153a` plus the
-reviewed pause-reaping fix; its `release-manifest.json` records every source
-hash. The unit's `WorkingDirectory` remains the stable `current` path, not a
-removable worktree. Raw records, cycle claims and indexes remain under
-`~/.local/share/nim-openai-lab/ttft-lab/continuous` and were neither copied nor
-moved.
+The initial stable pause release was
+`~/.local/share/ttft-egress-monitor/releases/8f0153a-pause1`, based on
+`origin/main` `8f0153a` plus the reviewed pause-reaping fix. The monitor now runs
+from `releases/98fc23e` through the `current` symlink; its 36-file
+`release-manifest.json` matches `origin/main` `98fc23e`, including paused-worker
+Nebula state and browser renewal. The unit's `WorkingDirectory` remains the
+stable `current` path, not a removable worktree. Raw records, cycle claims and
+indexes remain under `~/.local/share/nim-openai-lab/ttft-lab/continuous` and
+were neither copied nor moved. Both stable snapshots remain available for
+rollback.
 
 The deployed pause behavior had a separate defect: the controller waited on
 the pause event before reaping completed probe tasks. An in-flight probe could
@@ -623,9 +625,22 @@ Verification at deployment:
 - Production `nim-dashboard` stayed active; its monitor page and proxy returned
   HTTP 200, and the production dashboard/Clash hashes remained unchanged.
 
-The pause fix and deployment docs are present in this worktree but were not
-committed, merged or pushed by this deployment. The generated release manifest
-is the authoritative list of the deployed source files.
+The pause fix was pushed as `3e001b3`, followed by `98fc23e` for paused-worker
+Nebula state and browser renewal. While constructing `3e001b3` from an existing
+index, 14 historical experiment files under `reports/ttft-lab/raw/` were
+unintentionally included. Remote history is preserved: a subsequent ordinary
+cleanup commit removes those files from the current tree and ignores that
+artifact directory without deleting their local copies. No force-push or
+history rewrite is used. This cleanup changes no monitor source and therefore
+does not require a service restart or a new runtime release.
+
+At the cleanup checkpoint, all 36 deployed source hashes matched `origin/main`
+`98fc23e`; the formal monitor and production dashboard were active. Cycle
+`20261127T030000Z` completed with 36 distinct nodes and no running claim. An
+offline read found 5,073 raw monitor records and 4,444 sent requests, all with
+unique attempt IDs. These are checkpoint observations, not immutable totals.
+Production dashboard/Clash configuration and the independent raw data were not
+changed by the cleanup.
 
 ## Reproduction
 

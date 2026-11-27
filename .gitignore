@@ -9,12 +9,13 @@ __pycache__/
 .venv*
 venv/
 
-# Runtime state
+# Runtime state and local experiment artifacts
 .tmp/
 *.log
 *.pid
 *.ws
 *.sock
+reports/ttft-lab/raw/
 
 # IDE
 .idea/
