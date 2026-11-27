@@ -698,6 +698,7 @@ def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
         "opencode_go": {
             "configured": True, "accounts": 1,
             "models": [model],
+            "labels": {model: "Synced DeepSeek Label"},
             "routes_total": 0, "sticky_routes": 0,
             "models_state": {
                 model: {
@@ -734,7 +735,7 @@ def test_api_stats_aggregates_opencode_go_provider(dash) -> None:
     assert go["account_kind"] == "credential"
     assert go["accounts"] == 1
     assert go["models"][0]["id"] == model
-    assert go["models"][0]["label"] == "DeepSeek V4.1 Flash 1017"
+    assert go["models"][0]["label"] == "Synced DeepSeek Label"
     assert go["models"][0]["account_kind"] == "credential"
     assert [leaf["id"] for leaf in go["models"][0]["leaves"]] == ["account-1"]
     assert go["models"][0]["probe"]["target"] == "@account-1"
@@ -1185,10 +1186,16 @@ def test_opencode_go_settings_is_a_standalone_static_page(dash) -> None:
     assert 'id="provider-switch" type="button" role="switch"' in html
     assert 'id="model-select"' in html
     assert 'id="add-model"' in html
+    assert 'id="sync-models" type="button" disabled' in html
+    assert '>同步最新模型</button>' in html
+    assert 'state.busy || !state.loaded || !state.keyConfigured' in html
+    assert "请先保存 API Key，再同步账户可用模型" in html
+    assert 'data-test-model=' in html
     assert 'data-delete-model=' in html
-    assert 'deepseek-v4-pro' in html
-    assert 'kimi-k3.1-pro' in html
-    assert 'grok-4.7' not in html
+    assert 'fetch("/api/opencode-go/test"' in html
+    assert 'action: "sync_models"' in html
+    assert "let CATALOG = [];" in html
+    assert '{"id": "deepseek-v4-pro"' not in html
     assert 'fetch("/api/opencode-go/settings"' in html
     assert 'XMLHttpRequest' not in html
     assert 'href="./index.html" data-dashboard-link' in html
@@ -1237,11 +1244,20 @@ def test_dashboard_forwards_only_loopback_go_settings(dash, monkeypatch) -> None
     status, _ = dash.opencode_go_settings_action({
         "action": "save_key", "api_key": "fake-test-key",
     })
+    status, _ = dash.opencode_go_settings_action(
+        {"model": "opencode-go/deepseek-v4.1-flash"},
+        "/control/opencode-go/test",
+    )
     assert status == 200
     assert requests[0][0].method == "GET"
     assert requests[1][0].method == "POST"
+    assert requests[0][1] == requests[1][1] == requests[2][1] == 30
     assert json.loads(requests[1][0].data) == {
         "action": "save_key", "api_key": "fake-test-key",
+    }
+    assert requests[2][0].full_url.endswith("/control/opencode-go/test")
+    assert json.loads(requests[2][0].data) == {
+        "model": "opencode-go/deepseek-v4.1-flash",
     }
 
 

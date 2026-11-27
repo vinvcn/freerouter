@@ -18,8 +18,10 @@ from nim_openai.opencode_go import (
     session_id,
 )
 from nim_openai.opencode_go_settings import (
+    OPENCODE_GO_CATALOG_URL,
     OPENCODE_GO_MODEL_CATALOG,
     OpenCodeGoSettings,
+    catalog_from_upstream,
     public_model,
 )
 from nim_openai.router import RouterBackend
@@ -105,6 +107,18 @@ class FakeClient:
         self.responses = responses
         self.stream_calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
         self.post_calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+        self.get_calls: list[
+            tuple[str, dict[str, str], float | None]
+        ] = []
+        self.post_timeouts: list[float | None] = []
+        self.post_timeout_supplied: list[bool] = []
+
+    async def get(
+        self, url: str, headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> FakeHTTPResponse:
+        self.get_calls.append((url, headers or {}, timeout))
+        return self.responses[url]
 
     def stream(
         self,
@@ -123,8 +137,11 @@ class FakeClient:
         url: str,
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> FakeHTTPResponse:
         self.post_calls.append((url, json or {}, headers or {}))
+        self.post_timeouts.append(timeout)
+        self.post_timeout_supplied.append(timeout is not None)
         return self.responses[url]
 
 
@@ -201,10 +218,12 @@ async def test_settings_api_persists_models_toggle_and_never_returns_key(
     ]
     assert path.stat().st_mode & 0o777 == 0o600
     saved = json.loads(path.read_text())
-    assert saved == {
-        "version": 1, "api_key": "go-secret", "enabled": True,
-        "models": [GO_UPSTREAM_MODEL, "kimi-k3.1-pro"],
-    }
+    assert saved["version"] == 2
+    assert saved["api_key"] == "go-secret" and saved["enabled"] is True
+    assert saved["models"] == [GO_UPSTREAM_MODEL, "kimi-k3.1-pro"]
+    assert [entry["id"] for entry in saved["catalog"]] == list(
+        OPENCODE_GO_MODEL_CATALOG
+    )
     restarted = RouterBackend(backend.cfg)
     assert restarted.opencode_go_settings.snapshot()["active"] is True
     assert restarted.opencode_go_settings.models == [
@@ -283,6 +302,344 @@ async def test_settings_validation_and_failed_save_leave_configuration_unchanged
     assert settings_path.read_bytes() == original
     await client.aclose()
     await backend.close()
+
+
+def _sync_payload(*models: tuple[str, str]) -> dict[str, Any]:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model_id,
+                "object": "model",
+                "type": "chat",
+                "name": name,
+                "limit": {"context": 64000, "output": 32000},
+                "api": {"chat-completions": {"base_url": "https://example.test"}},
+            }
+            for model_id, name in models
+        ] + [{
+            "id": "responses-only",
+            "object": "model",
+            "type": "chat",
+            "name": "Responses Only",
+            "limit": {"context": 64000, "output": 32000},
+            "api": {"responses": {"base_url": "https://example.test"}},
+        }, {
+            "id": "decision-only",
+            "object": "model",
+            "type": "decision",
+            "name": "Decision Only",
+            "limit": {"context": 64000, "output": 32000},
+            "api": {"systemone": {"base_url": "https://example.test"}},
+        }],
+    }
+
+
+def test_catalog_from_upstream_keeps_all_go_text_models() -> None:
+    catalog = catalog_from_upstream(_sync_payload(
+        ("new-chat", "New Chat"), ("deepseek-v4.1-flash", "DeepSeek New"),
+    ))
+    assert list(catalog) == [
+        "new-chat", "deepseek-v4.1-flash", "responses-only",
+    ]
+    assert catalog["new-chat"] == ("New Chat", 64000, 32000)
+    assert "decision-only" not in catalog
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_uses_selected_go_model(
+    tmp_path, monkeypatch,
+) -> None:
+    upstream_response = FakeHTTPResponse(200, {
+        "model": GO_UPSTREAM_MODEL,
+        "choices": [{"message": {"content": "OK"}}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+    })
+    backend, client, fake = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: upstream_response},
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ok"] is True and result["model"] == GO_MODEL
+    assert result["latency_ms"] >= 0
+    assert result["usage"]["total_tokens"] == 6
+    assert "go-secret" not in response.text and "content" not in result
+    assert len(fake.post_calls) == 1
+    url, payload, headers = fake.post_calls[0]
+    assert url == OPENCODE_GO_UPSTREAM
+    assert payload["model"] == GO_UPSTREAM_MODEL
+    assert payload["max_tokens"] == 32 and not payload.get("stream")
+    assert headers["authorization"] == "Bearer go-secret"
+    assert fake.post_timeouts == [20]
+    account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
+        "accounts"]["account-1"
+    ]
+    assert account["requests_total"] == 1 and account["errors_total"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_sanitizes_upstream_error(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: FakeHTTPResponse(
+            403, {"error": {"message": "denied for go-secret"}},
+        )},
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "model_test_failed"
+    assert "go-secret" not in response.text
+    assert "denied" not in response.text
+    account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
+        "accounts"]["account-1"
+    ]
+    assert "go-secret" not in json.dumps(account)
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_handles_transport_failure(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            self.post_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ReadTimeout("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: FailingClient({}),
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "model_test_timeout"
+    assert "go-secret" not in response.text
+    account = backend.opencode_go.snapshot()["models_state"][GO_MODEL][
+        "accounts"]["account-1"
+    ]
+    assert account["errors_total"] == 1 and account["inflight"] == 0
+    assert "go-secret" not in json.dumps(account)
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_handles_network_failure(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        async def post(self, *args, **kwargs):
+            self.post_timeouts.append(kwargs.get("timeout"))
+            raise httpx.ConnectError("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    failing_client = FailingClient({})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: failing_client,
+    )
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "model_test_failed"
+    assert failing_client.post_timeouts == [20]
+    assert "go-secret" not in response.text
+    assert "go-secret" not in json.dumps(backend.opencode_go.snapshot())
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_model_connectivity_test_requires_enabled_provider(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, fake = await make_app(tmp_path, monkeypatch, {})
+    disabled = await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "set_enabled", "enabled": False},
+    )
+    assert disabled.status_code == 200
+    response = await client.post(
+        "/control/opencode-go/test", json={"model": GO_MODEL},
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "provider_disabled"
+    assert fake.post_calls == []
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_models_requires_a_saved_key(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, fake = await make_app(
+        tmp_path, monkeypatch, {}, key=None,
+    )
+    response = await client.post(
+        "/control/opencode-go/settings", json={"action": "sync_models"},
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "api_key_required"
+    assert fake.get_calls == []
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_models_persists_key_scoped_latest_catalog(
+    tmp_path, monkeypatch,
+) -> None:
+    payload = _sync_payload(("new-chat", "New Chat"))
+    backend, client, fake = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_CATALOG_URL: FakeHTTPResponse(
+            200, payload,
+        )}, key=None,
+    )
+    saved_key = await client.post(
+        "/control/opencode-go/settings",
+        json={"action": "save_key", "api_key": "sync-secret"},
+    )
+    assert saved_key.status_code == 200
+    response = await client.post(
+        "/control/opencode-go/settings", json={"action": "sync_models"},
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert "api_key" not in snapshot and "sync-secret" not in response.text
+    assert snapshot["key_configured"] is True
+    assert [model["id"] for model in snapshot["catalog"]] == [
+        "new-chat", "responses-only",
+    ]
+    assert snapshot["sync"] == {"catalog_count": 2, "removed_models": []}
+    assert fake.get_calls == [(
+        OPENCODE_GO_CATALOG_URL,
+        {"authorization": "Bearer sync-secret"},
+        20,
+    )]
+
+    path = tmp_path / "opencode-go-settings.json"
+    saved = json.loads(path.read_text())
+    assert saved["version"] == 2 and saved["models"] == []
+    assert saved["api_key"] == "sync-secret"
+    assert [entry["id"] for entry in saved["catalog"]] == [
+        "new-chat", "responses-only",
+    ]
+    assert saved["catalog"][0] == {
+        "id": "new-chat", "name": "New Chat", "context": 64000, "output": 32000,
+    }
+    assert path.stat().st_mode & 0o777 == 0o600
+    restarted = OpenCodeGoSettings(str(path))
+    assert [model["id"] for model in restarted.snapshot()["catalog"]] == [
+        "new-chat", "responses-only",
+    ]
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_models_drops_delisted_selected_models(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_CATALOG_URL: FakeHTTPResponse(
+            200, _sync_payload(("new-chat", "New Chat")),
+        )},
+    )
+    await client.post("/control/opencode-go/settings", json={
+        "action": "add_model", "model": "kimi-k3.1-pro",
+    })
+    response = await client.post(
+        "/control/opencode-go/settings", json={"action": "sync_models"},
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["models"] == [] and snapshot["active"] is False
+    assert snapshot["key_configured"] is True
+    assert snapshot["sync"]["removed_models"] == [
+        GO_MODEL, "opencode-go/kimi-k3.1-pro",
+    ]
+    assert backend.opencode_go_settings.models == []
+    assert (await client.get("/v1/models")).json()["data"] == []
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_models_failure_leaves_catalog_and_configuration_unchanged(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_CATALOG_URL: FakeHTTPResponse(
+            503, {"error": {"message": "unavailable"}},
+        )},
+    )
+    path = tmp_path / "opencode-go-settings.json"
+    original = path.read_bytes()
+    before = (await client.get("/control/opencode-go/settings")).json()
+    response = await client.post(
+        "/control/opencode-go/settings", json={"action": "sync_models"},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "catalog_sync_failed"
+    assert path.read_bytes() == original
+    after = (await client.get("/control/opencode-go/settings")).json()
+    assert after["catalog"] == before["catalog"]
+    assert after["models"] == before["models"]
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_activation_failure_restores_settings_and_probes(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_CATALOG_URL: FakeHTTPResponse(
+            200, _sync_payload(("new-chat", "New Chat")),
+        )},
+    )
+    path = tmp_path / "opencode-go-settings.json"
+    original = path.read_bytes()
+    backend._probes[GO_MODEL] = {"status": "healthy", "checked_ts": 123}
+    before = backend.opencode_go_settings.snapshot()
+
+    def fail_activation() -> None:
+        raise RuntimeError("activation failed")
+
+    monkeypatch.setattr(backend.opencode_go, "ensure_models", fail_activation)
+    with pytest.raises(RuntimeError, match="activation failed"):
+        await backend.update_opencode_go_settings({"action": "sync_models"})
+    assert path.read_bytes() == original
+    assert backend.opencode_go_settings.snapshot() == before
+    assert GO_MODEL in backend.routing_metrics()["probes"]
+    await client.aclose()
+    await backend.close()
+
+
+def test_version_one_settings_load_with_the_bundled_catalog(tmp_path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "api_key": "fake-test-key",
+        "enabled": True,
+        "models": ["deepseek-v4.1-flash"],
+    }))
+    settings = OpenCodeGoSettings(str(path))
+    assert settings.models == ["deepseek-v4.1-flash"]
+    assert settings.catalog == OPENCODE_GO_MODEL_CATALOG
+    assert settings.snapshot()["active"] is True
 
 
 def test_settings_corrupt_file_fails_closed(tmp_path) -> None:
@@ -676,6 +1033,9 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
     leaf = backend.opencode_go._leaves[GO_MODEL]
     assert leaf.errors == 1 and leaf.inflight == 0
     assert leaf.last_error == message
+    if not stream:
+        # Business requests inherit the configured client timeout.
+        assert fake.post_timeout_supplied == [False]
     await client.aclose()
     await backend.close()
 
