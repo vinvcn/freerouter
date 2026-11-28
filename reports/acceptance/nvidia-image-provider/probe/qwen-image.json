@@ -1,0 +1,113 @@
+{
+  "name": "qwen-image",
+  "page_url": "https://build.nvidia.com/qwen/qwen-image?snippet_tab=Try",
+  "target_id": "AF293E565602B26DF22DB8560C67AB87",
+  "state": {
+    "url": "https://build.nvidia.com/qwen/qwen-image-edit?snippet_tab=Try",
+    "text": "on and fine-tuned models into AI systems requires additional testing using use-case-specific data to ensure safe and effective deployment. Following the V-model methodology, iterative testing and validation at both unit and system levels are essential to mitigate risks, meet technical and functional requirements, and ensure compliance with safety and ethical standards before deployment.\n\nModel Version(s):\nQwen-Image-Edit\nQwen-Image-Edit-2509\nQwen-Image-Edit-2511\nTraining, Testing, and Evaluation Datasets:\nDataset Overview:\nTotal Size: Undisclosed\nTotal Number of Datasets: 3\nTraining Dataset:\nLink: Undisclosed\nData Modality: [Image, Text]\nImage Training Data Size: Undisclosed\nText Training Data Size: Undisclosed\nData Collection Method by dataset: [Hybrid: Automated, Synthetic]\nLabeling Method by dataset: [Hybrid: Automatic/Sensors, Human]\nProperties:\nQuantity: Undisclosed.\nDescriptions: Datasets used for training included images of nature (55%, e.g., landscapes, objects), Design (27%, e.g., posters, UI), People (13%, e.g., portraits), and Synthetic Data (5%, text rendering-focused).\nSensors: Undisclosed.\nTesting Dataset:\nLink: Undisclosed\nData Collection Method by dataset: Undisclosed\nLabeling Method by dataset: Undisclosed\nProperties: Undisclosed\nEvaluation Dataset:\nLink: Undisclosed\nData Collection Method by dataset: [Automated]\nLabeling Method by dataset: [Hybrid: Automated, Human]\nProperties: Undisclosed.\nKey Considerations:\n\nThis model can generate synthetic images and may produce content that is inaccurate, offensive, or otherwise inappropriate. Users should implement robust safety guardrails — including content filtering, abuse monitoring, and access controls— to reduce the risk of harmful outputs. Users are responsible for ensuring that their use of the model complies with all applicable laws and regulations, and for regularly reviewing and updating their guardrails as risks evolve.\n\nFor more information about the implementation of Cosmos pre and post guardrails to improve model safety, please see the Cosmos-1.0 Guardrail Model.\n\nInference:\n\nEngine: SGLang Diffusion\nTest Hardware: H100\n\nEthical Considerations:\n\nNVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal developer team to ensure these software components meet requirements for the relevant industry and use case and address unforeseen product misuse.\n\nPlease make sure you have proper rights and permissions for all input image and video content; if image or video includes people, personal health information, or intellectual property, the image or video generated will not blur or maintain proportions of image subjects included.\n\nUsers are responsible for model inputs and outputs. Users are responsible for ensuring safe integration of this model, including implementing guardrails as well as other safety mechanisms, prior to deployment.\n\nPlease report security vulnerabilities or NVIDIA AI Concerns here.\n\nGet Help\nGetting started with the NIM\n\nDeploying and integrating the NIM is straightforward thanks to our industry standard APIs. Visit the Visual Generative AI NIM page for release documentation, deployment guides and more.\n\nEnterprise Support\n\nGet access to knowledge base articles and support cases or submit a ticket.\n\nOn this page\n\nDescription\nThird-Party Community Consideration\nLicense/Terms of Use\nDeployment Geography\nUse Case\nRelease Date\nReferences\nModel Architecture\nArchitecture Type\nNetwork Architecture\nNumber of Model Parameters\nInput\nInput Type(s)\nInput Format(s)\nInput Parameters\nOther Properties Related to Input\nOutput\nOutput Type(s)\nOutput Format\nOutput Parameters\nOther Properties Related to Output\nSoftware Integration\nModel Version(s)\nTraining, Testing, and Evaluation Datasets\nDataset Overview\nTraining Dataset\nTesting Dataset\nEvaluation Dataset\nKey Considerations\nInference\nEthical Considerations\nGetting started with the NIM\nEnterprise Support\nTerms of Use\nPrivacy Policy\nYour Privacy Choices\nContact\n\nCopyright © 2026 NVIDIA Corporation",
+    "run": false,
+    "modes": [
+      "Jump to a topic"
+    ],
+    "prompt": [],
+    "inputs": [
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0002",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0003",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0004",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "text",
+        "name": "vendor-search-handler",
+        "accept": "",
+        "placeholder": "Search…"
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      }
+    ],
+    "buttons": [
+      "Dataset Overview",
+      "Training Dataset",
+      "Testing Dataset",
+      "Evaluation Dataset",
+      "Key Considerations",
+      "Inference",
+      "Ethical Considerations",
+      "Getting started with the NIM",
+      "Enterprise Support",
+      "Cookies Details",
+      "Cookies Details",
+      "Cookies Details",
+      "Cookies Details",
+      "Back Button",
+      "Filter Icon",
+      "Clear",
+      "Apply",
+      "Cancel",
+      "Decline All",
+      "Save and Accept"
+    ],
+    "hcaptcha": "undefined",
+    "widget": false,
+    "images": [
+      {
+        "alt": "NVIDIA",
+        "src": "https://build.nvidia.com/_next/image?url=%2Fnvidia-logo.png&w=600&q=75"
+      },
+      {
+        "alt": "",
+        "src": "https://build.nvidia.com/_next/image?url=https%3A%2F%2Fassets.ngc.nvidia.com%2Fproducts%2Fapi-catalo"
+      },
+      {
+        "alt": "Company Logo",
+        "src": "https://cdn.cookielaw.org/logos/10ddf4ca-c072-45d0-b3ac-eead0ed93db0/b73a5c09-1e15-4dc7-8722-f9cb6c5"
+      },
+      {
+        "alt": "Powered by Onetrust",
+        "src": "https://cdn.cookielaw.org/logos/static/powered_by_logo.svg"
+      },
+      {
+        "alt": "",
+        "src": "https://bat.bing.com/action/0?ti=56337120&Ver=2&mid=6ae8b72f-8e3b-40b9-82cd-11de43eea515&bo=1&sid=32"
+      }
+    ],
+    "specs": [],
+    "nebula": null,
+    "rafSource": null
+  }
+}

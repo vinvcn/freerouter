@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 import websocket
 from collections import deque
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -100,6 +101,25 @@ OPENCODE_GO_SETTINGS_PAGE = (
 LIFECYCLE_URL = os.environ.get(
     "NIM_LIFECYCLE_URL", "http://127.0.0.1:8012"
 )
+IMAGE_URL = os.environ.get("NIM_IMAGE_URL", "http://127.0.0.1:21480")
+IMAGE_API_KEY_FILE = os.environ.get(
+    "NIM_IMAGE_API_KEY_FILE",
+    str(Path(__file__).resolve().parents[1] / ".tmp" / "image-api-key"),
+)
+IMAGE_POLL_INTERVAL_S = 2.0
+IMAGE_FILE_PREFIX = "/images/v1/images/files/"
+# Public path -> (fixed loopback upstream path, timeout). No arbitrary proxying.
+IMAGE_GET_ROUTES = {
+    "/images/api/state": ("/api/state", 10),
+    "/images/metrics": ("/metrics", 10),
+    "/images/api/resources": ("/api/resources", 10),
+    "/images/v1/models": ("/v1/models", 10),
+}
+IMAGE_POST_ROUTES = {
+    "/images/v1/images/generations": ("/v1/images/generations", 330),
+    "/images/v1/images/edits": ("/v1/images/edits", 330),
+    "/images/api/models/action": ("/api/models/action", 90),
+}
 
 _lock = threading.Lock()
 # name -> {"config": {...}, "metrics": dict|None, "health": dict|None,
@@ -118,6 +138,14 @@ _nebula_cdp_ports: dict[str, int] = {}
 _nebula_executor = ThreadPoolExecutor(
     max_workers=8, thread_name_prefix="nebula-readonly",
 )
+image_state: dict = {
+    "ok": False,
+    "state": None,
+    "metrics": None,
+    "resources": None,
+    "updated": 0.0,
+    "error": "waiting for first poll",
+}
 router_history: deque = deque(maxlen=RAW_HISTORY_LEN)
 router_minutes: deque = deque(maxlen=MINUTE_HISTORY_LEN)
 _router_cum_valid = False
@@ -1098,6 +1126,30 @@ def control_poll_loop() -> None:
         time.sleep(2)
 
 
+def image_poll_loop() -> None:
+    """Poll only passive Images endpoints; /health can wake frozen Chrome pages."""
+    while True:
+        current = None
+        metrics = None
+        resources = None
+        error = None
+        try:
+            current = _image_json("/api/state", timeout=2)
+            metrics = _image_json("/metrics", timeout=2)
+            resources = _image_json("/api/resources", timeout=2)
+        except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        now = time.time()
+        with _lock:
+            image_state["ok"] = error is None
+            image_state["state"] = current
+            image_state["metrics"] = metrics
+            image_state["resources"] = resources
+            image_state["error"] = error
+            image_state["updated"] = now
+        time.sleep(IMAGE_POLL_INTERVAL_S)
+
+
 # -- discovery ----------------------------------------------------------
 
 def parse_env(path: str) -> dict[str, str]:
@@ -1638,6 +1690,18 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "error": control_state["error"],
             "models": list(control_state["models"]),
         }
+        images = {
+            "ok": image_state["ok"],
+            "error": image_state["error"],
+            "updated": image_state["updated"],
+            "age_s": (
+                round(now - image_state["updated"], 1)
+                if image_state["updated"] else None
+            ),
+            "state": image_state["state"],
+            "metrics": image_state["metrics"],
+            "resources": image_state["resources"],
+        }
         # Pollers use the same lock: take one coherent, shallow history snapshot.
         history = (
             {scope: tuple(rows) for scope, rows in _scope_rows.items()},
@@ -1932,6 +1996,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         "router": routing,
         "control": control,
         "usage_events": usage_event_health(),
+        "images": images,
         # Keep legacy live views bounded; window trends use the compact series.
         "router_history": list(overflow_history)[-HISTORY_LEN:],
         "metrics": global_metrics,
@@ -2301,6 +2366,10 @@ PAGE = """
     </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
+    <span class="nav-section-label">图片 Provider</span>
+    <a class="nav-link" href="/images" title="Playground Images">
+      <span class="nav-icon" aria-hidden="true">I</span><span class="nav-label">Playground Images</span>
+    </a>
     <span class="nav-section-label">Provider 设置</span>
     <a class="nav-link" href="/opencode-go-settings.html" title="OpenCode Go 设置">
       <span class="nav-icon" aria-hidden="true">Go</span><span class="nav-label">OpenCode Go</span>
@@ -2350,6 +2419,13 @@ PAGE = """
     NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
     上游错误原样返回，Provider、账号与节点之间都不自动转移。</p>
   <div id="providers"></div>
+  <section class="provider image-provider" id="section-image-provider" aria-label="图片 Provider">
+    <div class="provider-heading">
+      <div><h2>图片 Provider</h2><p class="sub">独立 Images API；不折算为文本 TPS、缓存命中率或 Tokens</p></div>
+      <div class="provider-actions"><a class="expand" href="/images">进入图片看板</a></div>
+    </div>
+    <div id="images-overview" class="model-card" style="padding:16px 18px;"></div>
+  </section>
   <div class="api" id="connection-guide">
     <h2>如何连接和使用？</h2>
     <p>所有请求都发送到同一个地址：<code>__ROUTER_V1__/chat/completions</code></p>
@@ -2986,6 +3062,51 @@ function renderTopology(data) {
   renderProviderNav(data.providers);
 }
 
+// -- independent Images summary ------------------------------------------
+function renderImages(images) {
+  const root = document.getElementById("images-overview");
+  if (!root) return;
+  if (!images || images.ok === false) {
+    root.innerHTML = `<p class="control-offline" style="padding:0">Images Provider 不可用：${esc(images && images.error || "尚未连接")}</p>`;
+    return;
+  }
+  const current = images.state || {};
+  const metrics = images.metrics || {};
+  const resources = images.resources || {};
+  const models = (current.models || []).filter(model => (model.capabilities || {}).available);
+  const pages = current.pages || [];
+  const pageByModel = new Map(models.map(model => [model.id, pages.filter(page => page.model === model.id)]));
+  const available = models.length;
+  const enabled = pages.filter(page => page.enabled !== false).length;
+  const frozen = pages.filter(page => page.frozen).length;
+  const running = metrics.running_requests ?? metrics.active_requests ?? current.active_requests;
+  const waiting = metrics.waiting_requests ?? 0;
+  const facts = [
+    ["可用模型", `${available}`],
+    ["并行 worker", `${current.parallelism || 1}`],
+    ["启用 / 冻结页面", `${enabled} / ${frozen}`],
+    ["成功 / 总请求", `${fmtInt(metrics.successes_total)} / ${fmtInt(metrics.requests_total)}`],
+    ["生成图片", fmtInt(metrics.images_total)],
+    ["正在生成 / 等待队列", `${fmtInt(running)} / ${fmtInt(waiting)}`],
+    ["平均 / P90 时延", `${metrics.mean_s == null ? "–" : metrics.mean_s + " s"} / ${metrics.p90_s == null ? "–" : metrics.p90_s + " s"}`],
+  ];
+  const modelRows = models.map(model => {
+    const caps = model.capabilities || {};
+    const copies = pageByModel.get(model.id) || [];
+    const pageEnabled = copies.some(page => page.enabled !== false);
+    const pageFrozen = copies.length > 0 && copies.every(page => page.frozen);
+    const status = !pageEnabled ? "已停用" : pageFrozen ? "空闲冻结" : "已启用";
+    return `<div style="padding:10px 0;border-top:1px solid #21262d"><strong>${esc(model.label || model.id)}</strong>
+      <span class="sub"> · ${esc(status)} · 可生成 · 可编辑内置图 ${fmtInt(caps.predefined_images)} 张 · 不可编辑任意图片</span></div>`;
+  }).join("");
+  root.innerHTML = `<p class="sub">${esc(current.node || "独立节点")} · 独立浏览器 worker · 同步 HTTP，真正并行执行</p>
+    <div class="provider-summary" style="margin:12px 0 16px">${facts.map(([label, value]) =>
+      `<span>${label}<strong>${value}</strong></span>`).join("")}</div>
+    ${modelRows}
+    <p class="sub" style="margin-top:12px">CPU ${resources.cpu_percent ?? "–"}% · PSS ${resources.pss_mb ?? "–"} MiB · USS ${resources.uss_mb ?? "–"} MiB · RSS ${resources.rss_mb ?? "–"} MiB · ${fmtInt(resources.processes)} 个进程</p>
+    <p class="sub">${resources.peak_scope ? "组件峰值之和（非同一时刻）" : "峰值（自进程启动）"}：PSS ${resources.peak_pss_mb ?? "–"} MiB · USS ${resources.peak_uss_mb ?? "–"} MiB · RSS ${resources.peak_rss_mb ?? "–"} MiB${resources.complete === false ? " · 数据不完整：部分 worker 资源不可用" : ""}。PSS 分摊共享页；RSS 包含共享页重复计数。</p>`;
+}
+
 // -- lifecycle controls ---------------------------------------------------
 const CONTROL_PHASES = {
   disabled: "已停用", preparing: "准备中", ready: "4/4 可用",
@@ -3511,6 +3632,7 @@ function update(data) {
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
   renderTopology(data);
+  renderImages(data.images || {});
   renderControl(data.control || {});
   for (const p of data.providers || []) {
     fillProviderSummary(p);
@@ -4083,6 +4205,202 @@ def opencode_go_settings_action(
         }
 
 
+def images_page() -> str:
+    """Embed the standalone console without changing its direct-port behavior."""
+    from nim_openai.image_dashboard import DASHBOARD_HTML
+
+    return (
+        DASHBOARD_HTML
+        .replace("__IMAGE_API_PREFIX__", "/images")
+        .replace("__IMAGE_EMBEDDED__", "true")
+    )
+
+
+def _image_api_key() -> str:
+    key = os.environ.get("NIM_IMAGE_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        key = Path(IMAGE_API_KEY_FILE).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError("local image API key is unavailable") from exc
+    if not key:
+        raise RuntimeError("local image API key is unavailable")
+    return key
+
+
+def _image_json(upstream_path: str, timeout: float) -> dict:
+    status, content_type, body = _image_upstream(
+        upstream_path, timeout=timeout,
+    )
+    if status != 200:
+        raise RuntimeError(f"Images provider HTTP {status}")
+    try:
+        result = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Images provider returned invalid JSON") from exc
+    if not isinstance(result, dict):
+        raise ValueError("Images provider returned a non-object response")
+    return result
+
+
+def _rewrite_image_urls(result: dict) -> dict:
+    """Keep generated URLs on the authenticated dashboard origin."""
+    for collection in ("images", "data"):
+        items = result.get(collection)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            if not isinstance(url, str):
+                continue
+            parsed = urllib.parse.urlsplit(url)
+            if (
+                not parsed.scheme and not parsed.netloc
+                and parsed.path.startswith("/v1/images/files/")
+            ):
+                suffix = (
+                    f"?{parsed.query}" if parsed.query else ""
+                ) + (f"#{parsed.fragment}" if parsed.fragment else "")
+                item["url"] = "/images" + parsed.path + suffix
+    return result
+
+
+class _ImageNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_IMAGE_OPENER = urllib.request.build_opener(_ImageNoRedirect)
+
+
+def _image_unavailable() -> tuple[int, str, bytes]:
+    return 503, "application/json", json.dumps({
+        "error": {
+            "message": "Images provider unavailable",
+            "type": "server_error",
+            "code": "images_unavailable",
+        },
+    }).encode("utf-8")
+
+
+def _image_upstream(
+    upstream_path: str, *, timeout: float, payload: dict | None = None,
+) -> tuple[int, str, bytes]:
+    """Forward to one fixed Images path, never forwarding browser credentials."""
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {"Authorization": f"Bearer {_image_api_key()}"}
+    if data is not None:
+        headers["content-type"] = "application/json"
+    request = urllib.request.Request(
+        IMAGE_URL + upstream_path,
+        data=data,
+        headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with _IMAGE_OPENER.open(request, timeout=timeout) as response:
+            return (
+                response.status,
+                response.headers.get("content-type", "application/octet-stream"),
+                response.read(),
+            )
+    except urllib.error.HTTPError as exc:
+        # A redirect is returned as-is but never followed with our bearer.
+        try:
+            error_body = exc.read()
+        except (HTTPException, OSError):
+            return _image_unavailable()
+        return (
+            exc.code,
+            exc.headers.get("content-type", "application/octet-stream"),
+            error_body,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, HTTPException):
+        return _image_unavailable()
+
+
+def image_get_action(path: str) -> tuple[int, str, bytes]:
+    if path.startswith(IMAGE_FILE_PREFIX):
+        name = urllib.parse.unquote(path[len(IMAGE_FILE_PREFIX):])
+        if (
+            not name or not name.isascii()
+            or not all(char.isalnum() or char in "._-" for char in name)
+            or name != Path(name).name
+            or Path(name).suffix not in {".jpg", ".png"}
+        ):
+            body = json.dumps({
+                "error": {"message": "image file not found", "code": "file_not_found"},
+            }).encode("utf-8")
+            return 404, "application/json", body
+        return _image_upstream(f"/v1/images/files/{name}", timeout=20)
+    route = IMAGE_GET_ROUTES.get(path)
+    if route is None:
+        body = json.dumps({"error": {"message": "not found"}}).encode("utf-8")
+        return 404, "application/json", body
+    upstream_path, timeout = route
+    return _image_upstream(upstream_path, timeout=timeout)
+
+
+def image_post_action(path: str, payload: dict) -> tuple[int, str, bytes]:
+    route = IMAGE_POST_ROUTES.get(path)
+    if route is None:
+        body = json.dumps({"error": {"message": "not found"}}).encode("utf-8")
+        return 404, "application/json", body
+    upstream_path, timeout = route
+    status, content_type, body = _image_upstream(
+        upstream_path, timeout=timeout, payload=payload,
+    )
+    if content_type.split(";", 1)[0].strip().lower() == "application/json":
+        try:
+            result = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+        else:
+            if isinstance(result, dict):
+                body = json.dumps(_rewrite_image_urls(result)).encode("utf-8")
+    return status, content_type, body
+
+
+def _same_origin_post(headers) -> tuple[int, dict] | None:
+    def forbidden():
+        return 403, {
+            "error": {
+                "message": "cross-site dashboard requests are not allowed",
+                "type": "invalid_request_error",
+                "code": "cross_site_forbidden",
+            },
+        }
+
+    fetch_site = headers.get("sec-fetch-site", "").lower()
+    host = headers.get("host", "").lower()
+    parsed_host = urllib.parse.urlsplit("//" + host)
+    try:
+        parsed_host.port
+    except ValueError:
+        return forbidden()
+    valid_host = (
+        parsed_host.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed_host.username is None and parsed_host.password is None
+        and not parsed_host.path and not parsed_host.query
+        and not parsed_host.fragment
+    )
+    if fetch_site in {"cross-site", "same-site"} or not valid_host:
+        return forbidden()
+    origin = headers.get("origin")
+    if origin:
+        parsed = urllib.parse.urlsplit(origin)
+        if (
+            parsed.scheme != "http" or parsed.netloc.lower() != host
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment
+        ):
+            return forbidden()
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
         split = urllib.parse.urlsplit(self.path)
@@ -4111,7 +4429,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         status = 200
-        if path == "/api/opencode-go/settings":
+        if path == "/images":
+            body = images_page().encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path.startswith("/images/"):
+            try:
+                status, ctype, body = image_get_action(path)
+            except RuntimeError:
+                status, ctype, body = 503, "application/json", json.dumps({
+                    "error": {
+                        "message": "Images provider unavailable",
+                        "type": "server_error",
+                        "code": "images_unavailable",
+                    },
+                }).encode("utf-8")
+        elif path == "/api/opencode-go/settings":
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
@@ -4182,8 +4514,20 @@ class Handler(BaseHTTPRequestHandler):
             "/api/control/models",
             "/api/opencode-go/settings",
             "/api/opencode-go/test",
+            *IMAGE_POST_ROUTES,
         }:
             self.send_error(404)
+            return
+        rejected = _same_origin_post(self.headers)
+        if rejected is not None:
+            status, result = rejected
+            body = json.dumps(result).encode("utf-8")
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
         try:
             length = int(self.headers.get("content-length", "0"))
@@ -4205,6 +4549,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 status = 400
             else:
+                if path.startswith("/images/"):
+                    try:
+                        status, ctype, body = image_post_action(path, payload)
+                    except RuntimeError:
+                        status, ctype, body = 503, "application/json", json.dumps({
+                            "error": {
+                                "message": "Images provider unavailable",
+                                "type": "server_error",
+                                "code": "images_unavailable",
+                            },
+                        }).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("content-type", ctype)
+                    self.send_header("content-length", str(len(body)))
+                    self.send_header("cache-control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if path == "/api/opencode-go/settings":
                     status, result = opencode_go_settings_action(payload)
                 elif path == "/api/opencode-go/test":
@@ -4237,6 +4599,7 @@ def main() -> None:
     threading.Thread(target=router_poll_loop, daemon=True).start()
     threading.Thread(target=control_poll_loop, daemon=True).start()
     threading.Thread(target=nebula_poll_loop, daemon=True).start()
+    threading.Thread(target=image_poll_loop, daemon=True).start()
     print(
         f"nim dashboard: http://127.0.0.1:{PORT} "
         f"(scanning {INSTANCES_DIR})",

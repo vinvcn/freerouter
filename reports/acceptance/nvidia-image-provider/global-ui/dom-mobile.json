@@ -1,0 +1,93 @@
+{
+  "width": 390,
+  "height": 844,
+  "scrollWidth": 375,
+  "scrollHeight": 3399,
+  "ids": [
+    "model-flux3",
+    "model-flux2"
+  ],
+  "status": "完成",
+  "preview": true,
+  "image": {
+    "complete": true,
+    "naturalWidth": 1024,
+    "rect": {
+      "x": 32,
+      "y": 2654.609375,
+      "width": 311,
+      "height": 311,
+      "top": 2654.609375,
+      "right": 343,
+      "bottom": 2965.609375,
+      "left": 32
+    }
+  },
+  "meta": {
+    "clientWidth": 311,
+    "scrollWidth": 311
+  },
+  "runRect": {
+    "x": 32,
+    "y": 2473.046875,
+    "width": 311,
+    "height": 40.390625,
+    "top": 2473.046875,
+    "right": 343,
+    "bottom": 2513.4375,
+    "left": 32
+  },
+  "navOpen": false,
+  "panels": [
+    {
+      "x": 16,
+      "y": 565.28125,
+      "width": 343,
+      "height": 589.703125,
+      "top": 565.28125,
+      "right": 359,
+      "bottom": 1154.984375,
+      "left": 16
+    },
+    {
+      "x": 16,
+      "y": 1170.984375,
+      "width": 343,
+      "height": 584.15625,
+      "top": 1170.984375,
+      "right": 359,
+      "bottom": 1755.140625,
+      "left": 16
+    },
+    {
+      "x": 16,
+      "y": 1771.140625,
+      "width": 343,
+      "height": 243.15625,
+      "top": 1771.140625,
+      "right": 359,
+      "bottom": 2014.296875,
+      "left": 16
+    },
+    {
+      "x": 16,
+      "y": 2030.296875,
+      "width": 343,
+      "height": 1031.265625,
+      "top": 2030.296875,
+      "right": 359,
+      "bottom": 3061.5625,
+      "left": 16
+    },
+    {
+      "x": 16,
+      "y": 3077.5625,
+      "width": 343,
+      "height": 229.109375,
+      "top": 3077.5625,
+      "right": 359,
+      "bottom": 3306.671875,
+      "left": 16
+    }
+  ]
+}

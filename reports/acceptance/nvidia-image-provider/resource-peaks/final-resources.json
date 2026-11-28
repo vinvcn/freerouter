@@ -1,0 +1,78 @@
+{
+  "ts": 1795862659.064072,
+  "cpu_percent": 12.49,
+  "rss_mb": 4469.25,
+  "pss_mb": 1001.31,
+  "uss_mb": 824.04,
+  "processes": 36,
+  "peak_pss_mb": 1336.6,
+  "peak_uss_mb": 1087.7,
+  "peak_rss_mb": 4827.4,
+  "peak_scope": "sum of per-component lifetime peaks; these maxima are not necessarily simultaneous",
+  "complete": true,
+  "errors": {},
+  "scope": "PSS (shared pages apportioned), USS (private), and RSS for the frontend + each worker and its owned Chrome tree(s)",
+  "frontend": {
+    "rss_mb": 55.74,
+    "pss_mb": 40.47,
+    "uss_mb": 39.52,
+    "processes": 1,
+    "cpu_percent": 5.22,
+    "peak_rss_mb": 55.7,
+    "peak_pss_mb": 40.5,
+    "peak_uss_mb": 39.5
+  },
+  "workers": [
+    {
+      "id": "worker-1",
+      "provider": {
+        "rss_mb": 48.29,
+        "pss_mb": 33.19,
+        "uss_mb": 32.3,
+        "processes": 1,
+        "cpu_percent": 3.39,
+        "peak_rss_mb": 48.3,
+        "peak_pss_mb": 33.2,
+        "peak_uss_mb": 32.3
+      },
+      "chrome": {
+        "rss_mb": 2279.45,
+        "pss_mb": 476.7,
+        "uss_mb": 386.11,
+        "processes": 17,
+        "cpu_percent": 0.0
+      },
+      "peaks": {
+        "pss_mb": 707.8,
+        "uss_mb": 582.5,
+        "rss_mb": 2561.2
+      }
+    },
+    {
+      "id": "worker-2",
+      "provider": {
+        "rss_mb": 48.39,
+        "pss_mb": 33.27,
+        "uss_mb": 32.38,
+        "processes": 1,
+        "cpu_percent": 3.88,
+        "peak_rss_mb": 48.4,
+        "peak_pss_mb": 33.3,
+        "peak_uss_mb": 32.4
+      },
+      "chrome": {
+        "rss_mb": 2037.38,
+        "pss_mb": 417.68,
+        "uss_mb": 333.73,
+        "processes": 16,
+        "cpu_percent": 0.0
+      },
+      "peaks": {
+        "pss_mb": 588.3,
+        "uss_mb": 465.7,
+        "rss_mb": 2210.5
+      }
+    }
+  ],
+  "history": []
+}

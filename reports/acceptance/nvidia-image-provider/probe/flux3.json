@@ -1,0 +1,179 @@
+{
+  "name": "flux3",
+  "page_url": "https://build.nvidia.com/black-forest-labs/flux-3-image-klein?snippet_tab=Try",
+  "target_id": "A46ED4EA063CFD26FC1009AA0848DECD",
+  "state": {
+    "url": "https://build.nvidia.com/black-forest-labs/flux-3-image-klein?snippet_tab=Try",
+    "text": "Skip to main content\nExplore\nModels\nSkills\nBlueprints\nPlaybooks\nGPUs\nDocs\nSearch\nCtrl+K\n?\nLogin\nblack forest labs\nflux-3-image-klein\nDownloadable\n\nFLUX 3 Image Klein is a state-of-the-art open-weight image generation and editing model\n\nimage editing\nimage generation\ntext-to-image\nGet API Key\nExperience\nModel Card\nAPI Reference\nDeploy\nAccelerated by DGX Cloud\nAI models generate responses and outputs based on complex algorithms and machine learning techniques, and those responses or outputs may be inaccurate, harmful, biased or indecent. By testing this model, you assume the risk of any harm caused by any response or output of the model. Please do not upload any confidential information or personal data unless expressly permitted. Your use is logged for security purposes.\nInput\nTry\nShell\nNode\nPython\nView Examples\nMode\nImage Generation\nPrompt\nEnter a prompt to receive an AI-generated image.\nView Parameters\n\nGOVERNING TERMS: This trial service is governed by the NVIDIA API Trial Terms of Service. The flux-3-image-klein-base model is available at https://huggingface.co/black-forest-labs/flux-3-image-klein-base. Use of the NVIDIA Cosmos-1.0 Guardrail is governed by the NVIDIA Open Model License Agreement. ADDITIONAL INFORMATION: Apache 2.0 licanse.\n\nReset\nRun\n25 / 25 requests remaining\nOutput\nTerms of Use\nPrivacy Policy\nYour Privacy Choices\nContact\n\nCopyright © 2026 NVIDIA Corporation",
+    "run": true,
+    "modes": [
+      "Image Generation"
+    ],
+    "prompt": [
+      "A candid photograph from the wings of a theater, looking out at ballet dancers performing Swan Lake. Dark, blurred onlookers fill the foreground; on stage, ballerinas in white tutus are caught mid-motion under a strong central spotlight. Deep blacks, shadowy purples, and stark white. Grainy mid-20th-century color film, shallow depth of field.",
+      "",
+      ""
+    ],
+    "inputs": [
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "radio",
+        "name": "Ratio",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "range",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "text",
+        "name": "",
+        "accept": "",
+        "placeholder": "50"
+      },
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0002",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0003",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "ot-group-id-C0004",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "text",
+        "name": "vendor-search-handler",
+        "accept": "",
+        "placeholder": "Search…"
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      },
+      {
+        "type": "checkbox",
+        "name": "",
+        "accept": "",
+        "placeholder": ""
+      }
+    ],
+    "buttons": [
+      "Shell",
+      "Node",
+      "Python",
+      "View Examples",
+      "Image Generation",
+      "Image Generation",
+      "Image Editing",
+      "Reset",
+      "Run",
+      "Cookies Details",
+      "Cookies Details",
+      "Cookies Details",
+      "Cookies Details",
+      "Back Button",
+      "Filter Icon",
+      "Clear",
+      "Apply",
+      "Cancel",
+      "Decline All",
+      "Save and Accept"
+    ],
+    "hcaptcha": "object",
+    "widget": true,
+    "images": [
+      {
+        "alt": "NVIDIA",
+        "src": "https://build.nvidia.com/_next/image?url=%2Fnvidia-logo.png&w=600&q=75"
+      },
+      {
+        "alt": "",
+        "src": "https://build.nvidia.com/_next/image?url=https%3A%2F%2Fassets.ngc.nvidia.com%2Fproducts%2Fapi-catalo"
+      },
+      {
+        "alt": "Output Image",
+        "src": "https://build.nvidia.com/_next/image?url=https%3A%2F%2Fassets.ngc.nvidia.com%2Fproducts%2Fapi-catalo"
+      },
+      {
+        "alt": "Company Logo",
+        "src": "https://cdn.cookielaw.org/logos/10ddf4ca-c072-45d0-b3ac-eead0ed93db0/b73a5c09-1e15-4dc7-8722-f9cb6c5"
+      },
+      {
+        "alt": "Powered by Onetrust",
+        "src": "https://cdn.cookielaw.org/logos/static/powered_by_logo.svg"
+      },
+      {
+        "alt": "",
+        "src": "https://bat.bing.com/action/0?ti=56337120&Ver=2&mid=80efbd90-5ab5-4665-b5be-2a0fcbfc12e9&bo=1&sid=32"
+      }
+    ],
+    "specs": [
+      "https://api.ngc.nvidia.com/v2/endpoints/qc69jvmznzxy/flux-3-image-klein/spec?",
+      "https://buildapi.ngc.nvidia.com/v2/build/endpoints/qc69jvmznzxy/flux-3-image-klein/partner-endpoints",
+      "https://api.ngc.nvidia.com/v2/endpoints/qc69jvmznzxy/flux-3-image-klein/spec?"
+    ],
+    "nebula": null,
+    "rafSource": null
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "scope": "provider + owned Chrome process tree; dashboard polling stopped during measurement",
+  "samples": [
+    {
+      "phase": "idle_active_nebula_paused",
+      "elapsed_s": 30.023,
+      "cpu_seconds": 0.38,
+      "one_core_percent": 1.266,
+      "processes": 23,
+      "rss_mb": 3481.2
+    },
+    {
+      "phase": "idle_frozen",
+      "elapsed_s": 30.014,
+      "cpu_seconds": 0.26,
+      "one_core_percent": 0.866,
+      "processes": 23,
+      "rss_mb": 3480.2
+    }
+  ]
+}

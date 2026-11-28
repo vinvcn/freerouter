@@ -1,0 +1,27 @@
+{
+  "http_status": 200,
+  "elapsed_s": 4.751,
+  "response": {
+    "created": 1795648601,
+    "model": "playground-image/black-forest-labs/flux-3-image-klein",
+    "data": [
+      {
+        "url": "/v1/images/files/20261126-071641-da4435fc32.jpg"
+      }
+    ],
+    "images": [
+      {
+        "id": "20261126-071641-da4435fc32",
+        "url": "/v1/images/files/20261126-071641-da4435fc32.jpg",
+        "path": "/home/pc/projects/intercept_nvidia_nim_web/.worktree/nvidia-image-provider/.tmp/output/20261126-071641-da4435fc32.jpg",
+        "bytes": 115370,
+        "sha256": "e8d7d4a72824658beb521c185146b2adfcb1e264e01dd848103f8fff998f37dc",
+        "width": 1024,
+        "height": 1024,
+        "finish_reason": "SUCCESS",
+        "seed": null,
+        "mime": "image/jpeg"
+      }
+    ]
+  }
+}

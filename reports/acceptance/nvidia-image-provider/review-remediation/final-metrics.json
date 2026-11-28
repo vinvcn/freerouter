@@ -1,0 +1,648 @@
+{
+  "metrics": {
+    "21480": {
+      "ok": true,
+      "uptime_s": 1141.5,
+      "requests_total": 23,
+      "successes_total": 19,
+      "errors_total": 4,
+      "active_requests": 0,
+      "running_requests": 0,
+      "waiting_requests": 0,
+      "queued_total": 8,
+      "client_timeouts_total": 0,
+      "images_total": 19,
+      "last_error": "could not mint hCaptcha: -32000: Inspected target navigated or closed",
+      "samples": 18,
+      "mean_s": 10.809,
+      "p90_s": 14.711,
+      "max_s": 23.636,
+      "success_rate": 0.8261,
+      "models": {
+        "playground-image/black-forest-labs/flux-3-image-klein": {
+          "requests": 9,
+          "successes": 8,
+          "errors": 1,
+          "images": 8,
+          "samples": 8,
+          "mean_s": 11.648,
+          "p90_s": 14.326,
+          "max_s": 23.636,
+          "history": [
+            {
+              "ts": 1795753521.5412827,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 14.326,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753517.7386444,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 10.524,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795711855.7912261,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 8.558,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710184.5714257,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 23.636,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710173.877407,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 12.942,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709148.9158375,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 10.25,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709138.699736,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 0.035,
+              "ok": false,
+              "error": "could not mint hCaptcha: Uncaught (in promise)"
+            },
+            {
+              "ts": 1795686795.0813696,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 6.234,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795686784.1272461,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 6.712,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795652389.65896,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 4.816,
+              "ok": true,
+              "error": null
+            }
+          ]
+        },
+        "playground-image/qwen/qwen-image": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/qwen/qwen-image-edit": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/black-forest-labs/flux.2-klein-4b": {
+          "requests": 13,
+          "successes": 10,
+          "errors": 3,
+          "images": 10,
+          "samples": 10,
+          "mean_s": 10.138,
+          "p90_s": 14.711,
+          "max_s": 17.778,
+          "history": [
+            {
+              "ts": 1795753518.181656,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 10.967,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753511.9270554,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 4.713,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753178.684419,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 14.711,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795712787.2739773,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 7.104,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710171.8378732,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 10.902,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710167.0098684,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 6.075,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709156.444404,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 17.778,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709140.1352391,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 1.471,
+              "ok": false,
+              "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+            },
+            {
+              "ts": 1795686798.8760812,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 10.028,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795686788.8450992,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 11.43,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795665409.4876914,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 7.676,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795663548.1233056,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 0.297,
+              "ok": false,
+              "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+            },
+            {
+              "ts": 1795661796.2442868,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 0.491,
+              "ok": false,
+              "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+            }
+          ]
+        }
+      }
+    },
+    "21484": {
+      "ok": true,
+      "uptime_s": 1152.8,
+      "requests_total": 10,
+      "successes_total": 9,
+      "errors_total": 1,
+      "active_requests": 0,
+      "running_requests": 0,
+      "waiting_requests": 0,
+      "queued_total": 0,
+      "client_timeouts_total": 0,
+      "images_total": 9,
+      "last_error": "could not mint hCaptcha: -32000: Inspected target navigated or closed",
+      "samples": 9,
+      "mean_s": 9.025,
+      "p90_s": 14.71,
+      "max_s": 16.301,
+      "success_rate": 0.9,
+      "models": {
+        "playground-image/black-forest-labs/flux-3-image-klein": {
+          "requests": 2,
+          "successes": 2,
+          "errors": 0,
+          "images": 2,
+          "samples": 2,
+          "mean_s": 10.637,
+          "p90_s": 8.556,
+          "max_s": 12.718,
+          "history": [
+            {
+              "ts": 1795711855.7900386,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 8.556,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710184.5703857,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 12.718,
+              "ok": true,
+              "error": null
+            }
+          ]
+        },
+        "playground-image/qwen/qwen-image": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/qwen/qwen-image-edit": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/black-forest-labs/flux.2-klein-4b": {
+          "requests": 8,
+          "successes": 7,
+          "errors": 1,
+          "images": 7,
+          "samples": 7,
+          "mean_s": 8.564,
+          "p90_s": 14.71,
+          "max_s": 16.301,
+          "history": [
+            {
+              "ts": 1795753518.1802742,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 6.233,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753511.9259577,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 4.709,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753178.6834388,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 14.71,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795712787.2725627,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 7.101,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710171.8363466,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 4.824,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710167.008578,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 6.073,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709156.443525,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 16.301,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709140.1340082,
+              "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+              "duration_s": 1.468,
+              "ok": false,
+              "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+            }
+          ]
+        }
+      }
+    },
+    "21485": {
+      "ok": true,
+      "uptime_s": 1141.7,
+      "requests_total": 5,
+      "successes_total": 4,
+      "errors_total": 1,
+      "active_requests": 0,
+      "running_requests": 0,
+      "waiting_requests": 0,
+      "queued_total": 0,
+      "client_timeouts_total": 0,
+      "images_total": 4,
+      "last_error": "could not mint hCaptcha: Uncaught (in promise)",
+      "samples": 4,
+      "mean_s": 9.358,
+      "p90_s": 10.521,
+      "max_s": 12.909,
+      "success_rate": 0.8,
+      "models": {
+        "playground-image/black-forest-labs/flux-3-image-klein": {
+          "requests": 5,
+          "successes": 4,
+          "errors": 1,
+          "images": 4,
+          "samples": 4,
+          "mean_s": 9.358,
+          "p90_s": 10.521,
+          "max_s": 12.909,
+          "history": [
+            {
+              "ts": 1795753521.5402112,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 3.794,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795753517.737633,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 10.521,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795710173.8473685,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 12.909,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709148.9146736,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 10.207,
+              "ok": true,
+              "error": null
+            },
+            {
+              "ts": 1795709138.6982315,
+              "model": "playground-image/black-forest-labs/flux-3-image-klein",
+              "duration_s": 0.032,
+              "ok": false,
+              "error": "could not mint hCaptcha: Uncaught (in promise)"
+            }
+          ]
+        },
+        "playground-image/qwen/qwen-image": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/qwen/qwen-image-edit": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        },
+        "playground-image/black-forest-labs/flux.2-klein-4b": {
+          "requests": 0,
+          "successes": 0,
+          "errors": 0,
+          "images": 0,
+          "samples": 0,
+          "mean_s": null,
+          "p90_s": null,
+          "max_s": null,
+          "history": []
+        }
+      }
+    }
+  },
+  "health_status": 200,
+  "health": {
+    "ok": true,
+    "backend": "playground-image",
+    "node": "Hongkong-02",
+    "proxy": "http://127.0.0.1:21482",
+    "models": [
+      {
+        "model": "playground-image/black-forest-labs/flux-3-image-klein",
+        "target_id": "9EFC79973AF53F9099BCDFCA01823888",
+        "context_id": "11DDA62E939B571A38ED1BE9E07335F3",
+        "enabled": true,
+        "frozen": true,
+        "idle_s": 102.8,
+        "last_error": null,
+        "ready": true,
+        "upload": false,
+        "quota": "25 / 25 requests remaining",
+        "nebula": {
+          "installed": true,
+          "paused": true,
+          "chunkSource": "chunks/2byb0u2k1gvgd.js",
+          "chunkSources": [
+            "chunks/2byb0u2k1gvgd.js",
+            "chunks/2pu-5ges11duc.js"
+          ],
+          "requests": 0,
+          "callbacks": 0,
+          "cancels": 0,
+          "nebulaRequests": 0,
+          "nebulaCallbacks": 0,
+          "nebulaCancels": 0,
+          "legacyNebulaRequests": 0,
+          "legacyNebulaCallbacks": 0,
+          "otherRequests": 0,
+          "otherCallbacks": 0,
+          "otherCancels": 0,
+          "pauses": 1,
+          "resumes": 0,
+          "pauseCancels": 0,
+          "resumeSchedules": 0,
+          "pausedRequests": 0,
+          "pendingNebula": 0,
+          "pendingNativeNebula": 0,
+          "nebulaNodes": 0,
+          "canvases": 0
+        }
+      },
+      {
+        "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+        "target_id": "B42D1115584985C7F026F714ADD0DEB0",
+        "context_id": "183B8A1791CB96243659BF5DBE5A43C7",
+        "enabled": true,
+        "frozen": true,
+        "idle_s": 110.4,
+        "last_error": null,
+        "ready": true,
+        "upload": false,
+        "quota": "25 / 25 requests remaining",
+        "nebula": {
+          "installed": true,
+          "paused": true,
+          "chunkSource": "chunks/2byb0u2k1gvgd.js",
+          "chunkSources": [
+            "chunks/2byb0u2k1gvgd.js",
+            "chunks/2pu-5ges11duc.js"
+          ],
+          "requests": 0,
+          "callbacks": 0,
+          "cancels": 0,
+          "nebulaRequests": 0,
+          "nebulaCallbacks": 0,
+          "nebulaCancels": 0,
+          "legacyNebulaRequests": 0,
+          "legacyNebulaCallbacks": 0,
+          "otherRequests": 0,
+          "otherCallbacks": 0,
+          "otherCancels": 0,
+          "pauses": 1,
+          "resumes": 0,
+          "pauseCancels": 0,
+          "resumeSchedules": 0,
+          "pausedRequests": 0,
+          "pendingNebula": 0,
+          "pendingNativeNebula": 0,
+          "nebulaNodes": 0,
+          "canvases": 0
+        }
+      },
+      {
+        "model": "playground-image/black-forest-labs/flux-3-image-klein",
+        "target_id": "659929DD57436C4409BEA750FD046489",
+        "context_id": "443B2FF796099E6204AA283C23E19FAA",
+        "enabled": true,
+        "frozen": true,
+        "idle_s": 105.8,
+        "last_error": null,
+        "ready": true,
+        "upload": false,
+        "quota": "25 / 25 requests remaining",
+        "nebula": {
+          "installed": true,
+          "paused": true,
+          "chunkSource": "chunks/2byb0u2k1gvgd.js",
+          "chunkSources": [
+            "chunks/2byb0u2k1gvgd.js",
+            "chunks/2pu-5ges11duc.js"
+          ],
+          "requests": 0,
+          "callbacks": 0,
+          "cancels": 0,
+          "nebulaRequests": 0,
+          "nebulaCallbacks": 0,
+          "nebulaCancels": 0,
+          "legacyNebulaRequests": 0,
+          "legacyNebulaCallbacks": 0,
+          "otherRequests": 0,
+          "otherCallbacks": 0,
+          "otherCancels": 0,
+          "pauses": 1,
+          "resumes": 0,
+          "pauseCancels": 0,
+          "resumeSchedules": 0,
+          "pausedRequests": 0,
+          "pendingNebula": 0,
+          "pendingNativeNebula": 0,
+          "nebulaNodes": 0,
+          "canvases": 0
+        }
+      },
+      {
+        "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+        "target_id": "0FEF4D30903330A24A68D8B8CFB1BFE4",
+        "context_id": "A743D8055BDE4BFFB7C27DE75BD46488",
+        "enabled": true,
+        "frozen": true,
+        "idle_s": 103.7,
+        "last_error": null,
+        "ready": true,
+        "upload": false,
+        "quota": "25 / 25 requests remaining",
+        "nebula": {
+          "installed": true,
+          "paused": true,
+          "chunkSource": "chunks/2byb0u2k1gvgd.js",
+          "chunkSources": [
+            "chunks/2byb0u2k1gvgd.js",
+            "chunks/2pu-5ges11duc.js"
+          ],
+          "requests": 0,
+          "callbacks": 0,
+          "cancels": 0,
+          "nebulaRequests": 0,
+          "nebulaCallbacks": 0,
+          "nebulaCancels": 0,
+          "legacyNebulaRequests": 0,
+          "legacyNebulaCallbacks": 0,
+          "otherRequests": 0,
+          "otherCallbacks": 0,
+          "otherCancels": 0,
+          "pauses": 1,
+          "resumes": 0,
+          "pauseCancels": 0,
+          "resumeSchedules": 0,
+          "pausedRequests": 0,
+          "pendingNebula": 0,
+          "pendingNativeNebula": 0,
+          "nebulaNodes": 0,
+          "canvases": 0
+        }
+      }
+    ],
+    "active_requests": 0,
+    "running_requests": 0,
+    "waiting_requests": 0,
+    "parallelism": 2,
+    "idle_freeze_after_s": 120.0
+  }
+}

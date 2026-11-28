@@ -2089,3 +2089,337 @@ def test_overview_page_javascript_parses(dash, tmp_path) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+# -- independent Images provider ------------------------------------------
+
+
+class FakeImageResponse:
+    def __init__(self, body, *, status=200, content_type="application/json"):
+        self.body = body
+        self.status = status
+        self.headers = {"content-type": content_type}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def fake_image_opener(monkeypatch, dash, responses):
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append((request, timeout))
+            response = responses[request.full_url]
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    monkeypatch.setattr(dash, "_IMAGE_OPENER", Opener())
+    return calls
+
+
+def test_image_poll_uses_only_passive_cached_endpoints(dash, monkeypatch) -> None:
+    state = {"provider": "playground-image", "models": [], "pages": [], "workers": []}
+    metrics = {"requests_total": 2, "successes_total": 2}
+    resources = {"cpu_percent": 0.5, "rss_mb": 100}
+    responses = {
+        dash.IMAGE_URL + path: FakeImageResponse(json.dumps(payload).encode())
+        for path, payload in (
+            ("/api/state", state), ("/metrics", metrics),
+            ("/api/resources", resources),
+        )
+    }
+    calls = fake_image_opener(monkeypatch, dash, responses)
+    monkeypatch.setenv("NIM_IMAGE_API_KEY", "secret-image-key")
+    monkeypatch.setattr(dash.time, "sleep", lambda seconds: (_ for _ in ()).throw(
+        KeyboardInterrupt(seconds),
+    ))
+    with pytest.raises(KeyboardInterrupt):
+        dash.image_poll_loop()
+
+    assert [request.full_url for request, _ in calls] == [
+        dash.IMAGE_URL + "/api/state",
+        dash.IMAGE_URL + "/metrics",
+        dash.IMAGE_URL + "/api/resources",
+    ]
+    assert all(request.headers["Authorization"] == "Bearer secret-image-key"
+               for request, _ in calls)
+    assert all(request.method == "GET" for request, _ in calls)
+    assert dash.image_state["ok"] is True
+    assert dash.image_state["state"] == state
+    assert dash.image_state["metrics"] == metrics
+    stats = dash.api_stats()
+    assert stats["images"]["state"] == state
+    assert stats["images"]["metrics"] == metrics
+    assert [provider["id"] for provider in stats["providers"]] == ["playground"]
+    assert "secret-image-key" not in json.dumps(stats)
+
+
+def test_image_api_key_file_fallback_and_missing_key_is_sanitized(dash, monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("NIM_IMAGE_API_KEY", raising=False)
+    key_file = tmp_path / "image-api-key"
+    key_file.write_text("file-image-key\n", encoding="utf-8")
+    monkeypatch.setattr(dash, "IMAGE_API_KEY_FILE", str(key_file))
+    calls = fake_image_opener(monkeypatch, dash, {
+        dash.IMAGE_URL + "/api/state": FakeImageResponse(b'{"models":[]}'),
+    })
+    status, _, body = dash.image_get_action("/images/api/state")
+    assert status == 200 and json.loads(body)["models"] == []
+    assert calls[0][0].headers["Authorization"] == "Bearer file-image-key"
+
+    monkeypatch.setattr(dash, "IMAGE_API_KEY_FILE", str(tmp_path / "missing"))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        dash.image_get_action("/images/api/state")
+
+
+def test_image_proxy_allowlist_files_and_binary_passthrough(dash, monkeypatch) -> None:
+    monkeypatch.setenv("NIM_IMAGE_API_KEY", "secret-image-key")
+    calls = fake_image_opener(monkeypatch, dash, {
+        dash.IMAGE_URL + "/v1/images/files/generated-1.jpg": FakeImageResponse(
+            b"jpeg-bytes", content_type="image/jpeg",
+        ),
+    })
+    status, content_type, body = dash.image_get_action(
+        "/images/v1/images/files/generated-1.jpg",
+    )
+    assert status == 200 and content_type == "image/jpeg" and body == b"jpeg-bytes"
+    request, timeout = calls[-1]
+    assert request.full_url == dash.IMAGE_URL + "/v1/images/files/generated-1.jpg"
+    assert timeout == 20 and request.method == "GET"
+
+    for path in (
+        "/images/health", "/images/api/session", "/images/v1/images/files/a.txt",
+        "/images/v1/images/files/a.jpg/ignored",
+        "/images/v1/images/files/a%2Fb.jpg", "/images/v1/images/files/a b.jpg",
+        "/images/v1/images/files/a.jpg?next=.png",
+    ):
+        before = len(calls)
+        status, _, _ = dash.image_get_action(path)
+        assert status == 404 and len(calls) == before
+
+
+def test_image_post_forwards_fixed_json_routes_and_rewrites_urls(dash, monkeypatch) -> None:
+    monkeypatch.setenv("NIM_IMAGE_API_KEY", "secret-image-key")
+    calls = fake_image_opener(monkeypatch, dash, {
+        dash.IMAGE_URL + "/v1/images/generations": FakeImageResponse(json.dumps({
+            "images": [{"url": "/v1/images/files/generated-1.jpg"}],
+            "data": [{"url": "/v1/images/files/generated-1.jpg?v=2#preview"}],
+        }).encode(), content_type="application/json; charset=utf-8"),
+    })
+    payload = {"model": "image-model", "prompt": "fox", "response_format": "url"}
+    status, _, body = dash.image_post_action(
+        "/images/v1/images/generations", payload,
+    )
+    assert status == 200
+    result = json.loads(body)
+    assert result["images"][0]["url"] == "/images/v1/images/files/generated-1.jpg"
+    assert result["data"][0]["url"] == (
+        "/images/v1/images/files/generated-1.jpg?v=2#preview"
+    )
+    request, timeout = calls[0]
+    assert request.method == "POST" and timeout == 330
+    assert request.full_url == dash.IMAGE_URL + "/v1/images/generations"
+    assert json.loads(request.data) == payload
+    assert request.headers["Authorization"] == "Bearer secret-image-key"
+    assert request.get_header("Cookie") is None
+    assert request.get_header("Origin") is None
+    assert request.get_header("Sec-fetch-site") is None
+    assert "secret-image-key" not in body.decode()
+
+
+def test_image_proxy_truncated_response_becomes_unavailable(dash, monkeypatch) -> None:
+    from http.client import IncompleteRead
+
+    monkeypatch.setenv("NIM_IMAGE_API_KEY", "secret-image-key")
+
+    class Truncated(FakeImageResponse):
+        def read(self):
+            raise IncompleteRead(b"partial", 10)
+
+    class Opener:
+        def open(self, request, timeout):
+            return Truncated(b"partial")
+
+    monkeypatch.setattr(dash, "_IMAGE_OPENER", Opener())
+    status, _, body = dash.image_get_action("/images/api/state")
+    assert status == 503
+    assert json.loads(body)["error"]["code"] == "images_unavailable"
+
+
+def test_image_upstream_errors_do_not_follow_redirects(dash, monkeypatch) -> None:
+    monkeypatch.setenv("NIM_IMAGE_API_KEY", "secret-image-key")
+    error = urllib.error.HTTPError(
+        dash.IMAGE_URL + "/api/state", 302, "redirect",
+        {"content-type": "text/plain", "location": "http://attacker.invalid/"},
+        __import__("io").BytesIO(b"not followed"),
+    )
+    calls = fake_image_opener(monkeypatch, dash, {
+        dash.IMAGE_URL + "/api/state": error,
+    })
+    status, _, body = dash.image_get_action("/images/api/state")
+    assert status == 302 and body == b"not followed" and len(calls) == 1
+
+
+def test_image_page_uses_shared_template_with_dashboard_placeholders(dash, monkeypatch) -> None:
+    import nim_openai.image_dashboard as template
+
+    original = template.DASHBOARD_HTML
+    monkeypatch.setattr(template, "DASHBOARD_HTML", (
+        "<!doctype html><html><body><script>"
+        "const prefix='__IMAGE_API_PREFIX__';const embedded=__IMAGE_EMBEDDED__;"
+        "</script></body></html>"
+    ))
+    try:
+        html = dash.images_page()
+        assert "const prefix='/images'" in html
+        assert "const embedded=true" in html
+        assert "__IMAGE_API_PREFIX__" not in html
+        assert "__IMAGE_EMBEDDED__" not in html
+        assert original  # Standalone module content was not rewritten on disk.
+    finally:
+        monkeypatch.setattr(template, "DASHBOARD_HTML", original)
+
+
+def test_shared_image_page_has_constrained_responsive_tracks() -> None:
+    from nim_openai.image_dashboard import DASHBOARD_HTML
+
+    assert ".stack{display:grid;grid-template-columns:minmax(0,1fr)" in DASHBOARD_HTML
+    assert ".panel{min-width:0;padding:20px}" in DASHBOARD_HTML
+    assert ".preview .hint{overflow-wrap:anywhere}" in DASHBOARD_HTML
+    assert ".row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))" in DASHBOARD_HTML
+    assert "m.id.includes('flux-3-')?'model-flux3':'model-flux2'" in DASHBOARD_HTML
+
+
+def test_shared_image_page_includes_copyable_api_examples() -> None:
+    from nim_openai.image_dashboard import DASHBOARD_HTML
+
+    assert 'id="api-guide"' in DASHBOARD_HTML
+    assert 'data-example="curl"' in DASHBOARD_HTML
+    assert 'data-example="python"' in DASHBOARD_HTML
+    assert 'data-example="openai"' in DASHBOARD_HTML
+    assert 'id="copy-example"' in DASHBOARD_HTML
+    assert "location.origin+API_PREFIX+'/v1'" in DASHBOARD_HTML
+    assert "NIM_IMAGE_API_KEY" in DASHBOARD_HTML
+    assert "navigator.clipboard.writeText" in DASHBOARD_HTML
+    assert "client.images.generate" in DASHBOARD_HTML
+
+
+def test_overview_images_summary_is_separate_from_text_providers(dash) -> None:
+    dash.image_state.update({
+        "ok": True,
+        "state": {
+            "node": "Hongkong-02",
+            "models": [{"id": "image-model", "label": "Image Model", "capabilities": {
+                "available": True, "predefined_images": 4,
+            }}],
+            "pages": [{"model": "image-model", "enabled": True, "frozen": True}],
+        },
+        "metrics": {
+            "requests_total": 3, "successes_total": 2, "images_total": 2,
+            "active_requests": 0, "queued_total": 1, "mean_s": 4.2, "p90_s": 5.1,
+        },
+        "resources": {"cpu_percent": 0.5, "rss_mb": 100, "processes": 2},
+    })
+    stats = dash.api_stats()
+    assert stats["images"]["metrics"]["images_total"] == 2
+    assert stats["metrics"]["requests_window"] == 0
+    assert [provider["id"] for provider in stats["providers"]] == ["playground"]
+    html = dash.overview_page()
+    assert 'href="/images"' in html
+    assert "renderImages(data.images || {})" in html
+    assert "不折算为文本 TPS" in html
+
+
+def test_image_http_security_and_management_routes(dash, monkeypatch) -> None:
+    monkeypatch.setattr(dash, "images_page", lambda: "<html>embedded images</html>")
+    upstream_calls = []
+
+    def fake_get(path):
+        upstream_calls.append(("GET", path))
+        return 200, "application/json", b'{"ok":true}'
+
+    def fake_post(path, payload):
+        upstream_calls.append(("POST", path, payload))
+        return 200, "application/json", json.dumps({"ok": True}).encode()
+
+    monkeypatch.setattr(dash, "image_get_action", fake_get)
+    monkeypatch.setattr(dash, "image_post_action", fake_post)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/images", timeout=5) as resp:
+            assert resp.read() == b"<html>embedded images</html>"
+            assert resp.headers["cache-control"] == "no-store"
+        with urllib.request.urlopen(base + "/images/api/state", timeout=5) as resp:
+            assert json.load(resp)["ok"] is True
+
+        payload = json.dumps({"model": "image-model", "prompt": "fox"}).encode()
+        request = urllib.request.Request(
+            base + "/images/v1/images/generations", data=payload,
+            headers={
+                "content-type": "application/json", "origin": base,
+                "sec-fetch-site": "same-origin", "cookie": "do-not-forward=1",
+                "authorization": "Bearer browser-must-not-pass",
+            }, method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            assert json.load(resp)["ok"] is True
+        assert upstream_calls[-1] == (
+            "POST", "/images/v1/images/generations",
+            {"model": "image-model", "prompt": "fox"},
+        )
+
+        for headers in (
+            {"origin": "https://attacker.invalid"},
+            {"origin": "null"},
+            {"origin": base, "sec-fetch-site": "cross-site"},
+            {"origin": base, "sec-fetch-site": "same-site"},
+            {"origin": base + "/path"},
+        ):
+            before = len(upstream_calls)
+            request = urllib.request.Request(
+                base + "/images/api/models/action",
+                data=b'{"model":"image-model","action":"disable"}',
+                headers={"content-type": "application/json", **headers}, method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=5)
+            assert caught.value.code == 403
+            assert json.load(caught.value)["error"]["code"] == "cross_site_forbidden"
+            assert len(upstream_calls) == before
+
+        before = len(upstream_calls)
+        request = urllib.request.Request(
+            base + "/images/api/models/action", data=b'{"model":"x","action":"disable"}',
+            headers={"content-type": "application/json", "host": "attacker.invalid"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        assert caught.value.code == 403 and len(upstream_calls) == before
+
+        before = len(upstream_calls)
+        request = urllib.request.Request(
+            base + "/images/v1/images/generations", data=b"x" * 1_000_001,
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        # The server rejects by Content-Length without consuming the body;
+        # urllib can observe the closed socket instead of the already-sent 400.
+        with pytest.raises((urllib.error.HTTPError, urllib.error.URLError)) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        if isinstance(caught.value, urllib.error.HTTPError):
+            assert caught.value.code == 400
+        assert len(upstream_calls) == before
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

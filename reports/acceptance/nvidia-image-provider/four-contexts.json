@@ -1,0 +1,460 @@
+[
+  {
+    "model": "playground-image/black-forest-labs/flux-3-image-klein",
+    "target_id": "4B312543DFE00DDF4772ADA972E22D27",
+    "context_id": "E52C94EBA68F18B99E025234BF1E8F8E",
+    "state": {
+      "url": "https://build.nvidia.com/black-forest-labs/flux-3-image-klein?snippet_tab=Try",
+      "run": true,
+      "modes": [
+        "Image Generation"
+      ],
+      "prompt": true,
+      "inputs": [
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "range",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0002",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0003",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0004",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "vendor-search-handler",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        }
+      ],
+      "upload": false,
+      "hcaptcha": "object",
+      "widget": true,
+      "uploadVisible": false,
+      "quota": "25 / 25 requests remaining",
+      "nebula": {
+        "installed": true,
+        "paused": true,
+        "chunkSource": "chunks/2byb0u2k1gvgd.js",
+        "chunkSources": [
+          "chunks/2byb0u2k1gvgd.js",
+          "chunks/2pu-5ges11duc.js"
+        ],
+        "requests": 7,
+        "callbacks": 5,
+        "cancels": 0,
+        "nebulaRequests": 2,
+        "nebulaCallbacks": 0,
+        "nebulaCancels": 0,
+        "legacyNebulaRequests": 0,
+        "legacyNebulaCallbacks": 0,
+        "otherRequests": 5,
+        "otherCallbacks": 5,
+        "otherCancels": 0,
+        "pauses": 2,
+        "resumes": 1,
+        "pauseCancels": 2,
+        "resumeSchedules": 2,
+        "pausedRequests": 2,
+        "pendingNebula": 2,
+        "pendingNativeNebula": 0,
+        "nebulaNodes": 0,
+        "canvases": 0
+      },
+      "text": "View Parameters\n\nGOVERNING TERMS: This trial service is governed by the NVIDIA API Trial Terms of Service. The flux-3-image-klein-base model is available at https://huggingface.co/black-forest-labs/flux-3-image-klein-base. Use of the NVIDIA Cosmos-1.0 Guardrail is governed by the NVIDIA Open Model License Agreement. ADDITIONAL INFORMATION: Apache 2.0 licanse.\n\nReset\nRun\n25 / 25 requests remaining\nOutput\nTerms of Use\nPrivacy Policy\nYour Privacy Choices\nContact\n\nCopyright © 2026 NVIDIA Corporation",
+      "label": "playground-image/black-forest-labs/flux-3-image-klein | Hongkong-02",
+      "owner": "{\"model\":\"playground-image/black-forest-labs/flux-3-image-klein\",\"node\":\"Hongkong-02\"}"
+    }
+  },
+  {
+    "model": "playground-image/qwen/qwen-image",
+    "target_id": "BEB71AC06567FDE8CE8F1B2E23F30EB7",
+    "context_id": "F3D4CB236DB17DAB38F6C773782219E3",
+    "state": {
+      "url": "https://build.nvidia.com/qwen/qwen-image?snippet_tab=Try",
+      "run": false,
+      "modes": [
+        "Jump to a topic"
+      ],
+      "prompt": false,
+      "inputs": [
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0002",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0003",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0004",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "vendor-search-handler",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        }
+      ],
+      "upload": false,
+      "hcaptcha": "undefined",
+      "widget": false,
+      "uploadVisible": false,
+      "quota": null,
+      "nebula": {
+        "installed": true,
+        "paused": true,
+        "chunkSource": "chunks/2byb0u2k1gvgd.js",
+        "chunkSources": [
+          "chunks/2byb0u2k1gvgd.js",
+          "chunks/2pu-5ges11duc.js"
+        ],
+        "requests": 7,
+        "callbacks": 5,
+        "cancels": 0,
+        "nebulaRequests": 2,
+        "nebulaCallbacks": 0,
+        "nebulaCancels": 0,
+        "legacyNebulaRequests": 0,
+        "legacyNebulaCallbacks": 0,
+        "otherRequests": 5,
+        "otherCallbacks": 5,
+        "otherCancels": 0,
+        "pauses": 1,
+        "resumes": 0,
+        "pauseCancels": 0,
+        "resumeSchedules": 0,
+        "pausedRequests": 2,
+        "pendingNebula": 2,
+        "pendingNativeNebula": 0,
+        "nebulaNodes": 0,
+        "canvases": 0
+      },
+      "text": "\nInput Format(s)\nInput Parameters\nOther Properties Related to Input\nOutput\nOutput Type(s)\nOutput Format\nOutput Parameters\nOther Properties Related to Output\nSoftware Integration\nModel Version(s)\nTraining, Testing, and Evaluation Datasets\nDataset Overview\nTraining Dataset\nTesting Dataset\nEvaluation Dataset\nKey Considerations\nInference\nEthical Considerations\nGetting started with the NIM\nEnterprise Support\nTerms of Use\nPrivacy Policy\nYour Privacy Choices\nContact\n\nCopyright © 2026 NVIDIA Corporation",
+      "label": "playground-image/qwen/qwen-image | Hongkong-02",
+      "owner": "{\"model\":\"playground-image/qwen/qwen-image\",\"node\":\"Hongkong-02\"}"
+    }
+  },
+  {
+    "model": "playground-image/qwen/qwen-image-edit",
+    "target_id": "DD6FCD671FAB9977FB0E621FEC423DE3",
+    "context_id": "B0DA925969B1ECCE90C49B64B6A51D71",
+    "state": {
+      "url": "https://build.nvidia.com/qwen/qwen-image-edit?snippet_tab=Try",
+      "run": false,
+      "modes": [
+        "Jump to a topic"
+      ],
+      "prompt": false,
+      "inputs": [
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0002",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0003",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0004",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "vendor-search-handler",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        }
+      ],
+      "upload": false,
+      "hcaptcha": "undefined",
+      "widget": false,
+      "uploadVisible": false,
+      "quota": null,
+      "nebula": {
+        "installed": true,
+        "paused": true,
+        "chunkSource": "chunks/2byb0u2k1gvgd.js",
+        "chunkSources": [
+          "chunks/2byb0u2k1gvgd.js",
+          "chunks/2pu-5ges11duc.js"
+        ],
+        "requests": 7,
+        "callbacks": 5,
+        "cancels": 0,
+        "nebulaRequests": 2,
+        "nebulaCallbacks": 0,
+        "nebulaCancels": 0,
+        "legacyNebulaRequests": 0,
+        "legacyNebulaCallbacks": 0,
+        "otherRequests": 5,
+        "otherCallbacks": 5,
+        "otherCancels": 0,
+        "pauses": 1,
+        "resumes": 0,
+        "pauseCancels": 0,
+        "resumeSchedules": 0,
+        "pausedRequests": 2,
+        "pendingNebula": 2,
+        "pendingNativeNebula": 0,
+        "nebulaNodes": 0,
+        "canvases": 0
+      },
+      "text": "\nInput Format(s)\nInput Parameters\nOther Properties Related to Input\nOutput\nOutput Type(s)\nOutput Format\nOutput Parameters\nOther Properties Related to Output\nSoftware Integration\nModel Version(s)\nTraining, Testing, and Evaluation Datasets\nDataset Overview\nTraining Dataset\nTesting Dataset\nEvaluation Dataset\nKey Considerations\nInference\nEthical Considerations\nGetting started with the NIM\nEnterprise Support\nTerms of Use\nPrivacy Policy\nYour Privacy Choices\nContact\n\nCopyright © 2026 NVIDIA Corporation",
+      "label": "playground-image/qwen/qwen-image-edit | Hongkong-02",
+      "owner": "{\"model\":\"playground-image/qwen/qwen-image-edit\",\"node\":\"Hongkong-02\"}"
+    }
+  },
+  {
+    "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+    "target_id": "8D3CAD39229DA7C498EEF543BACC83C4",
+    "context_id": "EDECC43E1B38557D21CF43C311F7C95F",
+    "state": {
+      "url": "https://build.nvidia.com/black-forest-labs/flux_2-klein-4b?snippet_tab=Try",
+      "run": true,
+      "modes": [
+        "Image Generation"
+      ],
+      "prompt": true,
+      "inputs": [
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "radio",
+          "name": "Ratio",
+          "accept": ""
+        },
+        {
+          "type": "range",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0002",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0003",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "ot-group-id-C0004",
+          "accept": ""
+        },
+        {
+          "type": "text",
+          "name": "vendor-search-handler",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        },
+        {
+          "type": "checkbox",
+          "name": "",
+          "accept": ""
+        }
+      ],
+      "upload": false,
+      "hcaptcha": "object",
+      "widget": true,
+      "uploadVisible": false,
+      "quota": "25 / 25 requests remaining",
+      "nebula": {
+        "installed": true,
+        "paused": true,
+        "chunkSource": "chunks/2byb0u2k1gvgd.js",
+        "chunkSources": [
+          "chunks/2byb0u2k1gvgd.js",
+          "chunks/2pu-5ges11duc.js"
+        ],
+        "requests": 7,
+        "callbacks": 7,
+        "cancels": 0,
+        "nebulaRequests": 2,
+        "nebulaCallbacks": 2,
+        "nebulaCancels": 0,
+        "legacyNebulaRequests": 0,
+        "legacyNebulaCallbacks": 0,
+        "otherRequests": 5,
+        "otherCallbacks": 5,
+        "otherCancels": 0,
+        "pauses": 2,
+        "resumes": 1,
+        "pauseCancels": 0,
+        "resumeSchedules": 2,
+        "pausedRequests": 2,
+        "pendingNebula": 0,
+        "pendingNativeNebula": 0,
+        "nebulaNodes": 0,
+        "canvases": 0
+      },
+      "text": "r tools to collect and record information you provide as well as information about your interactions with our websites for performance improvement, analytics, and to assist in our marketing efforts. By clicking \"Accept All\", you consent to our use of cookies and other tools as described in our Cookie Policy. You can manage your cookie settings by clicking on \"Manage Settings\". Please see our Privacy Policy for more information on our privacy practices.\n\nManage Settings\nReject Optional Accept All",
+      "label": "playground-image/black-forest-labs/flux.2-klein-4b | Hongkong-02",
+      "owner": "{\"model\":\"playground-image/black-forest-labs/flux.2-klein-4b\",\"node\":\"Hongkong-02\"}"
+    }
+  }
+]

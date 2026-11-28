@@ -1,0 +1,215 @@
+{
+  "interval_s": 5,
+  "samples": [
+    {
+      "index": 0,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    },
+    {
+      "index": 1,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    },
+    {
+      "index": 2,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    },
+    {
+      "index": 3,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    },
+    {
+      "index": 4,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    },
+    {
+      "index": 5,
+      "status": 200,
+      "models": [
+        {
+          "model": "playground-image/black-forest-labs/flux-3-image-klein",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        },
+        {
+          "model": "playground-image/qwen/qwen-image",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA qwen-image page renders only its Model Card without an image composer or hCaptcha; its public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/qwen/qwen-image-edit",
+          "enabled": false,
+          "frozen": true,
+          "ready": false,
+          "error": "The live NVIDIA page renders only the Model Card without an image composer or hCaptcha; /playground is not a valid route and the public spec has no Preview function id."
+        },
+        {
+          "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+          "enabled": true,
+          "frozen": false,
+          "ready": true,
+          "error": null
+        }
+      ],
+      "error": null
+    }
+  ]
+}

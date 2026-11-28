@@ -1,0 +1,14 @@
+{
+  "width": 1440,
+  "scrollWidth": 1425,
+  "status": "完成",
+  "preview": true,
+  "imageWidth": 1024,
+  "worker": "2 个独立 worker · 同步 HTTP",
+  "models": 2,
+  "qwenVisible": false,
+  "ids": [
+    "model-flux3",
+    "model-flux2"
+  ]
+}

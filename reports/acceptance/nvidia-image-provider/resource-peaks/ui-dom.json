@@ -1,0 +1,17 @@
+{
+  "standalone": {
+    "current": "11.55% CPU · PSS 1001.77 MiB · USS 824.18 MiB · RSS 4468.42 MiB · 36 进程",
+    "peaks": "组件峰值之和（非同一时刻）：PSS 1336.5 MiB · USS 1087.7 MiB · RSS 4827.4 MiB",
+    "components": "frontend：API PSS 40.41 MiB / USS 39.47 MiB；worker-1：API PSS 33.16 MiB / USS 32.27 MiB · Chrome PSS 477.08 MiB / USS 386.32 MiB；worker-2：API PSS 33.19 MiB / USS 32.3 MiB · Chrome PSS 417.93 MiB / USS 333.82 MiB",
+    "desktop_overflow": false,
+    "mobile_overflow": false
+  },
+  "global": {
+    "current": "12.02% CPU · PSS 1001.76 MiB · USS 824.19 MiB · RSS 4468.43 MiB · 36 进程",
+    "peaks": "组件峰值之和（非同一时刻）：PSS 1336.5 MiB · USS 1087.7 MiB · RSS 4827.4 MiB",
+    "components": "frontend：API PSS 40.4 MiB / USS 39.48 MiB；worker-1：API PSS 33.16 MiB / USS 32.27 MiB · Chrome PSS 477.08 MiB / USS 386.32 MiB；worker-2：API PSS 33.19 MiB / USS 32.3 MiB · Chrome PSS 417.93 MiB / USS 333.82 MiB",
+    "desktop_overflow": false,
+    "example": "curl -sS \"http://127.0.0.1:21481/images/v1/images/generations\" -H \"content-type: application/json\" -d '{\n  \"model\": \"playground-image/black-forest-labs/flux.2-klein-4b\",\n  \"prompt\": \"A ceramic fox on an oak table\",\n  \"size\": \"1024x1024\",\n  \"steps\": 4,\n  \"response_format\": \"url\"\n}'",
+    "mobile_overflow": false
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "base": "http://127.0.0.1:21480/v1",
+  "mode": "独立端口 · Bearer 密钥",
+  "curl": "export NIM_IMAGE_API_KEY=\"$(cat .tmp/image-api-key)\"\ncurl -sS \"http://127.0.0.1:21480/v1/images/generations\" -H \"content-type: application/json\" -H \"Authorization: Bearer $NIM_IMAGE_API_KEY\" -d '{\n  \"model\": \"playground-image/black-forest-labs/flux.2-klein-4b\",\n  \"prompt\": \"A ceramic fox on an oak table\",\n  \"size\": \"1024x1024\",\n  \"steps\": 4,\n  \"response_format\": \"url\"\n}'",
+  "python": "import json\nimport os\nimport urllib.request\n\nbase = \"http://127.0.0.1:21480/v1\"\npayload = {\n  \"model\": \"playground-image/black-forest-labs/flux.2-klein-4b\",\n  \"prompt\": \"A ceramic fox on an oak table\",\n  \"size\": \"1024x1024\",\n  \"steps\": 4,\n  \"response_format\": \"url\"\n}\nheaders = {\"Content-Type\": \"application/json\"}\nheaders[\"Authorization\"] = \"Bearer \" + os.environ[\"NIM_IMAGE_API_KEY\"]\n\nrequest = urllib.request.Request(\n    base + \"/images/generations\",\n    data=json.dumps(payload).encode(\"utf-8\"),\n    headers=headers,\n    method=\"POST\",\n)\nwith urllib.request.urlopen(request, timeout=330) as response:\n    print(json.dumps(json.load(response), ensure_ascii=False, indent=2))",
+  "openai": "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"http://127.0.0.1:21480/v1\",\n    api_key=os.environ[\"NIM_IMAGE_API_KEY\"],\n)\nresult = client.images.generate(\n    model=\"playground-image/black-forest-labs/flux.2-klein-4b\",\n    prompt=\"A ceramic fox on an oak table\",\n    size=\"1024x1024\",\n    response_format=\"url\",\n)\nprint(result.data[0].url)",
+  "appHidden": true,
+  "authHidden": false,
+  "width": 1280,
+  "scrollWidth": 1265
+}

@@ -1,0 +1,16 @@
+{
+  "global": {
+    "base": "http://127.0.0.1:21481/images/v1",
+    "mode": "全局代理 · 服务端鉴权",
+    "curl": "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"http://127.0.0.1:21481/images/v1\",\n    api_key=\"not-needed\",\n)\nresult = client.images.generate(\n    model=\"playground-image/black-forest-labs/flux.2-klein-4b\",\n    prompt=\"A ceramic fox on an oak table\",\n    size=\"1024x1024\",\n    response_format=\"url\",\n)\nprint(result.data[0].url)"
+  },
+  "python": "import json\nimport os\nimport urllib.request\n\nbase = \"http://127.0.0.1:21481/images/v1\"\npayload = {\n  \"model\": \"playground-image/black-forest-labs/flux.2-klein-4b\",\n  \"prompt\": \"A ceramic fox on an oak table\",\n  \"size\": \"1024x1024\",\n  \"steps\": 4,\n  \"response_format\": \"url\"\n}\nheaders = {\"Content-Type\": \"application/json\"}\n\nrequest = urllib.request.Request(\n    base + \"/images/generations\",\n    data=json.dumps(payload).encode(\"utf-8\"),\n    headers=headers,\n    method=\"POST\",\n)\nwith urllib.request.urlopen(request, timeout=330) as response:\n    print(json.dumps(json.load(response), ensure_ascii=False, indent=2))",
+  "openai": "import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=\"http://127.0.0.1:21481/images/v1\",\n    api_key=\"not-needed\",\n)\nresult = client.images.generate(\n    model=\"playground-image/black-forest-labs/flux.2-klein-4b\",\n    prompt=\"A ceramic fox on an oak table\",\n    size=\"1024x1024\",\n    response_format=\"url\",\n)\nprint(result.data[0].url)",
+  "mobile": {
+    "width": 390,
+    "scrollWidth": 375,
+    "preClient": 309,
+    "preScroll": 467,
+    "overflowX": "auto"
+  }
+}

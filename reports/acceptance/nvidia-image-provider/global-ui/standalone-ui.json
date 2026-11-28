@@ -1,0 +1,45 @@
+{
+  "url": "http://127.0.0.1:21480/",
+  "embedded": false,
+  "prefix": "",
+  "authHidden": true,
+  "appHidden": false,
+  "keyCleared": true,
+  "models": [
+    "FLUX 3 Image Klein",
+    "FLUX.2 Klein 4B"
+  ],
+  "worker": "2 个独立 worker · 同步 HTTP",
+  "qwenVisible": false,
+  "sidebarHidden": true,
+  "sessionCookieReadable": false,
+  "scrollWidth": 1265,
+  "width": 1280,
+  "stateRequests": [
+    {
+      "name": "http://127.0.0.1:21480/api/state",
+      "status": 200
+    },
+    {
+      "name": "http://127.0.0.1:21480/metrics",
+      "status": 200
+    },
+    {
+      "name": "http://127.0.0.1:21480/api/state",
+      "status": 200
+    },
+    {
+      "name": "http://127.0.0.1:21480/metrics",
+      "status": 200
+    },
+    {
+      "name": "http://127.0.0.1:21480/api/state",
+      "status": 200
+    },
+    {
+      "name": "http://127.0.0.1:21480/metrics",
+      "status": 200
+    }
+  ],
+  "loginStatus": 200
+}

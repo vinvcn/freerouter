@@ -1,0 +1,73 @@
+{
+  "verdict": "PASS",
+  "passed": 5,
+  "total": 5,
+  "date": "2026-11-27",
+  "worktree": "nvidia-image-provider",
+  "scope": "isolated global Images integration and standalone UI; no production deployment",
+  "criteria": {
+    "real_global_ui_generation": {
+      "result": "PASS",
+      "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+      "http_status": 200,
+      "images": 1,
+      "evidence": "ui-generation.json"
+    },
+    "url_rewrite_and_proxy_preview": {
+      "result": "PASS",
+      "url_prefix": "/images/v1/images/files/",
+      "image_http_status": 200,
+      "natural_width": 1024,
+      "natural_height": 1024,
+      "backend_bytes_identical": true,
+      "sha256": "fb81dffe1c17c074f5503b632e6a1d84fef71f6c392c1cebb0bc1957fd961e4e",
+      "evidence": "image-response.json"
+    },
+    "two_flux_two_workers_and_standalone_login": {
+      "result": "PASS",
+      "models": ["FLUX 3 Image Klein", "FLUX.2 Klein 4B"],
+      "parallelism": 2,
+      "qwen_visible": false,
+      "login_http_status": 200,
+      "http_only_session_not_readable_by_js": true,
+      "evidence": "standalone-ui.json"
+    },
+    "desktop_and_mobile_layout": {
+      "result": "PASS",
+      "desktop_viewport_width": 1440,
+      "desktop_scroll_width": 1425,
+      "mobile_viewport_width": 390,
+      "mobile_scroll_width": 375,
+      "mobile_image_width": 311,
+      "mobile_metadata_client_width": 311,
+      "mobile_metadata_scroll_width": 311,
+      "mobile_navigation_open_close": true,
+      "unique_model_anchors": ["model-flux3", "model-flux2"],
+      "evidence": "dom-desktop-final.json, dom-mobile.json, desktop.png, mobile.png"
+    },
+    "multi_source_final_health": {
+      "result": "PASS",
+      "health_http_status": 200,
+      "running_requests": 0,
+      "waiting_requests": 0,
+      "evidence": "final-state.json"
+    }
+  },
+  "verification": {
+    "pytest": "367 passed",
+    "ruff": "All checks passed",
+    "javascript": "standalone and embedded node --check passed",
+    "template_placeholders": "none in either rendered mode"
+  },
+  "retained": [
+    "isolated Images stack on 21480 with workers 21484/21485",
+    "isolated global dashboard preview on 21481",
+    "acceptance images and screenshots"
+  ],
+  "not_performed": [
+    "production route or 8010 integration",
+    "production Chrome/proxy/systemd changes",
+    "git commit/push/merge",
+    "worktree teardown or credential deletion"
+  ]
+}

@@ -1,0 +1,119 @@
+{
+  "http_status": 200,
+  "elapsed_s": 7.71,
+  "response": {
+    "created": 1795665409,
+    "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+    "data": [
+      {
+        "url": "/v1/images/files/20261126-115649-c28a8126b5.jpg"
+      }
+    ],
+    "images": [
+      {
+        "id": "20261126-115649-c28a8126b5",
+        "url": "/v1/images/files/20261126-115649-c28a8126b5.jpg",
+        "path": "/home/pc/projects/intercept_nvidia_nim_web/.worktree/nvidia-image-provider/.tmp/output/20261126-115649-c28a8126b5.jpg",
+        "bytes": 113511,
+        "sha256": "6b79c657b90d9838efdf4e2ced86a30b1b3ed15b9ddc0042506692dd3f0a684f",
+        "width": 1024,
+        "height": 1024,
+        "finish_reason": "SUCCESS",
+        "seed": null,
+        "mime": "image/jpeg"
+      }
+    ]
+  },
+  "metrics": {
+    "ok": true,
+    "uptime_s": 93.9,
+    "requests_total": 4,
+    "successes_total": 2,
+    "errors_total": 2,
+    "active_requests": 0,
+    "queued_total": 0,
+    "images_total": 2,
+    "last_error": "could not mint hCaptcha: -32000: Inspected target navigated or closed",
+    "samples": 1,
+    "mean_s": 7.676,
+    "p90_s": 7.676,
+    "max_s": 7.676,
+    "success_rate": 0.5,
+    "models": {
+      "playground-image/black-forest-labs/flux-3-image-klein": {
+        "requests": 0,
+        "successes": 0,
+        "errors": 0,
+        "images": 0,
+        "samples": 0,
+        "mean_s": null,
+        "p90_s": null,
+        "max_s": null,
+        "history": [
+          {
+            "ts": 1795652389.65896,
+            "model": "playground-image/black-forest-labs/flux-3-image-klein",
+            "duration_s": 4.816,
+            "ok": true,
+            "error": null
+          }
+        ]
+      },
+      "playground-image/qwen/qwen-image": {
+        "requests": 0,
+        "successes": 0,
+        "errors": 0,
+        "images": 0,
+        "samples": 0,
+        "mean_s": null,
+        "p90_s": null,
+        "max_s": null,
+        "history": []
+      },
+      "playground-image/qwen/qwen-image-edit": {
+        "requests": 0,
+        "successes": 0,
+        "errors": 0,
+        "images": 0,
+        "samples": 0,
+        "mean_s": null,
+        "p90_s": null,
+        "max_s": null,
+        "history": []
+      },
+      "playground-image/black-forest-labs/flux.2-klein-4b": {
+        "requests": 3,
+        "successes": 1,
+        "errors": 2,
+        "images": 1,
+        "samples": 1,
+        "mean_s": 7.676,
+        "p90_s": 7.676,
+        "max_s": 7.676,
+        "history": [
+          {
+            "ts": 1795665409.4876914,
+            "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+            "duration_s": 7.676,
+            "ok": true,
+            "error": null
+          },
+          {
+            "ts": 1795663548.1233056,
+            "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+            "duration_s": 0.297,
+            "ok": false,
+            "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+          },
+          {
+            "ts": 1795661796.2442868,
+            "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+            "duration_s": 0.491,
+            "ok": false,
+            "error": "could not mint hCaptcha: -32000: Inspected target navigated or closed"
+          }
+        ]
+      }
+    }
+  }
+}

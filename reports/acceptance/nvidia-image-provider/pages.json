@@ -1,0 +1,29 @@
+{
+  "node": "Hongkong-02",
+  "pages": [
+    {
+      "model": "playground-image/black-forest-labs/flux-3-image-klein",
+      "status": "ready",
+      "target_id": "96610EA8AF5F7DE5BB757E66D81C17B3",
+      "context_id": "2CF98BDDD6912ED9529AF14D5DF936D0"
+    },
+    {
+      "model": "playground-image/qwen/qwen-image",
+      "status": "diagnostic_frozen",
+      "target_id": "DB11F1E183759041236473981A4FB85E",
+      "context_id": "A7D48A380FDEA0C6482ED528C4981DF2"
+    },
+    {
+      "model": "playground-image/qwen/qwen-image-edit",
+      "status": "diagnostic_frozen",
+      "target_id": "451A4D6307C0970CAD094AC69C62B7EF",
+      "context_id": "A3E6498A74AB0E595C3377072035C052"
+    },
+    {
+      "model": "playground-image/black-forest-labs/flux.2-klein-4b",
+      "status": "ready",
+      "target_id": "1AF4A7653C2292A18E75C7C6F6520257",
+      "context_id": "80D9077BA02F30AF79301AA1DB250909"
+    }
+  ]
+}
