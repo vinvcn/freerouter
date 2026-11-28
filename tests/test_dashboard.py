@@ -1893,6 +1893,43 @@ if (!empty.includes('class="probe-tps">–</td>') ||
     subprocess.run(["node", "-e", script], check=True)
 
 
+def test_account_aria_tracks_detail_after_rows_rebuild(dash) -> None:
+    page = dash.overview_page()
+    begin = page.index("function detailId(")
+    row_begin = page.index("function updateRowCells(", begin)
+    row_end = page.index("function rowCellsHTML(", row_begin)
+    assert "aria-expanded" not in page[row_begin:row_end]
+    leaf_begin = page.index("function leafRow(", row_end)
+    leaf_end = page.index("function accountCells(", leaf_begin)
+    leaf = page[leaf_begin:leaf_end]
+    assert '${open ? ` aria-controls="${detailId(leaf.scope)}"` : ""}' in leaf
+    assert 'aria-expanded="${open}"' in leaf
+    fill_begin = page.index("function fillAccountsTable(")
+    fill_end = page.index("function update(data)", fill_begin)
+    fill = page[fill_begin:fill_end]
+    assert "body.innerHTML = probeRowHTML(m)" in fill
+    assert "tr.setAttribute(\"aria-expanded\", String(open));" in fill
+    assert "if (open) tr.setAttribute(\"aria-controls\", detailId(leaf.scope));" in fill
+    assert "else tr.removeAttribute(\"aria-controls\");" in fill
+    assert fill.index("body.innerHTML = probeRowHTML(m)") < fill.index(
+        "tr.setAttribute(\"aria-expanded\", String(open));"
+    )
+    assert fill.index("tr.setAttribute(\"aria-expanded\", String(open));") < fill.index(
+        "updateRowCells(tr, leaf, isNode);"
+    )
+    toggle_begin = page.index("function toggleLeaf(")
+    toggle_end = page.index("document.addEventListener(\"click\"", toggle_begin)
+    toggle = page[toggle_begin:toggle_end]
+    assert "if (DATA) update(DATA);" in toggle
+    assert "const row = document.querySelector(" in toggle
+    assert "CSS.escape(scope)" in toggle
+    assert toggle.index("if (DATA) update(DATA);") < toggle.index(
+        "row.setAttribute(\"aria-expanded\", String(open));"
+    )
+    assert "if (open) row.setAttribute(\"aria-controls\", detailId(scope));" in toggle
+    assert "else row.removeAttribute(\"aria-controls\");" in toggle
+
+
 def test_nebula_status_classifies_controller_and_unknown_chunk(dash) -> None:
     assert dash.classify_nebula({
         "installed": True, "paused": True, "nebulaCallbacks": 0,
