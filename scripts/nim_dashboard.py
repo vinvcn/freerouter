@@ -3363,11 +3363,6 @@ function updateRowCells(tr, leaf, isNode) {
   cells[ROW_COL.ERRORS].classList.toggle("err", Boolean(live.errors_window));
   setText(cells[ROW_COL.LAST_ERROR], values[ROW_COL.LAST_ERROR]);
   cells[ROW_COL.LAST_ERROR].className = errText ? "err" : "sub";
-  if (!isNode) {
-    const open = state.openLeaf.has(leaf.scope);
-    tr.setAttribute("aria-expanded", String(open));
-    tr.setAttribute("aria-controls", detailId(leaf.scope));
-  }
   drawTtftSpark(cells[ROW_COL.TREND].querySelector("canvas.spark"), seriesOf(leaf).tps, seriesOf(leaf).ttft, leaf.metrics);
 }
 function rowCellsHTML(leaf, isNode) {
@@ -3439,7 +3434,7 @@ function updateProbeRow(tr, m) {
 }
 function leafRow(leaf, isNode) {
   const open = state.openLeaf.has(leaf.scope);
-  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}" aria-controls="${detailId(leaf.scope)}"`}
+  return `<tr class="${isNode ? "" : "account-row"}" ${isNode ? "" : `role="button" tabindex="0" aria-expanded="${open}"${open ? ` aria-controls="${detailId(leaf.scope)}"` : ""}`}
       data-leaf-scope="${leaf.scope}">
     ${rowCellsHTML(leaf, isNode)}
   </tr>${isNode ? nebulaDetailHTML(leaf) : ""}`;
@@ -3472,6 +3467,12 @@ function fillAccountsTable(m) {
   body.querySelectorAll("tr[data-leaf-scope]").forEach(tr => {
     const leaf = m.leaves.find(l => l.scope === tr.dataset.leafScope);
     if (!leaf) return;
+    if (!isNode) {
+      const open = state.openLeaf.has(leaf.scope);
+      tr.setAttribute("aria-expanded", String(open));
+      if (open) tr.setAttribute("aria-controls", detailId(leaf.scope));
+      else tr.removeAttribute("aria-controls");
+    }
     // Keep the row, cells and spark canvas stable across polling ticks.
     updateRowCells(tr, leaf, isNode);
     if (isNode) {
@@ -3642,6 +3643,12 @@ function toggleLeaf(scope) {
   if (state.openLeaf.has(scope)) state.openLeaf.delete(scope);
   else state.openLeaf.add(scope);
   if (DATA) update(DATA);
+  const row = document.querySelector(`tr.account-row[data-leaf-scope="${CSS.escape(scope)}"]`);
+  if (!row) return;
+  const open = state.openLeaf.has(scope);
+  row.setAttribute("aria-expanded", String(open));
+  if (open) row.setAttribute("aria-controls", detailId(scope));
+  else row.removeAttribute("aria-controls");
 }
 document.addEventListener("click", event => {
   const el = event.target;
