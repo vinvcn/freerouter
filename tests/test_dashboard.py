@@ -266,6 +266,22 @@ def test_stats_json_coalesces_concurrent_builds(dash, monkeypatch) -> None:
     assert calls == [300] and bodies[0] == bodies[1] == bodies[2]
 
 
+def test_window_controls_stick_without_freezing_title(dash) -> None:
+    page = dash.PAGE
+    assert '.window-sticky { position: sticky; top: 0; z-index: 60;' in page
+    assert '.dashboard-title-bar { padding-bottom: 12px; }' in page
+    assert '.sidebar { z-index: 80; }' in page
+    assert 'scroll-margin-top: 72px;' in page
+    assert '@media (max-width: 650px)' in page
+    assert '.window-sticky .window-controls { justify-content: flex-start; }' in page
+    header_end = page.index("</header>")
+    sticky_start = page.index('<div class="window-sticky" id="window-sticky">')
+    selector_start = page.index('id="window-selector"')
+    assert header_end < sticky_start < selector_start
+    assert 'id="window-selector"' not in page[:header_end]
+    assert page.index('<main>') > selector_start
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
 def test_compact_metrics_feed_every_chart_builder(dash) -> None:
     page = dash.PAGE
