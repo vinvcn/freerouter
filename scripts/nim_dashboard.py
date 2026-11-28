@@ -2050,13 +2050,20 @@ PAGE = """
   .nav-collapsed .sidebar-brand { justify-content: center; }
   .nav-collapsed .nav-link { justify-content: center; padding: 7px 4px; }
   .nav-collapsed .model-nav { margin-left: 0; padding-left: 0; border-left: 0; }
-  #overview, #connection-guide, .provider, .model-card { scroll-margin-top: 16px; }
+  #overview, #connection-guide, .provider, .model-card { scroll-margin-top: 72px; }
   .mobile-nav-open { display: none; }
   header { max-width: 1440px; margin: auto; padding: 28px 24px 20px;
            display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .dashboard-title-bar { padding-bottom: 12px; }
   h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
   h2 { font-size: 19px; margin: 0; color: #e6edf3; }
   .totals { color: #8b949e; align-self: center; font-size: 14px; }
+  .window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 -24px 14px;
+                   padding: 0 24px; background: rgba(13, 17, 23, .96);
+                   border-bottom: 1px solid #30363d; backdrop-filter: blur(10px); }
+  .window-sticky-inner { max-width: 1440px; margin: auto; padding: 10px 0; }
+  .window-sticky .window-controls { justify-content: flex-end; }
+  .sidebar { z-index: 80; }
   .window-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .window-controls label { color: #c9d1d9; font-size: 13px; }
   #window-selector { background: #161b22; border: 1px solid #30363d; border-radius: 6px;
@@ -2269,6 +2276,8 @@ PAGE = """
     .provider-heading { flex-direction: column; }
     .model-lifecycle-row { grid-template-columns: 1fr; gap: 8px; }
     .control-actions { justify-content: flex-start; }
+    .window-sticky { margin: 0 -12px 12px; padding: 0 12px; }
+    .window-sticky .window-controls { justify-content: flex-start; }
   }
   /* Charts without data shrink to a compact strip instead of a tall blank box. */
   .metrics .trend.is-empty, .aggregate-trends .metrics .trend.is-empty { height: 64px; }
@@ -2306,14 +2315,18 @@ PAGE = """
 <button class="mobile-nav-open" id="mobile-nav-open" type="button" aria-expanded="false"
         aria-controls="sidebar" aria-label="展开区域导航" title="展开区域导航">☰</button>
 <div class="dashboard-content">
-<header><h1>模型自动路由</h1>
-  <div class="window-controls">
-    <label for="window-selector">统一统计窗口</label>
-    <select id="window-selector" aria-label="统一统计窗口">__WINDOW_OPTIONS__</select>
-    <span id="window-coverage" role="status">读取中…</span>
-  </div>
+<header class="dashboard-title-bar"><h1>模型自动路由</h1>
   <span class="totals" id="totals"></span>
 </header>
+<div class="window-sticky" id="window-sticky">
+  <div class="window-sticky-inner">
+    <div class="window-controls">
+      <label for="window-selector">统一统计窗口</label>
+      <select id="window-selector" aria-label="统一统计窗口">__WINDOW_OPTIONS__</select>
+      <span id="window-coverage" role="status">读取中…</span>
+    </div>
+  </div>
+</div>
 <main>
   <div id="overview" style="display:flex; justify-content:flex-end; margin-bottom:8px;">
     <button class="expand" id="aggregate-toggle" type="button" aria-expanded="false"
