@@ -800,7 +800,12 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   `/metrics` + `/health` once per second (one thread per instance;
   re-scans every 15s for new instances), and serves `/` (dark HTML
   table with per-instance sparklines) and `/api/stats` on port 8010
-  (`NIM_DASHBOARD_PORT` to change).
+  (`NIM_DASHBOARD_PORT` to change). The web page requests
+  `/api/stats?view=compact`, which reuses the same aggregation while omitting
+  raw probe history and duplicate legacy fields; per-window responses share a
+  short-lived serialized cache and concurrent builds are coalesced. The page
+  refreshes every 2 seconds, pauses while hidden, and never aborts a slower
+  in-flight request. Plain `/api/stats` retains the full diagnostic payload.
 - API business TPS uses the router's bounded, in-memory final-usage events.
   `GET /usage-events?since=<seq>` returns only new events, a process
   `generation`, and an explicit dropped-event count; full event history is
