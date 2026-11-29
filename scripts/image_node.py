@@ -25,29 +25,54 @@ SOURCE = (
     / ".local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
 )
 SELECTED_NODE = "🇭🇰 Hong Kong丨02"
-PORTS = {"provider": 21480, "proxy": 21482, "proxy_control": 21483, "cdp": 21509}
-WORKERS = (
-    {
-        "id": "worker-1",
-        "port": 21484,
-        "proxy": 21482,
-        "proxy_control": 21483,
-        "cdp": 21509,
-        "chrome": "chrome",
-        "profile": "chrome/chrome-nvidia-image-provider",
-        "node": "Hongkong-02-worker-1",
-    },
-    {
-        "id": "worker-2",
-        "port": 21485,
-        "proxy": 21486,
-        "proxy_control": 21487,
-        "cdp": 21507,
-        "chrome": "chrome-worker-2",
-        "profile": "chrome/chrome-nvidia-image-provider-worker-2",
-        "node": "Hongkong-02-worker-2",
-    },
-)
+DEFAULT_PORT_BASE = 21480
+
+
+def ports_for_base(base: int) -> tuple[dict[str, int], tuple[dict, ...]]:
+    """Shift the original port layout without changing its relative offsets."""
+    if not 1 <= base <= 65506:
+        raise RuntimeError("NIM_IMAGE_PORT_BASE must be between 1 and 65506")
+    ports = {
+        "provider": base,
+        "proxy": base + 2,
+        "proxy_control": base + 3,
+        "cdp": base + 29,
+    }
+    workers = (
+        {
+            "id": "worker-1",
+            "port": base + 4,
+            "proxy": base + 2,
+            "proxy_control": base + 3,
+            "cdp": base + 29,
+            "chrome": "chrome",
+            "profile": "chrome/chrome-nvidia-image-provider",
+            "node": "Hongkong-02-worker-1",
+        },
+        {
+            "id": "worker-2",
+            "port": base + 5,
+            "proxy": base + 6,
+            "proxy_control": base + 7,
+            "cdp": base + 27,
+            "chrome": "chrome-worker-2",
+            "profile": "chrome/chrome-nvidia-image-provider-worker-2",
+            "node": "Hongkong-02-worker-2",
+        },
+    )
+    return ports, workers
+
+
+def ports_from_environ() -> tuple[dict[str, int], tuple[dict, ...]]:
+    raw_base = os.environ.get("NIM_IMAGE_PORT_BASE", str(DEFAULT_PORT_BASE))
+    try:
+        base = int(raw_base)
+    except ValueError as exc:
+        raise RuntimeError("NIM_IMAGE_PORT_BASE must be an integer") from exc
+    return ports_for_base(base)
+
+
+PORTS, WORKERS = ports_for_base(DEFAULT_PORT_BASE)
 
 
 def atomic_json(path: Path, value: object) -> None:
@@ -87,10 +112,10 @@ def matches(pid: int, expected: dict) -> bool:
     return any(token in arg for arg in record["args"] for token in expected["owns"])
 
 
-def preflight_ports() -> None:
+def preflight_ports(ports: dict[str, int], workers: tuple[dict, ...]) -> None:
     occupied = []
-    ports = dict(PORTS)
-    for worker in WORKERS:
+    ports = dict(ports)
+    for worker in workers:
         ports.update({
             f"{worker['id']}-provider": worker["port"],
             f"{worker['id']}-proxy": worker["proxy"],
@@ -210,7 +235,8 @@ class ImageNodeAlreadyRunning(RuntimeError):
 
 
 def start() -> None:
-    state = read_state() or {"root": str(ROOT), "ports": PORTS, "processes": {}}
+    ports, configured_workers = ports_from_environ()
+    state = read_state() or {"root": str(ROOT), "ports": ports, "processes": {}}
     running = [
         name
         for name, record in state.get("processes", {}).items()
@@ -220,7 +246,7 @@ def start() -> None:
         raise ImageNodeAlreadyRunning(
             f"image node is already running: {', '.join(running)}; use status or stop"
         )
-    preflight_ports()
+    preflight_ports(ports, configured_workers)
     state["processes"] = {}
     atomic_json(STATE, state)
     key_path = RUNTIME / "image-api-key"
@@ -232,7 +258,7 @@ def start() -> None:
         raise RuntimeError("local image API key is empty")
     for directory in ("output", "probe", "chrome"):
         (RUNTIME / directory).mkdir(parents=True, exist_ok=True)
-    workers = WORKERS[: int(os.environ.get("NIM_IMAGE_WORKERS", "2"))]
+    workers = configured_workers[: int(os.environ.get("NIM_IMAGE_WORKERS", "2"))]
     if not 1 <= len(workers) <= 2:
         raise RuntimeError("NIM_IMAGE_WORKERS must be 1 or 2")
     for worker in workers:
@@ -361,7 +387,7 @@ def start() -> None:
             "-m",
             "nim_openai.image_main",
             "--port",
-            str(PORTS["provider"]),
+            str(ports["provider"]),
             "--proxy",
             f"http://127.0.0.1:{workers[0]['proxy']}",
             "--output-dir",
@@ -377,19 +403,19 @@ def start() -> None:
                 for option in ("--worker-url", f"http://127.0.0.1:{worker['port']}")
             ],
         ],
-        ["nim_openai.image_main", str(PORTS["provider"])],
+        ["nim_openai.image_main", str(ports["provider"])],
         state,
         env={**os.environ, "NIM_IMAGE_API_KEY": local_key},
     )
-    wait_port(PORTS["provider"], frontend)
+    wait_port(ports["provider"], frontend)
     state_request = urllib.request.Request(
-        f"http://127.0.0.1:{PORTS['provider']}/api/state",
+        f"http://127.0.0.1:{ports['provider']}/api/state",
         headers={"Authorization": f"Bearer {local_key}"},
     )
     with urllib.request.urlopen(state_request, timeout=10) as response:
         print(json.dumps(json.load(response), ensure_ascii=False, indent=2))
     print(
-        f"image node ready: http://127.0.0.1:{PORTS['provider']} "
+        f"image node ready: http://127.0.0.1:{ports['provider']} "
         f"parallelism={len(workers)} display={display}"
     )
 

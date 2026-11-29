@@ -272,17 +272,81 @@ def test_resource_sampling_starts_after_provider_startup(tmp_path):
     ]
 
 
-def test_duplicate_start_never_rolls_back_running_stack(monkeypatch):
+def load_image_node():
     path = Path(__file__).parents[1] / "scripts/image_node.py"
     spec = importlib.util.spec_from_file_location("image_node_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def test_port_layout_can_shift_to_the_worktree_allocation(monkeypatch):
+    module = load_image_node()
+    assert module.PORTS == {
+        "provider": 21480, "proxy": 21482, "proxy_control": 21483, "cdp": 21509,
+    }
+    assert [worker["port"] for worker in module.WORKERS] == [21484, 21485]
+    assert [worker["cdp"] for worker in module.WORKERS] == [21509, 21507]
+
+    monkeypatch.setenv("NIM_IMAGE_PORT_BASE", "21240")
+    ports, workers = module.ports_from_environ()
+    assert ports == {
+        "provider": 21240, "proxy": 21242, "proxy_control": 21243, "cdp": 21269,
+    }
+    assert [worker["port"] for worker in workers] == [21244, 21245]
+    assert [worker["proxy"] for worker in workers] == [21242, 21246]
+    assert [worker["proxy_control"] for worker in workers] == [21243, 21247]
+    assert [worker["cdp"] for worker in workers] == [21269, 21267]
+
+
+def test_invalid_port_base_fails_before_starting_processes(monkeypatch):
+    module = load_image_node()
+    monkeypatch.setenv("NIM_IMAGE_PORT_BASE", "65507")
+    with pytest.raises(RuntimeError, match="between 1 and 65506"):
+        module.start()
+    monkeypatch.setenv("NIM_IMAGE_PORT_BASE", "not-a-port")
+    with pytest.raises(RuntimeError, match="must be an integer"):
+        module.start()
+
+
+def test_port_preflight_covers_both_workers(monkeypatch):
+    module = load_image_node()
+    monkeypatch.setenv("NIM_IMAGE_PORT_BASE", "21240")
+    module.PORTS, module.WORKERS = module.ports_from_environ()
+    checked = []
+
+    class Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def check(address, timeout):
+        checked.append(address[1])
+        raise OSError("closed")
+
+    monkeypatch.setattr(
+        module, "socket", SimpleNamespace(create_connection=check)
+    )
+    module.preflight_ports(module.PORTS, module.WORKERS)
+    assert checked == [
+        21240, 21242, 21243, 21269,
+        21244, 21242, 21243, 21269,
+        21245, 21246, 21247, 21267,
+    ]
+
+
+def test_duplicate_start_never_rolls_back_running_stack(monkeypatch):
+    module = load_image_node()
     monkeypatch.setattr(module, "read_state", lambda: {
         "processes": {"provider": {"pid": 123}}
     })
     monkeypatch.setattr(module, "matches", lambda *args: True)
     calls = []
-    monkeypatch.setattr(module, "preflight_ports", lambda: calls.append("preflight"))
+    monkeypatch.setattr(
+        module, "preflight_ports", lambda *args: calls.append("preflight")
+    )
     monkeypatch.setattr(module, "stop", lambda: calls.append("stop"))
     with pytest.raises(RuntimeError, match="already running"):
         module.start_with_rollback()

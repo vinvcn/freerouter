@@ -22,16 +22,18 @@ the stale FLUX-shaped Qwen spec.
 
 ## Run the isolated node
 
-From the Images worktree (the original isolated runtime uses ports
-`21480-21509`; the versioned `nvidia-image-provider-vcs` checkout has its own
-`wt` allocation, so adjust these fixed development ports before starting a
-second stack):
+From an Images worktree, assign a port base within that worktree's claimed
+range. The default remains `21480`, preserving the original isolated runtime.
+The versioned `nvidia-image-provider-vcs` checkout owns `21240-21269`, so use:
 
 ```bash
-python3 scripts/image_node.py start
+NIM_IMAGE_PORT_BASE=21240 python3 scripts/image_node.py start
 python3 scripts/image_node.py status
 python3 scripts/image_node.py stop
 ```
+
+`NIM_IMAGE_PORT_BASE` must leave room through offset 29. It is read only by
+`start`; `status` and `stop` continue to use the recorded process ownership.
 
 `start` is fail-closed when the recorded node is already running. The default
 two-worker stack creates:
@@ -49,21 +51,23 @@ fails. Independent workers execute two requests at the same time; additional
 requests wait for a worker rather than merely being submitted concurrently and
 then serialized behind one browser lock.
 
-Listeners are loopback-only:
+Listeners are loopback-only. The table shows the original default base and the
+VCS base; these are two alternative layouts, not a claim that both stacks run.
 
-| Purpose | Address |
-| --- | --- |
-| Frontend API and management UI | `http://127.0.0.1:21480` |
-| Worker 1 API | `http://127.0.0.1:21484` |
-| Worker 2 API | `http://127.0.0.1:21485` |
-| Worker 1 independent Hongkong 2 mixed proxy | `http://127.0.0.1:21482` |
-| Worker 2 independent Hongkong 2 mixed proxy | `http://127.0.0.1:21486` |
-| Worker 1 / 2 proxy controllers | `127.0.0.1:21483` / `127.0.0.1:21487` |
-| Worker 1 / 2 Chrome CDP | `127.0.0.1:21509` / `127.0.0.1:21507` |
+| Purpose | Default `21480` | VCS `21240` |
+| --- | --- | --- |
+| Frontend API and management UI | `21480` | `21240` |
+| Global-dashboard preview | `21481` | `21241` |
+| Worker 1 API | `21484` | `21244` |
+| Worker 2 API | `21485` | `21245` |
+| Worker 1 independent Hongkong 2 mixed proxy | `21482` | `21242` |
+| Worker 2 independent Hongkong 2 mixed proxy | `21486` | `21246` |
+| Worker 1 / 2 proxy controllers | `21483` / `21487` | `21243` / `21247` |
+| Worker 1 / 2 Chrome CDP | `21509` / `21507` | `21269` / `21267` |
 
-The preview browser lane uses CDP `21508`; it is not a worker and must not be
-adopted. Proxy credentials are copied only into ignored per-worker files under
-`.tmp/egress/` (mode `0600`). The source Clash configuration is read but never
+The optional preview browser lane uses base+28 (`21508` by default, `21268` for
+VCS); it is not a worker and must not be adopted. Proxy credentials are copied
+only into ignored per-worker files under `.tmp/egress/` (mode `0600`). The source Clash configuration is read but never
 modified or reloaded. No production listener is reused.
 
 Generated files, Chrome profiles, metrics, desired model states, logs, and
@@ -72,7 +76,8 @@ process ownership records live under `.tmp/`. Acceptance evidence lives under
 
 ## Standalone and global management UI
 
-Open `http://127.0.0.1:21480/` and enter the key from `.tmp/image-api-key` to
+Open the frontend (`http://127.0.0.1:21480/` by default,
+`http://127.0.0.1:21240/` for VCS) and enter the key from `.tmp/image-api-key` to
 unlock the standalone management UI. The browser exchanges it for an HttpOnly,
 SameSite=Strict session; model data, metrics, controls, generation, and generated
 file downloads accept either that session or the local bearer key. Unauthenticated
@@ -94,12 +99,14 @@ only state/metrics/resources so it does not wake frozen pages through `/health`.
 For an isolated global-dashboard preview in this worktree:
 
 ```bash
-NIM_DASHBOARD_PORT=21481 python3 scripts/nim_dashboard.py
+NIM_DASHBOARD_PORT=21241 \
+NIM_IMAGE_URL=http://127.0.0.1:21240 \
+  python3 scripts/nim_dashboard.py
 ```
 
-Then open `http://127.0.0.1:21481/images`. This command is a preview, not a
-production `8010` deployment. Set `NIM_IMAGE_URL` only when the Images frontend
-uses a different loopback address; `NIM_IMAGE_API_KEY_FILE` defaults to this
+Then open `http://127.0.0.1:21241/images`. This command is a preview, not a
+production `8010` deployment. `NIM_IMAGE_URL` must point to this stack's Images
+frontend, never the original preview; `NIM_IMAGE_API_KEY_FILE` defaults to this
 worktree's `.tmp/image-api-key`.
 
 ## API
