@@ -93,9 +93,9 @@ forms were not changed.
 
 ## Verification and isolation
 
-- Final full suite: **385 passed**. The preserved runtime numbers were captured
-  before the subsequent review-only completeness/peak-semantics hardening; no
-  new generation or new runtime peak claim was made.
+- Latest source full suite: **510 passed**. The preserved runtime numbers were
+  captured before the subsequent review-only completeness/peak-semantics
+  hardening; no new generation or new runtime peak claim was made.
 - `ruff check .`: passed.
 - Standalone and embedded JavaScript: `node --check` passed; rendered embedded
   template has no unresolved placeholders.

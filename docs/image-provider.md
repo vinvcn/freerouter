@@ -214,12 +214,14 @@ Memory is reported in MiB using three distinct Linux process-tree measurements:
 - **RSS**: resident set size; includes shared pages in every process that maps
   them and therefore overstates the sum for multi-process Chrome.
 
-A dedicated low-frequency thread samples `/proc` and publishes cached snapshots;
-HTTP reads never perform the memory scans on the synchronous event loop.
-Sampling starts only after provider startup and page adoption have completed.
-The first sample then establishes a process baseline and is not recorded as a
-peak; subsequent samples are retained. The UI
-shows current PSS/USS/RSS, per-component details, and peaks retained since each
+A dedicated low-frequency thread samples `/proc` every five seconds and
+publishes cached snapshots; HTTP reads never perform the memory scans on the
+synchronous event loop. Sampling starts only after provider startup and page
+adoption have completed. The first sample then establishes a process baseline
+and is not recorded as a peak; subsequent complete samples are retained.
+Incomplete local samples do not advance history or lifetime peaks, and their
+current totals are withheld rather than presenting a partial sum as complete.
+The UI shows current PSS/USS/RSS, per-component details, and peaks retained since each
 process started. For the dual-worker frontend, `peak_*` is the sum of each
 component's lifetime maximum, **not** a simultaneous whole-stack historical
 peak; `peak_scope` and the UI state this explicitly. The frontend contributes
@@ -246,7 +248,7 @@ python3 -m pytest -q
 ruff check .
 ```
 
-Final full-suite result: **385 passed**; Ruff passed. Standalone and embedded
+Final full-suite result: **510 passed**; Ruff passed. Standalone and embedded
 JavaScript passed `node --check`, and neither rendered page contains unresolved
 template placeholders. Resource/parallel-generation evidence is in
 [`resource-peaks/`](../reports/acceptance/nvidia-image-provider/resource-peaks/README.md).

@@ -740,6 +740,47 @@ def test_explicit_cancellation_before_deadline_is_not_a_timeout(tmp_path):
     asyncio.run(scenario())
 
 
+def test_cancellation_during_timeout_cleanup_is_not_converted_to_timeout(tmp_path):
+    service = provider(tmp_path)
+    service.cfg = ImageConfig(
+        cdp_ws="ws://owned",
+        output_dir=tmp_path / "output",
+        local_api_key="secret",
+        request_timeout_s=0.02,
+    )
+
+    async def scenario():
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def block(job, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        service.browser.run = block
+        task = asyncio.create_task(service.generate(
+            {"model": IMAGE_MODELS[0].public_id, "prompt": "fox"},
+            editing=False,
+        ))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+        assert metrics["errors_total"] == 1
+
+    asyncio.run(scenario())
+
+
 def test_local_queue_limit_and_timeout_cover_waiting_time(tmp_path):
     service = provider(tmp_path)
     service.cfg = ImageConfig(
@@ -839,6 +880,9 @@ def test_distributed_timeout_drains_worker_before_reuse(tmp_path):
             metrics = service.metrics.snapshot()
             assert metrics["active_requests"] == 1
             assert metrics["running_requests"] == 1
+            from dataclasses import replace
+
+            service.cfg = replace(service.cfg, request_timeout_s=1)
             waiter = asyncio.create_task(service.generate(
                 {"model": IMAGE_MODELS[0].public_id, "prompt": "second"},
                 editing=False,
@@ -984,6 +1028,68 @@ def test_distributed_waiter_deadline_releases_reserved_slot(tmp_path):
         assert metrics["successes_total"] == 1
         assert metrics["errors_total"] == 1
         assert metrics["client_timeouts_total"] == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_cancellation_at_worker_task_registration_releases_lock_and_metrics(
+    tmp_path, monkeypatch, queued
+):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def post(self, url, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            return httpx.Response(200, json={"images": [{"id": "test-image"}]})
+
+    async def scenario():
+        client = Client()
+        service.configure_workers([("http://worker-1", client)])
+        worker = service.workers[0]
+        original_generate = service._worker_generate
+        original_create = asyncio.create_task
+        active = None
+
+        if queued:
+            active = original_create(service.generate(
+                {"model": IMAGE_MODELS[0].public_id, "prompt": "active"},
+                editing=False,
+            ))
+            await asyncio.wait_for(client.started.wait(), timeout=1)
+
+        def fail_at_forward(coro, **kwargs):
+            if getattr(coro, "__qualname__", "") == original_generate.__qualname__:
+                coro.close()
+                raise asyncio.CancelledError
+            return original_create(coro, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_task", fail_at_forward)
+        task = original_create(service.generate(
+            {"model": IMAGE_MODELS[0].public_id, "prompt": "fox"},
+            editing=False,
+        ))
+        if queued:
+            for _ in range(100):
+                if service.metrics.waiting:
+                    break
+                await asyncio.sleep(0.01)
+            assert service.metrics.waiting == 1
+            client.release.set()
+            await asyncio.wait_for(active, timeout=1)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not worker.lock.locked()
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+        assert metrics["waiting_requests"] == 0
+        assert metrics["errors_total"] == 0
 
     asyncio.run(scenario())
 
@@ -1274,6 +1380,9 @@ async def test_resources_mark_unavailable_workers_as_incomplete(tmp_path):
     assert data["complete"] is False
     assert data["errors"] == {"worker-2": "RuntimeError"}
     assert data["pss_mb"] == 700.0
+    assert data["peak_pss_mb"] is None
+    assert data["peak_uss_mb"] is None
+    assert data["peak_rss_mb"] is None
     assert len(data["workers"]) == 1
 
 

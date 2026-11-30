@@ -118,6 +118,94 @@ def test_missing_owned_chrome_is_not_a_complete_zero_sample(monkeypatch):
     assert snapshot["errors"] == {"chrome": "process_tree_missing"}
 
 
+def test_disappearing_owned_process_does_not_advance_history_or_peaks(monkeypatch):
+    import psutil
+
+    mib = 1024 * 1024
+
+    class Process:
+        def __init__(self, pid, *, disappear=False):
+            self.pid = pid
+            self.disappear = disappear
+
+        def cpu_times(self):
+            return (0.25, 0.25)
+
+        def memory_full_info(self):
+            if self.disappear:
+                raise psutil.NoSuchProcess(self.pid)
+            return SimpleNamespace(rss=300*mib, pss=100*mib, uss=80*mib)
+
+    child = Process(11)
+    monitor = ResourceMonitor("/owned/profile")
+    monkeypatch.setattr(monitor, "provider_pid", 10)
+    monkeypatch.setattr(
+        monitor, "_processes", lambda: [Process(10), child]
+    )
+    monitor.sample(force=True)
+    established = monitor.sample(force=True)
+    assert established["peak_pss_mb"] == 200.0
+    assert len(established["history"]) == 1
+
+    child.disappear = True
+    snapshot = monitor.sample(force=True)
+    assert snapshot["complete"] is False
+    assert snapshot["errors"]["chrome"] == "process_read_failed"
+    assert snapshot["pss_mb"] is None
+    assert snapshot["rss_mb"] is None
+    assert snapshot["uss_mb"] is None
+    assert snapshot["processes"] is None
+    assert snapshot["peak_pss_mb"] == 200.0
+    assert snapshot["history"] == established["history"]
+
+
+def test_partial_chrome_tree_enumeration_is_incomplete(monkeypatch):
+    import psutil
+
+    mib = 1024 * 1024
+
+    class Process:
+        def __init__(self, pid, args=(), *, children=(), child_error=None):
+            self.pid = pid
+            self.args = list(args)
+            self._children = list(children)
+            self.child_error = child_error
+
+        def cmdline(self):
+            return self.args
+
+        def children(self, recursive=True):
+            if self.child_error is not None:
+                raise self.child_error
+            return self._children
+
+        def cpu_times(self):
+            return (0.25, 0.25)
+
+        def memory_full_info(self):
+            return SimpleNamespace(rss=100*mib, pss=50*mib, uss=40*mib)
+
+    profiles = ["/owned/one", "/owned/two"]
+    provider = Process(1)
+    readable = Process(10, ["chrome", f"--user-data-dir={profiles[0]}"], children=[Process(11)])
+    inaccessible = Process(
+        20,
+        ["chrome", f"--user-data-dir={profiles[1]}"],
+        child_error=psutil.AccessDenied(20),
+    )
+    monitor = ResourceMonitor(profiles)
+    monkeypatch.setattr(monitor, "provider_pid", 1)
+    monkeypatch.setattr(
+        "nim_openai.image_resources.psutil.process_iter",
+        lambda attrs: [provider, readable, inaccessible],
+    )
+    snapshot = monitor.sample(force=True)
+    assert snapshot["complete"] is False
+    assert snapshot["errors"]["chrome"] == "process_tree_read_failed"
+    assert snapshot["pss_mb"] is None
+    assert snapshot["peak_pss_mb"] == 0.0
+
+
 def test_component_peaks_are_independent_maxima(monkeypatch):
     mib = 1024 * 1024
     samples = iter(((10, 10), (10, 10), (100, 10), (100, 10),
@@ -174,6 +262,10 @@ def test_stale_sampling_failure_is_not_a_complete_snapshot(monkeypatch):
     snapshot = monitor.snapshot()
     assert snapshot["complete"] is False
     assert snapshot["errors"]["sampling"] == "OSError"
+    assert snapshot["pss_mb"] is None
+    assert snapshot["rss_mb"] is None
+    assert snapshot["uss_mb"] is None
+    assert snapshot["processes"] is None
     monitor.close()
 
 
@@ -189,7 +281,7 @@ def test_first_resource_sample_establishes_baseline_without_peak(monkeypatch):
         def memory_full_info(self):
             return SimpleNamespace(rss=300*mib, pss=100*mib, uss=80*mib)
 
-    monitor = ResourceMonitor("/owned/profile")
+    monitor = ResourceMonitor([])
     monkeypatch.setattr(monitor, "provider_pid", 10)
     monkeypatch.setattr(monitor, "_processes", lambda: [Process()])
     first = monitor.sample(force=True)
@@ -218,7 +310,7 @@ def test_snapshot_reads_background_sample_without_blocking_event_loop(monkeypatc
                 assert release.wait(2)
             return SimpleNamespace(rss=300*mib, pss=100*mib, uss=80*mib)
 
-    monitor = ResourceMonitor("/owned/profile", interval_s=0.01)
+    monitor = ResourceMonitor([], interval_s=0.01)
     monkeypatch.setattr(monitor, "provider_pid", 10)
     monkeypatch.setattr(monitor, "_processes", lambda: [Process()])
     monitor.start()

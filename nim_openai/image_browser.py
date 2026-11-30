@@ -636,7 +636,7 @@ async def adopt_pages(
             if desired is not None and desired.get(model.public_id) is not None:
                 desired_enabled = bool(desired[model.public_id])
             page.enabled = model.available and desired_enabled
-            page.frozen = not ready or not page.enabled
+            page.frozen = True
             page.last_error = (
                 None
                 if ready

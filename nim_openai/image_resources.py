@@ -12,11 +12,14 @@ from typing import Any
 import psutil
 
 
+TOTAL_KEYS = ("cpu_percent", "rss_mb", "pss_mb", "uss_mb", "processes")
+
+
 class ResourceMonitor:
     """Sample owned processes off the HTTP path and serve immutable snapshots."""
 
     def __init__(
-        self, chrome_profile: str | list[str], *, interval_s: float = 2.0
+        self, chrome_profile: str | list[str], *, interval_s: float = 5.0
     ) -> None:
         self.chrome_profiles = (
             [chrome_profile] if isinstance(chrome_profile, str) else chrome_profile
@@ -48,23 +51,37 @@ class ResourceMonitor:
         self._chrome: dict[str, Any] = {}
         self._errors: dict[str, str] = {"sampling": "pending"}
         self._sampling_error: str | None = None
+        self._enumeration_errors: dict[str, str] = {}
 
     def _processes(self) -> list[psutil.Process]:
         owned: dict[int, psutil.Process] = {}
+        matched_profiles: set[str] = set()
+        self._enumeration_errors = {}
         for proc in psutil.process_iter(("pid", "cmdline")):
+            profiles: set[str] = set()
             try:
                 if proc.pid == self.provider_pid:
                     owned[proc.pid] = proc
                     continue
                 cmd = proc.cmdline()
-                if any(
-                    f"--user-data-dir={profile}" in cmd
+                profiles = {
+                    profile
                     for profile in self.chrome_profiles
-                ) and not any(arg.startswith("--type=") for arg in cmd):
-                    for child in (proc, *proc.children(recursive=True)):
+                    if f"--user-data-dir={profile}" in cmd
+                }
+                if profiles and not any(arg.startswith("--type=") for arg in cmd):
+                    matched_profiles.update(profiles)
+                    owned[proc.pid] = proc
+                    for child in proc.children(recursive=True):
                         owned[child.pid] = child
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+            except psutil.NoSuchProcess:
+                if profiles:
+                    self._enumeration_errors["chrome"] = "process_tree_read_failed"
+            except psutil.AccessDenied:
+                if profiles:
+                    self._enumeration_errors["chrome"] = "process_tree_read_failed"
+        if any(profile not in matched_profiles for profile in self.chrome_profiles):
+            self._enumeration_errors["chrome"] = "process_tree_missing"
         return list(owned.values())
 
     def sample(self, *, force: bool = False) -> dict[str, Any]:
@@ -78,11 +95,15 @@ class ResourceMonitor:
             for label in ("provider", "chrome")
         }
         current: dict[int, float] = {}
-        for proc in self._processes():
+        processes = self._processes()
+        errors = dict(self._enumeration_errors)
+        for proc in processes:
             try:
                 ticks = sum(proc.cpu_times()[:2])
                 memory = proc.memory_full_info()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
+                label = "provider" if proc.pid == self.provider_pid else "chrome"
+                errors[label] = "process_read_failed"
                 continue
             current[proc.pid] = ticks
             label = "provider" if proc.pid == self.provider_pid else "chrome"
@@ -93,11 +114,10 @@ class ResourceMonitor:
             for key in ("rss", "pss", "uss"):
                 group[f"{key}_mb"] += getattr(memory, key) / 1048576
 
-        errors = {}
         if groups["provider"]["processes"] == 0:
-            errors["provider"] = "process_missing"
+            errors.setdefault("provider", "process_missing")
         if self.chrome_profiles and groups["chrome"]["processes"] == 0:
-            errors["chrome"] = "process_tree_missing"
+            errors.setdefault("chrome", "process_tree_missing")
         established = bool(self.previous)
         self.previous = current
         self.last_sample = now
@@ -106,11 +126,11 @@ class ResourceMonitor:
             group["cpu_percent"] = used / elapsed * 100 if elapsed else 0.0
         total = {
             key: round(sum(group[key] for group in groups.values()), 2)
-            for key in ("cpu_percent", "rss_mb", "pss_mb", "uss_mb", "processes")
+            for key in TOTAL_KEYS
         }
         latest = {"ts": time.time(), **total}
         with self._lock:
-            if established:
+            if established and not errors:
                 self.history.append(latest)
                 self.peak_cpu = max(self.peak_cpu, total["cpu_percent"])
                 for label, peaks in self._component_peaks.items():
@@ -162,8 +182,11 @@ class ResourceMonitor:
         errors = dict(self._errors)
         if stale:
             errors["sampling"] = self._sampling_error or "stale"
+        current = dict(self.latest)
+        if errors:
+            current.update(dict.fromkeys(TOTAL_KEYS))
         return {
-            **self.latest,
+            **current,
             "complete": not errors,
             "errors": errors,
             "peak_cpu_percent": round(self.peak_cpu, 2),

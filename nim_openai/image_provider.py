@@ -108,11 +108,7 @@ class ImageMetrics:
             self.waiting = max(0, self.waiting - 1)
 
     def fail(self, error: str, *, running: bool) -> None:
-        self.active = max(0, self.active - 1)
-        if running:
-            self.running = max(0, self.running - 1)
-        else:
-            self.waiting = max(0, self.waiting - 1)
+        self.discard(running=running)
         self.failed += 1
         self.last_error = error[:500]
 
@@ -517,7 +513,8 @@ class ImageProvider:
                     component[key] for component in peak_components
                     if component[key] is not None
                 ), 2)
-                if all(component[key] is not None for component in peak_components)
+                if not errors
+                and all(component[key] is not None for component in peak_components)
                 else None
                 for key in ("pss_mb", "uss_mb", "rss_mb")
             },
@@ -623,16 +620,16 @@ class ImageProvider:
                 raise OpenAIError(
                     "image request queue is full", status_code=429, code="queue_full"
                 )
-            queued = self.metrics.active >= self.parallelism
-            self.metrics.start(queued)
-            if queued:
+            was_queued = self.metrics.active >= self.parallelism
+            self.metrics.start(was_queued)
+            if was_queued:
                 self.metrics.waiting += 1
             else:
                 self.metrics.running += 1
         deadline = "image request exceeded the provider deadline"
         state = {
-            "queued": queued,
-            "running": not queued,
+            "was_queued": was_queued,
+            "running": not was_queued,
             "forwarded": False,
             "settled": False,
         }
@@ -662,7 +659,7 @@ class ImageProvider:
             if self.workers:
                 self.metrics.client_timeouts += 1
                 if not state["forwarded"] and not state["settled"]:
-                    self.metrics.fail(deadline, running=not queued)
+                    self.metrics.fail(deadline, running=state["running"])
                     state["settled"] = True
             elif not state["settled"]:
                 self.metrics.fail(deadline, running=state["running"])
@@ -676,7 +673,7 @@ class ImageProvider:
                 self.metrics.discard(running=state["running"])
                 state["settled"] = True
             elif self.workers and not state["forwarded"] and not state["settled"]:
-                self.metrics.discard(running=not queued)
+                self.metrics.discard(running=state["running"])
                 state["settled"] = True
             self._save_metrics()
             raise
@@ -688,7 +685,7 @@ class ImageProvider:
                 state["settled"] = True
             elif self.workers and not state["forwarded"] and not state["settled"]:
                 self.metrics.fail(
-                    str(exc) or "request did not start", running=not queued
+                    str(exc) or "request did not start", running=state["running"]
                 )
                 state["settled"] = True
             self._save_metrics()
@@ -708,16 +705,21 @@ class ImageProvider:
         started: float,
     ) -> dict[str, Any]:
         worker = await self._acquire_worker()
-        if state["queued"]:
-            self.metrics.start_running()
-            state["running"] = True
-        state["forwarded"] = True
-        path = "/v1/images/edits" if editing else "/v1/images/generations"
-        task = asyncio.create_task(
-            self._worker_generate(worker, path, body, started, state)
-        )
-        self._worker_tasks.add(task)
-        task.add_done_callback(self._worker_tasks.discard)
+        try:
+            if state["was_queued"]:
+                self.metrics.start_running()
+                state["running"] = True
+            path = "/v1/images/edits" if editing else "/v1/images/generations"
+            task = asyncio.create_task(
+                self._worker_generate(worker, path, body, started, state)
+            )
+            self._worker_tasks.add(task)
+            task.add_done_callback(self._worker_tasks.discard)
+            state["forwarded"] = True
+        except BaseException:
+            if not state["forwarded"]:
+                worker.lock.release()
+            raise
         return await asyncio.shield(task)
 
     async def _worker_generate(
@@ -784,10 +786,10 @@ class ImageProvider:
             await asyncio.sleep(0.02)
 
     async def _generate_local(self, job, state: dict[str, Any]) -> dict[str, Any]:
-        if not state["queued"]:
+        if not state["was_queued"]:
             state["forwarded"] = True
         async with self._queue:
-            if state["queued"]:
+            if state["was_queued"]:
                 self.metrics.start_running()
                 state["running"] = True
             state["forwarded"] = True

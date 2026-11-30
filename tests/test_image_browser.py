@@ -105,6 +105,44 @@ async def test_adoption_retains_unavailable_diagnostics_and_never_uses_url_alone
 
 
 @pytest.mark.asyncio
+async def test_available_adopted_page_starts_frozen_like_a_new_page():
+    class AdoptionCDP:
+        def __init__(self):
+            self.calls = []
+
+        async def send(self, method, params=None, **kwargs):
+            self.calls.append((method, params, kwargs))
+            if method == "Target.getTargets":
+                return {"targetInfos": [{
+                    "type": "page",
+                    "targetId": "owned-flux",
+                    "url": IMAGE_MODELS[0].page_url,
+                    "browserContextId": "flux-context",
+                }]}
+            return {}
+
+        async def attach(self, target_id):
+            return target_id
+
+        async def evaluate(self, sid, expression, **kwargs):
+            return {
+                "owner": '{"model":"playground-image/black-forest-labs/flux-3-image-klein","node":"Hongkong-02"}',
+                "run": True,
+                "hcaptcha": "object",
+                "widget": True,
+            }
+
+    cdp = AdoptionCDP()
+    pages = await adopt_pages(cdp, [IMAGE_MODELS[0]], node_label="Hongkong-02")
+    assert pages[IMAGE_MODELS[0].public_id].frozen is True
+    assert [
+        (method, params["state"])
+        for method, params, _ in cdp.calls
+        if method == "Page.setWebLifecycleState"
+    ] == [("Page.setWebLifecycleState", "frozen")]
+
+
+@pytest.mark.asyncio
 async def test_stale_page_is_rebuilt_before_minting(monkeypatch):
     browser, cdp, model = make_browser()
     stale = browser.pages[model.public_id]

@@ -2337,6 +2337,55 @@ def test_overview_images_summary_is_separate_from_text_providers(dash) -> None:
     assert "不折算为文本 TPS" in html
 
 
+def test_images_same_origin_guard_does_not_change_legacy_post_routes(
+    dash, monkeypatch
+) -> None:
+    calls = []
+
+    def fake_control(payload):
+        calls.append(("control", payload))
+        return 200, {"ok": True}
+
+    def fake_go_settings(payload, path="/control/opencode-go/settings"):
+        calls.append((path, payload))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dash, "control_action", fake_control)
+    monkeypatch.setattr(dash, "opencode_go_settings_action", fake_go_settings)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        for path in (
+            "/api/control/models",
+            "/api/opencode-go/settings",
+            "/api/opencode-go/test",
+        ):
+            request = urllib.request.Request(
+                base + path,
+                data=b'{"model":"x"}',
+                headers={
+                    "content-type": "application/json",
+                    "host": "attacker.invalid",
+                    "sec-fetch-site": "same-site",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                assert resp.status == 200
+                assert json.load(resp)["ok"] is True
+        assert [call[0] for call in calls] == [
+            "control",
+            "/control/opencode-go/settings",
+            "/control/opencode-go/test",
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_image_http_security_and_management_routes(dash, monkeypatch) -> None:
     monkeypatch.setattr(dash, "images_page", lambda: "<html>embedded images</html>")
     upstream_calls = []

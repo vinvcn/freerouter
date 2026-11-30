@@ -4518,17 +4518,18 @@ class Handler(BaseHTTPRequestHandler):
         }:
             self.send_error(404)
             return
-        rejected = _same_origin_post(self.headers)
-        if rejected is not None:
-            status, result = rejected
-            body = json.dumps(result).encode("utf-8")
-            self.send_response(status)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.send_header("cache-control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-            return
+        if path in IMAGE_POST_ROUTES:
+            rejected = _same_origin_post(self.headers)
+            if rejected is not None:
+                status, result = rejected
+                body = json.dumps(result).encode("utf-8")
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.send_header("cache-control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
         try:
             length = int(self.headers.get("content-length", "0"))
         except ValueError:
