@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
@@ -74,6 +76,25 @@ def same_origin(request: Request) -> None:
         )
 
 
+T = TypeVar("T")
+
+
+async def run_until_disconnect(request: Request, operation: Awaitable[T]) -> T:
+    task = asyncio.create_task(operation)
+    try:
+        while not task.done():
+            if await request.is_disconnected():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise asyncio.CancelledError
+            await asyncio.sleep(0.05)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 def route(name: str):
     async def endpoint(request: Request) -> Response:
         provider: ImageProvider = request.app.state.provider
@@ -121,12 +142,18 @@ def route(name: str):
             if name == "models":
                 return JSONResponse({"object": "list", "data": provider.models()})
             if name == "generate":
+                body = await body_json(request)
                 return JSONResponse(
-                    await provider.generate(await body_json(request), editing=False)
+                    await run_until_disconnect(
+                        request, provider.generate(body, editing=False)
+                    )
                 )
             if name == "edit":
+                body = await edit_body(request)
                 return JSONResponse(
-                    await provider.generate(await edit_body(request), editing=True)
+                    await run_until_disconnect(
+                        request, provider.generate(body, editing=True)
+                    )
                 )
             if name == "health":
                 return JSONResponse(await provider.health())
