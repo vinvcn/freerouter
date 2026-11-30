@@ -200,13 +200,13 @@ async def test_stale_preserves_all_success_metadata(tmp_path):
     store.close()
 
 
-@pytest.mark.parametrize("response,kind", [
-    (document("rate limited", isError=True), "error"),
-    (document("Documentation not found or not finalized for this library"), "empty"),
-    (document("library source is being indexed"), "empty"),
+@pytest.mark.parametrize("response,reason", [
+    (document("rate limited", isError=True), "upstream_error"),
+    (document("Documentation not found or not finalized for this library"), "upstream_empty"),
+    (document("library source is being indexed"), "upstream_empty"),
 ])
 @pytest.mark.asyncio
-async def test_non_document_response_does_not_pollute_success_cache(tmp_path, response, kind):
+async def test_non_document_response_does_not_pollute_success_cache(tmp_path, response, reason):
     clock = Clock()
     upstream = FakeUpstream([document("previous success"), response])
     store, proxy = make_proxy(tmp_path, upstream, clock)
@@ -214,7 +214,7 @@ async def test_non_document_response_does_not_pollute_success_cache(tmp_path, re
     clock.advance(86401)
     result = await proxy.call_tool("query-docs", ARGS)
     assert result.outcome == "STALE"
-    assert result.error == kind
+    assert result.error == reason
     assert store.get(proxy.key("query-docs", ARGS))["content_hash"] == initial.entry["content_hash"]
     assert store.get(proxy.key("query-docs", ARGS))["last_fetched_at"] == initial.entry["last_fetched_at"]
     store.close()
@@ -229,10 +229,9 @@ async def test_task_result_is_not_cached_as_complete_document(tmp_path):
     ])
     store, proxy = make_proxy(tmp_path, upstream, clock)
     first = await proxy.call_tool("query-docs", ARGS)
-    assert first.outcome == "SKIPPED"
-    assert first.error == "unsupported"
+    assert first.outcome == "ERROR"
+    assert first.error == "upstream_unsupported"
     assert first.result["isError"] is True
-    assert "unsupported incomplete result" in first.result["content"][0]["text"]
     assert store.get(proxy.key("query-docs", ARGS)) is None
     second = await proxy.call_tool("query-docs", ARGS)
     assert second.outcome == "INITIAL"
@@ -252,6 +251,26 @@ async def test_error_without_cache_is_not_replayed(tmp_path):
     second = await proxy.call_tool("query-docs", ARGS)
     assert second.outcome == "INITIAL"
     assert len(upstream.calls) == 2
+    store.close()
+
+
+def test_zero_upstream_error_is_not_a_local_hit(tmp_path):
+    store = CacheStore(tmp_path / "cache.sqlite3")
+    store.record_request(
+        cache_key="missing",
+        principal="principal",
+        tool_name="query-docs",
+        created_at=1000.0,
+        outcome="ERROR",
+        upstream_attempts=0,
+        error_kind="ValueError",
+    )
+    summary = store.summary()
+    assert summary["requests"] == 1
+    assert summary["upstream_attempts"] == 0
+    assert summary["local_serves"] == 0
+    assert summary["request_errors"] == 1
+    assert summary["hit_rate"] == 0
     store.close()
 
 
@@ -276,9 +295,48 @@ async def test_expired_parallel_requests_share_one_refresh(tmp_path):
     assert len(upstream.calls) == 1
     upstream.release.set()
     results = await asyncio.gather(*tasks)
-    assert all(result.outcome == "CHANGED" for result in results)
+    assert results[0].outcome == "CHANGED"
+    assert all(result.outcome == "COALESCED" for result in results[1:])
+    assert sum(result.upstream_attempts for result in results) == 1
     assert len(upstream.calls) == 1
     assert store.get(proxy.key("query-docs", ARGS))["revision"] == 2
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_leader_still_counts_started_upstream_attempt(tmp_path):
+    clock = Clock()
+    upstream = FakeUpstream([document("old")])
+    store, proxy = make_proxy(tmp_path, upstream, clock)
+    await proxy.call_tool("query-docs", ARGS)
+    clock.advance(86401)
+    upstream.calls.clear()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(name, arguments):
+        upstream.calls.append((name, dict(arguments)))
+        started.set()
+        await release.wait()
+        return document("new")
+
+    upstream.call_tool = slow
+    leader = asyncio.create_task(proxy.call_tool("query-docs", ARGS))
+    await asyncio.wait_for(started.wait(), 1)
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    release.set()
+    key = proxy.key("query-docs", ARGS)
+    for _ in range(100):
+        if store.get(key)["result"]["content"][0]["text"] == "new":
+            break
+        await asyncio.sleep(.01)
+
+    events = store.events(cache_key=key)
+    cancelled = next(event for event in events if event["outcome"] == "CANCELLED")
+    assert cancelled["upstream_attempts"] == 1
+    assert store.summary()["upstream_attempts"] == 2
+    assert store.summary()["request_errors"] == 1
     store.close()
 
 
@@ -308,7 +366,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_refresh(tmp_path):
     assert not survivor.done()
     release.set()
     result = await survivor
-    assert result.outcome == "CHANGED"
+    assert result.outcome in {"CHANGED", "COALESCED"}
     assert len(upstream.calls) == 1
     clock.advance(86401)
     assert store.get(proxy.key("query-docs", ARGS))["last_fetched_at"] == clock.value - 86401
@@ -399,6 +457,287 @@ def test_concurrent_legacy_history_migration(tmp_path):
     assert all(kind == "ok" for kind, _ in results), results
     with CacheStore(path) as store:
         assert store.history("orphan-key")[0]["principal"] == ""
+
+
+def test_try_acquire_refresh_rechecks_freshness_atomically(tmp_path):
+    import asyncio
+
+    clock = Clock()
+    upstream = FakeUpstream([document("fresh")])
+    store, proxy = make_proxy(tmp_path, upstream, clock)
+    asyncio.run(proxy.call_tool("query-docs", ARGS))
+    key = proxy.key("query-docs", ARGS)
+    before = store.refresh_status(key)
+
+    claim = store.try_acquire_refresh(
+        key,
+        owner="late-process",
+        now=clock.value,
+        lease_seconds=30,
+        ttl_seconds=86400,
+    )
+
+    assert claim is None
+    assert store.refresh_status(key)["generation"] == before["generation"]
+    assert len(upstream.calls) == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_two_processes_share_one_refresh(tmp_path):
+    clock = Clock()
+    path = tmp_path / "shared.sqlite3"
+    first_store, second_store = CacheStore(path), CacheStore(path)
+    first_upstream, second_upstream = FakeUpstream([document("old")]), FakeUpstream()
+    first = CacheProxy(
+        store=first_store, upstream=first_upstream, secret=SECRET,
+        credential="same", now=clock, refresh_lease_seconds=30,
+    )
+    second = CacheProxy(
+        store=second_store, upstream=second_upstream, secret=SECRET,
+        credential="same", now=clock, refresh_lease_seconds=30,
+        poll_interval_seconds=.01,
+    )
+    await first.call_tool("query-docs", ARGS)
+    clock.advance(86401)
+    first_upstream.calls.clear()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(name, arguments):
+        first_upstream.calls.append((name, dict(arguments)))
+        started.set()
+        await release.wait()
+        return document("new")
+
+    first_upstream.call_tool = slow
+    leader = asyncio.create_task(first.call_tool("query-docs", ARGS))
+    await asyncio.wait_for(started.wait(), 1)
+    waiter = asyncio.create_task(second.call_tool("query-docs", ARGS))
+    await asyncio.sleep(.05)
+    assert len(first_upstream.calls) == 1
+    assert not second_upstream.calls
+    release.set()
+    results = await asyncio.gather(leader, waiter)
+    assert results[0].outcome == "CHANGED"
+    assert results[1].outcome == "COALESCED"
+    assert results[1].upstream_attempts == 0
+    assert first_store.summary()["requests"] == 3
+    assert first_store.summary()["upstream_attempts"] == 2
+    first_store.close()
+    second_store.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_claim_takeover_rejects_late_old_response(tmp_path):
+    clock = Clock()
+    path = tmp_path / "takeover.sqlite3"
+    old_store, new_store = CacheStore(path), CacheStore(path)
+    old_upstream, new_upstream = FakeUpstream([document("base")]), FakeUpstream()
+    old = CacheProxy(
+        store=old_store, upstream=old_upstream, secret=SECRET, credential="same",
+        now=clock, refresh_lease_seconds=10, poll_interval_seconds=.01,
+    )
+    new = CacheProxy(
+        store=new_store, upstream=new_upstream, secret=SECRET, credential="same",
+        now=clock, refresh_lease_seconds=10, poll_interval_seconds=.01,
+    )
+    await old.call_tool("query-docs", ARGS)
+    clock.advance(86401)
+    old_upstream.calls.clear()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_old(name, arguments):
+        old_upstream.calls.append((name, dict(arguments)))
+        started.set()
+        await release.wait()
+        return document("obsolete")
+
+    async def current(name, arguments):
+        new_upstream.calls.append((name, dict(arguments)))
+        return document("current")
+
+    old_upstream.call_tool = slow_old
+    new_upstream.call_tool = current
+    stale_task = asyncio.create_task(old.call_tool("query-docs", ARGS))
+    await asyncio.wait_for(started.wait(), 1)
+    clock.advance(11)
+    winner = await new.call_tool("query-docs", ARGS)
+    assert winner.outcome == "CHANGED"
+    release.set()
+    late = await stale_task
+    assert late.outcome == "COALESCED"
+    assert late.result["content"][0]["text"] == "current"
+    entry = new_store.get(old.key("query-docs", ARGS))
+    assert entry["result"]["content"][0]["text"] == "current"
+    assert entry["revision"] == 2
+    assert any(event["error_kind"] == "RefreshClaimLost" for event in new_store.history(entry["cache_key"]))
+    old_store.close()
+    new_store.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_leader_after_takeover_returns_newer_result(tmp_path):
+    clock = Clock()
+    path = tmp_path / "failed-takeover.sqlite3"
+    old_store, new_store = CacheStore(path), CacheStore(path)
+    old_upstream, new_upstream = FakeUpstream([document("base")]), FakeUpstream()
+    old = CacheProxy(
+        store=old_store,
+        upstream=old_upstream,
+        secret=SECRET,
+        credential="same",
+        now=clock,
+        refresh_lease_seconds=10,
+        poll_interval_seconds=.01,
+    )
+    new = CacheProxy(
+        store=new_store,
+        upstream=new_upstream,
+        secret=SECRET,
+        credential="same",
+        now=clock,
+        refresh_lease_seconds=10,
+        poll_interval_seconds=.01,
+    )
+    await old.call_tool("query-docs", ARGS)
+    clock.advance(86401)
+    old_upstream.calls.clear()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_old(name, arguments):
+        old_upstream.calls.append((name, dict(arguments)))
+        started.set()
+        await release.wait()
+        raise TimeoutError("old leader failed")
+
+    async def current(name, arguments):
+        new_upstream.calls.append((name, dict(arguments)))
+        return document("current")
+
+    old_upstream.call_tool = slow_old
+    new_upstream.call_tool = current
+    stale_task = asyncio.create_task(old.call_tool("query-docs", ARGS))
+    await asyncio.wait_for(started.wait(), 1)
+    clock.advance(11)
+    winner = await new.call_tool("query-docs", ARGS)
+    assert winner.outcome == "CHANGED"
+    release.set()
+    late = await stale_task
+    assert late.outcome == "COALESCED"
+    assert late.result["content"][0]["text"] == "current"
+    old_store.close()
+    new_store.close()
+
+
+def test_retention_and_request_summary(tmp_path):
+    import asyncio
+
+    clock = Clock(1_000_000)
+    upstream = FakeUpstream([document("one")])
+    store, proxy = make_proxy(tmp_path, upstream, clock)
+    asyncio.run(proxy.call_tool("query-docs", ARGS))
+    key = proxy.key("query-docs", ARGS)
+    clock.advance(3600)
+    asyncio.run(proxy.call_tool("query-docs", ARGS))
+    summary = store.summary()
+    assert summary["requests"] == 2
+    assert summary["upstream_attempts"] == 1
+    assert summary["local_serves"] == 1
+    assert summary["hit_rate"] == .5
+    assert store.get(key)["last_accessed_at"] == clock.value
+    removed = store.prune(now=clock.value + 181 * 86400, unused_days=90, history_days=180)
+    assert removed["entries"] == 1
+    assert removed["history"] == 1
+    assert removed["events"] == 2
+    assert store.get(key) is None
+    store.close()
+
+
+def test_prune_expires_live_entry_claims_and_cleans_old_attempts(tmp_path):
+    import asyncio
+
+    clock = Clock()
+    upstream = FakeUpstream([document("one")])
+    store, proxy = make_proxy(tmp_path, upstream, clock)
+    asyncio.run(proxy.call_tool("query-docs", ARGS))
+    key = proxy.key("query-docs", ARGS)
+    clock.advance(86401)
+    claim = store.try_acquire_refresh(
+        key,
+        owner="abandoned-worker",
+        now=clock.value,
+        lease_seconds=10,
+        ttl_seconds=86400,
+    )
+    assert claim is not None
+    clock.advance(181 * 86400)
+    store.touch(key, clock.value)
+
+    store.prune(now=clock.value, unused_days=90, history_days=180)
+
+    assert store.get(key) is not None
+    status = store.refresh_status(key)
+    assert status["generation"] == claim.generation
+    assert status["status"] == "done"
+    assert status["outcome"] == "ABANDONED"
+    assert status["error_kind"] == "LeaseExpired"
+    assert store.refresh_attempt(key, claim.generation) is None
+    replacement = store.try_acquire_refresh(
+        key,
+        owner="replacement-worker",
+        now=clock.value,
+        lease_seconds=30,
+        ttl_seconds=1,
+    )
+    assert replacement is not None
+    assert replacement.generation == claim.generation + 1
+    store.close()
+
+
+def test_prune_removes_orphan_claims_and_expired_running_claims(tmp_path):
+    import asyncio
+
+    clock = Clock()
+    upstream = FakeUpstream([document("one")])
+    store, proxy = make_proxy(tmp_path, upstream, clock)
+    asyncio.run(proxy.call_tool("query-docs", ARGS))
+    key = proxy.key("query-docs", ARGS)
+
+    orphan = store.try_acquire_refresh(
+        "orphan-key",
+        owner="failed-process",
+        now=clock.value,
+        lease_seconds=10,
+        ttl_seconds=86400,
+    )
+    store.record_failure(
+        cache_key="orphan-key",
+        principal=proxy.principal,
+        trigger="MISS",
+        requested_at=clock.value,
+        completed_at=clock.value,
+        error_kind="TimeoutError",
+        claim=orphan,
+    )
+
+    clock.advance(86401)
+    running = store.try_acquire_refresh(
+        key,
+        owner="abandoned-process",
+        now=clock.value,
+        lease_seconds=10,
+        ttl_seconds=86400,
+    )
+    assert running is not None
+    clock.advance(91 * 86400 + 11)
+
+    store.prune(now=clock.value, unused_days=90, history_days=180)
+
+    assert store.get(key) is None
+    assert store.refresh_status(key) is None
+    assert store.refresh_status("orphan-key") is None
+    assert store.refresh_attempt("orphan-key", orphan.generation) is None
+    store.close()
 
 
 @pytest.mark.asyncio

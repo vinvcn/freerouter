@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 from mcp import Client
 
@@ -106,6 +108,74 @@ async def test_remote_client_headers_and_tool_result_round_trip(monkeypatch):
     # Calls outside an explicit context are lazy, not an error.
     await upstream.call_tool("query-docs", {})
     assert len(captured) > 0
+
+
+def test_main_prunes_retained_data_before_starting_server(monkeypatch, tmp_path):
+    import time
+
+    from context7_mcp import __main__ as cli
+    from context7_mcp.identity import cache_key, content_hash, load_or_create_secret
+    from context7_mcp.results import result_size
+
+    cache_path = tmp_path / "cache.sqlite3"
+    secret_path = tmp_path / "hmac-secret"
+    secret = load_or_create_secret(secret_path)
+    principal = "principal"
+    key = cache_key(
+        secret,
+        endpoint="https://mcp.context7.com/mcp",
+        principal=principal,
+        tool_name="query-docs",
+        arguments={"libraryId": "/org/docs", "query": "old"},
+    )
+    result = {"content": [{"type": "text", "text": "old"}]}
+    old = time.time() - 91 * 86400
+    with CacheStore(cache_path) as store:
+        store.record_success(
+            cache_key=key,
+            endpoint="https://mcp.context7.com/mcp",
+            principal=principal,
+            tool_name="query-docs",
+            arguments={"libraryId": "/org/docs", "query": "old"},
+            result=result,
+            content_hash=content_hash(result),
+            response_bytes=result_size(result),
+            trigger="MISS",
+            requested_at=old,
+            fetched_at=old,
+        )
+
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(cache_path))
+    monkeypatch.setenv("CONTEXT7_CACHE_SECRET_PATH", str(secret_path))
+    monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
+
+    class FakeUpstream:
+        def __init__(self, endpoint, **kwargs):
+            pass
+
+    class FakeServer:
+        def run(self):
+            with CacheStore(cache_path, read_only=True) as store:
+                assert store.list_entries() == []
+
+    monkeypatch.setattr(cli, "RemoteContext7", FakeUpstream)
+    monkeypatch.setattr(cli, "create_server", lambda proxy: FakeServer())
+
+    cli.main()
+
+
+def test_default_cache_path_is_independent_of_working_directory(monkeypatch, tmp_path):
+    monkeypatch.delenv("CONTEXT7_CACHE_PATH", raising=False)
+    monkeypatch.delenv("CONTEXT7_CACHE_SECRET_PATH", raising=False)
+    monkeypatch.delenv("CONTEXT7_CACHE_HMAC_KEY_FILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    settings = Settings.from_env()
+    assert settings.cache_path == (
+        pathlib.Path(__file__).resolve().parents[1]
+        / ".tmp"
+        / "context7-mcp"
+        / "cache.sqlite3"
+    )
 
 
 def test_settings_defaults_and_validation(monkeypatch, tmp_path):

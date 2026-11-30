@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context7 文档缓存 · NIM 看板</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --panel: #111827;
+    --panel-2: #161f2e;
+    --line: #263244;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --fresh: #3fb950;
+    --expired: #d29922;
+    --refreshing: #58a6ff;
+    --stale: #f0883e;
+    --error: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+  }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {
+    outline: 2px solid var(--refreshing);
+    outline-offset: 2px;
+  }
+  a { color: #79c0ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .shell { max-width: 1500px; margin: auto; padding: 22px 24px 40px; }
+  header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  h1 { margin: 0; font-size: 24px; letter-spacing: -.02em; }
+  h2 { margin: 0; font-size: 16px; }
+  p { margin: 4px 0 0; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .button {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 7px 12px;
+  }
+  .button:hover { border-color: #3b4b63; }
+  .button:disabled { opacity: .55; cursor: wait; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .status::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .status.ok { color: var(--fresh); }
+  .status.bad { color: var(--error); }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(120px, 1fr));
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--refreshing);
+    background: var(--panel);
+    margin-bottom: 18px;
+  }
+  .metric {
+    padding: 13px 15px;
+    border-right: 1px solid var(--line);
+    min-width: 0;
+  }
+  .metric:last-child { border-right: 0; }
+  .metric strong { display: block; font-size: 20px; font-weight: 650; }
+  .metric span { color: var(--muted); font-size: 12px; }
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 18px;
+    align-items: start;
+  }
+  .panel {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    min-width: 0;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .filters {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  input, select {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #0d1522;
+    color: var(--text);
+    padding: 6px 9px;
+    min-width: 0;
+  }
+  input { flex: 1 1 220px; }
+  .table-wrap { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid #1d2735;
+    vertical-align: top;
+  }
+  th {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 550;
+    white-space: nowrap;
+  }
+  tbody tr:hover { background: #141d2b; }
+  .library { font-weight: 600; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .badge::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+  .fresh { color: var(--fresh); }
+  .expired { color: var(--expired); }
+  .refreshing { color: var(--refreshing); }
+  .stale { color: var(--stale); }
+  .error { color: var(--error); }
+  .muted { color: var(--muted); }
+  .hash { color: #a5b4c4; }
+  .empty, .loading {
+    padding: 42px 20px;
+    text-align: center;
+    color: var(--muted);
+  }
+  .events { list-style: none; margin: 0; padding: 0; }
+  .event {
+    display: grid;
+    grid-template-columns: 64px 1fr auto;
+    gap: 9px;
+    padding: 11px 13px;
+    border-bottom: 1px solid #1d2735;
+    align-items: start;
+  }
+  .event:last-child { border-bottom: 0; }
+  .event time { color: var(--muted); font-size: 11px; }
+  .event strong { display: block; font-size: 12px; overflow-wrap: anywhere; }
+  .event small { color: var(--muted); }
+  dialog {
+    width: min(760px, calc(100vw - 32px));
+    max-height: calc(100vh - 48px);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--text);
+    padding: 0;
+  }
+  dialog::backdrop { background: #0009; }
+  .dialog-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .dialog-body { padding: 16px; overflow: auto; }
+  dl {
+    display: grid;
+    grid-template-columns: 190px minmax(0, 1fr);
+    gap: 8px 14px;
+    margin: 0;
+  }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .history { margin-top: 18px; }
+  .history li { padding: 6px 0; border-bottom: 1px solid #1d2735; }
+  @media (max-width: 1100px) {
+    .metrics { grid-template-columns: repeat(3, 1fr); }
+    .metric:nth-child(3) { border-right: 0; }
+    .metric:nth-child(-n+3) { border-bottom: 1px solid var(--line); }
+    .grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .shell { padding: 16px 12px 30px; }
+    .metrics { grid-template-columns: repeat(2, 1fr); }
+    .metric:nth-child(3) { border-right: 1px solid var(--line); }
+    .metric:nth-child(2n) { border-right: 0; }
+    .metric:nth-child(-n+4) { border-bottom: 1px solid var(--line); }
+    dl { grid-template-columns: 1fr; gap: 2px; }
+    dd { margin-bottom: 8px; }
+    th, td { padding: 8px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div>
+      <h1>Context7 文档缓存</h1>
+      <p class="sub">本地只读视图 · 不显示 query 正文、API key 或缓存正文</p>
+    </div>
+    <div class="actions">
+      <span class="status" id="status">读取中</span>
+      <button class="button" id="refresh" type="button">刷新</button>
+      <a class="button" href="/">返回路由看板</a>
+    </div>
+  </header>
+
+  <section class="metrics" aria-label="缓存摘要">
+    <div class="metric"><strong id="entries">–</strong><span>缓存条目</span></div>
+    <div class="metric"><strong id="fresh" class="fresh">–</strong><span>有效缓存</span></div>
+    <div class="metric"><strong id="refreshing" class="refreshing">–</strong><span>正在刷新</span></div>
+    <div class="metric"><strong id="hit-rate">–</strong><span>本地命中率</span></div>
+    <div class="metric"><strong id="size">–</strong><span>数据库体积</span></div>
+    <div class="metric"><strong id="upstream">–</strong><span>累计上游尝试</span></div>
+  </section>
+
+  <div class="grid">
+    <section class="panel" aria-labelledby="entries-heading">
+      <div class="panel-head">
+        <h2 id="entries-heading">缓存条目</h2>
+        <span class="sub" id="result-count">读取中</span>
+      </div>
+      <div class="filters">
+        <input id="search" type="search" placeholder="搜索 library、工具、版本或指纹" aria-label="搜索缓存">
+        <select id="tool" aria-label="工具筛选">
+          <option value="all">全部工具</option>
+          <option value="query-docs">query-docs</option>
+          <option value="resolve-library-id">resolve-library-id</option>
+        </select>
+        <select id="state" aria-label="状态筛选">
+          <option value="all">全部状态</option>
+          <option value="fresh">有效</option>
+          <option value="expired">已过期</option>
+          <option value="refreshing">正在刷新</option>
+        </select>
+      </div>
+      <div class="table-wrap" id="table-wrap">
+        <table>
+          <thead><tr>
+            <th>状态</th><th>Library / 工具</th><th>参数</th><th>最近成功获取</th>
+            <th>TTL</th><th>大小</th><th>最近服务</th><th></th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="empty" hidden>没有匹配的缓存条目</div>
+      <div class="loading" id="loading">正在读取本地缓存…</div>
+    </section>
+
+    <aside class="panel" aria-labelledby="events-heading">
+      <div class="panel-head">
+        <h2 id="events-heading">最近请求</h2>
+        <span class="sub">本地事件</span>
+      </div>
+      <ul class="events" id="events"></ul>
+      <div class="empty" id="events-empty" hidden>暂无请求事件</div>
+    </aside>
+  </div>
+</div>
+
+<dialog id="detail-dialog">
+  <div class="dialog-head">
+    <h2 id="detail-title">缓存详情</h2>
+    <button class="button" id="detail-close" type="button">关闭</button>
+  </div>
+  <div class="dialog-body" id="detail-body"></div>
+</dialog>
+
+<script>
+const state = { summary: null, entries: [], events: [], loading: false };
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+})[char]);
+const fmtBytes = bytes => {
+  if (bytes == null) return "–";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+};
+const fmtDuration = seconds => {
+  if (seconds == null) return "–";
+  if (seconds <= 0) return "已到期";
+  if (seconds < 3600) return `${Math.max(1, Math.ceil(seconds / 60))} 分钟`;
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)} 小时`;
+  return `${(seconds / 86400).toFixed(1)} 天`;
+};
+const fmtTime = epoch => epoch == null ? "–" : new Date(epoch * 1000).toLocaleString("zh-CN", {hour12: false});
+const stateLabel = state => ({fresh: "有效", expired: "已过期", refreshing: "正在刷新"}[state] || state);
+const outcomeLabel = outcome => outcome || "暂无";
+async function getJSON(path) {
+  const response = await fetch(path, {cache: "no-store"});
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    throw new Error(payload.error || `HTTP ${response.status}`);
+  }
+  return payload;
+}
+function setStatus(message, ok) {
+  $("status").textContent = message;
+  $("status").className = `status ${ok ? "ok" : "bad"}`;
+}
+function renderSummary(summary) {
+  $("entries").textContent = summary.entries ?? "–";
+  $("fresh").textContent = summary.fresh ?? "–";
+  $("refreshing").textContent = summary.refreshing ?? "–";
+  $("hit-rate").textContent = summary.hit_rate == null ? "–" : `${(summary.hit_rate * 100).toFixed(1)}%`;
+  $("size").textContent = fmtBytes(summary.database_bytes);
+  $("upstream").textContent = summary.upstream_attempts ?? "–";
+}
+function filteredEntries() {
+  const q = $("search").value.trim().toLowerCase();
+  const tool = $("tool").value;
+  const selectedState = $("state").value;
+  return state.entries.filter(entry => {
+    const haystack = [entry.library_id, entry.tool_name, entry.language, entry.version, entry.content_hash]
+      .join(" ").toLowerCase();
+    return (!q || haystack.includes(q))
+      && (tool === "all" || entry.tool_name === tool)
+      && (selectedState === "all" || entry.state === selectedState);
+  });
+}
+function renderEntries() {
+  const entries = filteredEntries();
+  $("rows").innerHTML = entries.map(entry => {
+    const params = [entry.language, entry.version && `v${entry.version}`].filter(Boolean).join(" · ") || "默认参数";
+    const outcomeClass = entry.last_outcome === "STALE" ? "stale"
+      : entry.last_outcome === "ERROR" || entry.last_outcome === "CANCELLED" ? "error" : "muted";
+    return `<tr>
+      <td><span class="badge ${esc(entry.state)}">${esc(stateLabel(entry.state))}</span></td>
+      <td><span class="library">${esc(entry.library_id || "–")}</span><br><span class="sub">${esc(entry.tool_name)}</span></td>
+      <td>${esc(params)}</td>
+      <td>${esc(fmtTime(entry.last_fetched_at))}<br><span class="sub">${esc(fmtDuration(entry.age_s))}前</span></td>
+      <td>${esc(fmtDuration(entry.remaining_ttl_s))}</td>
+      <td>${esc(fmtBytes(entry.response_bytes))}</td>
+      <td><span class="${outcomeClass}">${esc(outcomeLabel(entry.last_outcome))}</span>${entry.last_error_kind ? `<br><span class="sub">${esc(entry.last_error_kind)}</span>` : ""}</td>
+      <td><button class="button detail-button" type="button" data-key="${esc(entry.cache_key)}">详情</button></td>
+    </tr>`;
+  }).join("");
+  $("empty").hidden = entries.length > 0;
+  $("table-wrap").hidden = entries.length === 0;
+  $("result-count").textContent = `显示 ${entries.length} / ${state.entries.length} 条`;
+}
+function renderEvents() {
+  $("events").innerHTML = state.events.map(event => `<li class="event">
+    <time>${esc(new Date(event.created_at * 1000).toLocaleTimeString("zh-CN", {hour12: false}))}</time>
+    <div><strong>${esc(event.library_id || event.tool_name)}</strong><small>${esc(event.tool_name)} · ${esc(event.error_kind || "成功完成")}</small></div>
+    <span class="sub">${event.upstream_attempts} 次上游</span>
+  </li>`).join("");
+  $("events-empty").hidden = state.events.length > 0;
+}
+async function load() {
+  if (state.loading) return;
+  state.loading = true;
+  $("refresh").disabled = true;
+  $("loading").hidden = false;
+  try {
+    const [summary, entries, events] = await Promise.all([
+      getJSON('/api/context7-cache/summary'),
+      getJSON('/api/context7-cache/entries?limit=1000'),
+      getJSON('/api/context7-cache/events?limit=100'),
+    ]);
+    state.summary = summary;
+    state.entries = entries.entries;
+    state.events = events.events;
+    renderSummary(summary);
+    renderEntries();
+    renderEvents();
+    setStatus("已连接", true);
+  } catch (error) {
+    setStatus(`缓存不可用：${error.message}`, false);
+  } finally {
+    state.loading = false;
+    $("refresh").disabled = false;
+    $("loading").hidden = true;
+  }
+}
+async function showDetail(key) {
+  $("detail-title").textContent = "缓存详情";
+  $("detail-body").textContent = "读取中…";
+  $("detail-dialog").showModal();
+  try {
+    const payload = await getJSON(`/api/context7-cache/entries/${encodeURIComponent(key)}`);
+    const entry = payload.entry;
+    $("detail-title").textContent = entry.library_id || "缓存详情";
+    $("detail-body").innerHTML = `<dl>
+      <dt>状态</dt><dd><span class="badge ${esc(entry.state)}">${esc(stateLabel(entry.state))}</span></dd>
+      <dt>MCP 工具</dt><dd>${esc(entry.tool_name)}</dd>
+      <dt>参数</dt><dd>${esc([entry.language, entry.version].filter(Boolean).join(" · ") || "默认参数")}</dd>
+      <dt>首次获取</dt><dd>${esc(fmtTime(entry.first_fetched_at))}</dd>
+      <dt>最近成功获取</dt><dd>${esc(fmtTime(entry.last_fetched_at))}</dd>
+      <dt>最近发现变化</dt><dd>${esc(fmtTime(entry.content_changed_at))}</dd>
+      <dt>最近确认未变化</dt><dd>${esc(fmtTime(entry.last_verified_at))}</dd>
+      <dt>版本 / 连续未变化</dt><dd>revision ${esc(entry.revision)} · ${esc(entry.unchanged_fetch_count)} 次</dd>
+      <dt>内容指纹</dt><dd><code>${esc(entry.content_hash)}</code></dd>
+      <dt>缓存键</dt><dd><code>${esc(entry.cache_key)}</code></dd>
+      <dt>凭据主体</dt><dd><code>${esc(entry.principal)}</code></dd>
+      <dt>最近服务结果</dt><dd>${esc(outcomeLabel(entry.last_outcome))}${entry.last_error_kind ? ` · ${esc(entry.last_error_kind)}` : ""}</dd>
+    </dl>
+    <div class="history"><h2>获取历史</h2><ul>${payload.history.map(item => `<li>
+      <span class="badge ${item.outcome === "ERROR" ? "error" : "muted"}">${esc(item.outcome)}</span>
+      ${esc(fmtTime(item.completed_at))} · ${esc(item.error_kind || "内容指纹已比较")}
+    </li>`).join("")}</ul></div>`;
+  } catch (error) {
+    $("detail-body").textContent = `读取失败：${error.message}`;
+  }
+}
+$("refresh").addEventListener("click", load);
+for (const id of ["search", "tool", "state"]) {
+  $(id).addEventListener(id === "search" ? "input" : "change", renderEntries);
+}
+$("rows").addEventListener("click", event => {
+  const button = event.target.closest("[data-key]");
+  if (button) showDetail(button.dataset.key);
+});
+$("detail-close").addEventListener("click", () => $("detail-dialog").close());
+$("detail-dialog").addEventListener("click", event => {
+  if (event.target === $("detail-dialog")) $("detail-dialog").close();
+});
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

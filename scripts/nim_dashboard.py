@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nim_openai.models import model_by_public_id, model_for_instance  # noqa: E402
 from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
 from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS  # noqa: E402
+from context7_mcp.dashboard import api as context7_cache_api  # noqa: E402
 
 INSTANCES_DIR = os.path.expanduser(
     os.environ.get("NIM_INSTANCES_DIR", "~/.local/share/nim-openai/instances")
@@ -97,6 +98,10 @@ EGRESS_MONITOR_URL = os.environ.get(
 OPENCODE_GO_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]
     / "reports" / "router" / "opencode-go-settings.html"
+)
+CONTEXT7_CACHE_PAGE = (
+    Path(__file__).resolve().parents[1]
+    / "reports" / "context7-mcp-proxy" / "dashboard-prototype.html"
 )
 LIFECYCLE_URL = os.environ.get(
     "NIM_LIFECYCLE_URL", "http://127.0.0.1:8012"
@@ -2381,6 +2386,9 @@ PAGE = """
     <a class="nav-link" href="/egress-monitor" title="线路检测">
       <span class="nav-icon" aria-hidden="true">测</span><span class="nav-label">线路检测</span>
     </a>
+    <a class="nav-link" href="/context7-cache.html" title="Context7 文档缓存">
+      <span class="nav-icon" aria-hidden="true">文</span><span class="nav-label">文档缓存</span>
+    </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
     <span class="nav-section-label">图片 Provider</span>
@@ -4429,6 +4437,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
         split = urllib.parse.urlsplit(self.path)
         path = split.path
+        if path.startswith("/api/context7-cache/"):
+            kind = path[len("/api/context7-cache/"):]
+            status, result = context7_cache_api(kind, split.query)
+            body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("content-type", "application/json; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/egress-monitor/export.jsonl":
             if split.query:
                 self.send_error(400)
@@ -4508,6 +4527,12 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/html; charset=utf-8"
         elif path.startswith("/instance/"):
             body = detail_page().encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+        elif path in ("/context7-cache", "/context7-cache.html"):
+            if CONTEXT7_CACHE_PAGE.is_file():
+                body = CONTEXT7_CACHE_PAGE.read_bytes()
+            else:
+                body = b"<h1>context7 cache dashboard not found</h1>"
             ctype = "text/html; charset=utf-8"
         elif path == "/opencode-go-settings.html":
             if OPENCODE_GO_SETTINGS_PAGE.is_file():
