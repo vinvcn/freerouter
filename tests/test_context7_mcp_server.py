@@ -177,6 +177,7 @@ def test_default_cache_path_is_independent_of_working_directory(monkeypatch, tmp
 
 def test_settings_defaults_and_validation(monkeypatch, tmp_path):
     monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
+    monkeypatch.delenv("CONTEXT7_API_KEY_FILE", raising=False)
     monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(tmp_path / "cache.sqlite3"))
     monkeypatch.delenv("CONTEXT7_CACHE_HMAC_KEY_FILE", raising=False)
     monkeypatch.delenv("CONTEXT7_CACHE_SECRET_PATH", raising=False)
@@ -195,3 +196,20 @@ def test_settings_defaults_and_validation(monkeypatch, tmp_path):
         monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", invalid)
         with pytest.raises(ValueError, match="finite positive"):
             Settings.from_env()
+
+
+def test_api_key_file_and_environment_precedence(monkeypatch, tmp_path):
+    key_file = tmp_path / "context7-key"
+    key_file.write_text("ctx7sk_file_secret\n", encoding="utf-8")
+    key_file.chmod(0o600)
+    monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
+    monkeypatch.setenv("CONTEXT7_API_KEY_FILE", str(key_file))
+    assert Settings.from_env().api_key == "ctx7sk_file_secret"
+
+    monkeypatch.setenv("CONTEXT7_API_KEY", "ctx7sk_env_secret")
+    assert Settings.from_env().api_key == "ctx7sk_env_secret"
+
+    monkeypatch.delenv("CONTEXT7_API_KEY")
+    monkeypatch.setenv("CONTEXT7_API_KEY_FILE", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="CONTEXT7_API_KEY_FILE"):
+        Settings.from_env()

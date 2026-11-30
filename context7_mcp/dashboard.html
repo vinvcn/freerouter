@@ -517,13 +517,13 @@
 
         <div class="guide-step" id="panel-start" role="tabpanel" aria-labelledby="tab-start" data-guide-panel="start">
           <h3>在本机启动 stdio 代理</h3>
-          <p class="sub">API key 只从当前环境读取；不要写进 OpenCode 配置、看板或 HTML。</p>
+          <p class="sub">API key 从权限为 0600 的密钥文件读取；不要写进 OpenCode 配置、看板或 HTML。</p>
           <div class="code-block"><pre><code id="start-command">cd /home/pc/projects/intercept_nvidia_nim_web
 
 python3 -m venv .venv-context7
 .venv-context7/bin/pip install -r requirements-context7-mcp.txt
 
-export CONTEXT7_API_KEY="你的 Context7 API Key"
+export CONTEXT7_API_KEY_FILE=~/.secrets/context7-api-key
 export CONTEXT7_CACHE_TTL_S=86400
 
 .venv-context7/bin/python -m context7_mcp</code></pre></div>
@@ -550,7 +550,7 @@ export CONTEXT7_CACHE_TTL_S=86400
         ],
         "cwd": "/home/pc/projects/intercept_nvidia_nim_web",
         "environment": {
-          "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}",
+          "CONTEXT7_API_KEY_FILE": "~/.secrets/context7-api-key",
           "CONTEXT7_CACHE_TTL_S": "86400",
           "CONTEXT7_CACHE_PATH": "~/.local/share/context7-mcp/cache.sqlite3"
         },
@@ -559,7 +559,7 @@ export CONTEXT7_CACHE_TTL_S=86400
     }
   }
 }</code></pre></div>
-          <p class="guide-note">安装完成后使用此配置。OpenCode 使用 <code>{env:…}</code> 读取环境变量，不会展开 <code>$NAME</code>；API key 不写入配置文件。</p>
+          <p class="guide-note">安装完成后使用此配置。代理直接读取密钥文件，API key 不写入 OpenCode 配置或页面。</p>
         </div>
 
         <div class="guide-step" id="panel-verify" role="tabpanel" aria-labelledby="tab-verify" data-guide-panel="verify" hidden>

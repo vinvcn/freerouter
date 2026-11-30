@@ -15,7 +15,7 @@ MCP SDK 固定为 `mcp==2.0.0`；代理核心测试不访问 Context7。
 ## 启动
 
 ```bash
-export CONTEXT7_API_KEY="你的 Context7 API Key"
+export CONTEXT7_API_KEY_FILE=~/.secrets/context7-api-key
 export CONTEXT7_CACHE_TTL_S=86400
 .venv-context7/bin/python -m context7_mcp
 ```
@@ -93,7 +93,8 @@ API 只返回元数据和历史，不返回文档正文、原始 query 或 API k
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
-| `CONTEXT7_API_KEY` | 无 | 上游 Bearer token；不写进配置文件 |
+| `CONTEXT7_API_KEY` | 无 | 上游 Bearer token；优先于密钥文件 |
+| `CONTEXT7_API_KEY_FILE` | 无 | 从权限为 0600 的文件读取 API key |
 | `CONTEXT7_MCP_URL` | `https://mcp.context7.com/mcp` | 上游 MCP endpoint |
 | `CONTEXT7_CACHE_PATH` | `~/.local/share/context7-mcp/cache.sqlite3` | SQLite 路径 |
 | `CONTEXT7_CACHE_SECRET_PATH` | 缓存目录下的 `hmac-secret` | HMAC secret 文件 |

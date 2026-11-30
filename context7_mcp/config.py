@@ -22,6 +22,21 @@ def positive_float(value: str, name: str) -> float:
     return result
 
 
+def api_key_from_env() -> str | None:
+    value = os.environ.get("CONTEXT7_API_KEY") or None
+    if value:
+        return value
+    key_file = os.environ.get("CONTEXT7_API_KEY_FILE")
+    if not key_file:
+        return None
+    path = Path(key_file).expanduser()
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read CONTEXT7_API_KEY_FILE: {path}") from exc
+    return value or None
+
+
 @dataclass(slots=True)
 class Settings:
     endpoint: str
@@ -46,7 +61,7 @@ class Settings:
             or os.environ.get("CONTEXT7_CACHE_SECRET_PATH")
             or cache_path.parent / "hmac-secret"
         ).expanduser()
-        api_key = os.environ.get("CONTEXT7_API_KEY") or None
+        api_key = api_key_from_env()
         return cls(
             endpoint=os.environ.get("CONTEXT7_MCP_URL", DEFAULT_ENDPOINT),
             api_key=api_key,
