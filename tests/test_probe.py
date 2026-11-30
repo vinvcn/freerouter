@@ -183,6 +183,25 @@ async def test_stream_probe_reports_transport_error(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_probe_rejects_sse_error_before_done(monkeypatch) -> None:
+    fake_clock(monkeypatch, [1.0, 1.2, 1.5])
+    client = FakeClient(FakeResponse(chunks=(
+        b'data: {"error":{"message":"still limited"}}\n\n',
+        b"data: [DONE]\n\n",
+    )))
+    result = await probe.measure_stream(
+        client,
+        url="http://test",
+        payload={"stream": True},
+        headers={},
+        timeout=250,
+    )
+    assert result["ok"] is False
+    assert result["error"] == "still limited"
+    assert result["ttft_ms"] is None and result["tps"] is None
+
+
+@pytest.mark.asyncio
 async def test_stream_probe_rejects_truncated_response(monkeypatch) -> None:
     fake_clock(monkeypatch, [1.0, 1.2, 1.5])
     client = FakeClient(FakeResponse(chunks=(

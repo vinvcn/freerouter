@@ -81,6 +81,11 @@ class Config:
     opencode_go_settings_file: str = os.environ.get(
         "NIM_OPENCODE_GO_SETTINGS_FILE", ""
     )
+    # Durable NIM account/model cooldown ledger. Empty keeps tests isolated;
+    # the CLI supplies the production path.
+    nim_rate_limit_state_file: str = os.environ.get(
+        "NIM_RATE_LIMIT_STATE_FILE", ""
+    )
     # One unified-model probe per model group. Probe traffic is excluded
     # from business TPS/request/error counters.
     nim_probe_interval_s: float = float(

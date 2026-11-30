@@ -55,6 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         help="Last controller-published lifecycle state JSON",
     )
+    r.add_argument(
+        "--nim-rate-limit-state-file",
+        default=os.environ.get(
+            "NIM_RATE_LIMIT_STATE_FILE",
+            "~/.local/share/nim-openai/nim-rate-limit-state.json",
+        ),
+        help="Durable NIM account/model cooldown ledger (never contains API keys)",
+    )
 
     g = parser.add_argument_group("playground backend")
     g.add_argument("--cdp-transport", choices=["auto", "ws", "harness"], default="auto")
@@ -194,6 +202,7 @@ def main() -> None:
         router_api_keys_file=args.router_api_keys_file,
         router_lifecycle_state=args.router_lifecycle_state,
         opencode_go_settings_file=args.opencode_go_settings_file,
+        nim_rate_limit_state_file=args.nim_rate_limit_state_file,
     )
 
     app = create_app(cfg)

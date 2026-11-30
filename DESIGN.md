@@ -307,7 +307,8 @@ directly.
 | Browser or widget unavailable | 503 | `server_error` | reconnect |
 | `Token is invalid` | 502 after one retry | `upstream_error` | yes, once |
 | `Captcha required` | 502 | `upstream_error` | no |
-| Upstream 429 | 429 | `rate_limit_error` | two retries, jittered backoff |
+| Playground upstream 429 | 429 | `rate_limit_error` | two retries, jittered backoff |
+| NIM pool 429 | 429 | upstream body / `account_pool_exhausted` | no inline retry; cool `(model, account)` and recover by timed probe |
 | Upstream capacity 500/502/503/504 | 503 after three attempts | `server_error` / `upstream_capacity` | two retries, full jitter up to 2s/6s/15s |
 | Upstream timeout | 504 | `timeout_error` | maybe |
 | Unsupported field | 400 | `invalid_request_error` | no |
@@ -321,9 +322,15 @@ directly.
 4. Cancel the upstream request when the client disconnects.
 5. Do not log tokens or prompt content by default.
 6. Bind to `127.0.0.1`; add a local bearer token only for LAN use.
-7. Retry only pre-stream capacity failures (429/5xx), at most twice; never reuse
-   a token across attempts. Exhausted attempts return 503 with
+7. Playground retries only pre-stream capacity failures (429/5xx), at most twice;
+   never reuse a token across attempts. Exhausted attempts return 503 with
    `code=upstream_capacity`.
+8. NIM business requests never retry inline. A 429 cools only its
+   `(model, account)` pair, evicts automatic affinity and excludes that pair
+   from later automatic selection. Fixed account pins never fail over. Timed
+   recovery probes clear the cooldown only on a complete HTTP 200 completion;
+   transport/5xx does not alter quota evidence. The durable ledger never
+   contains API keys.
 
 ## 11. Implementation notes
 

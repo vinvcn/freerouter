@@ -711,6 +711,7 @@ class RouterBackend:
             "target": "–",
             "status": status,
             "checked_ts": None,
+            "http_status": None,
             "tps": None,
             "ttft_ms": None,
             "completion_tokens": None,
@@ -804,6 +805,7 @@ class RouterBackend:
             state.update({
                 "target": target,
                 "checked_ts": time.time(),
+                "http_status": result.get("http_status"),
                 "tps": result.get("tps") if ok else None,
                 "ttft_ms": result.get("ttft_ms") if ok else None,
                 "completion_tokens": (
@@ -869,6 +871,7 @@ class RouterBackend:
                 "model": model,
                 "target": state.get("target"),
                 "checked_ts": state.get("checked_ts"),
+                "http_status": state.get("http_status"),
                 "tps": state.get("tps"),
                 "ttft_ms": state.get("ttft_ms"),
                 "completion_tokens": state.get("completion_tokens"),
@@ -876,7 +879,7 @@ class RouterBackend:
                 "timings": state.get("timings") or {},
             })
 
-    async def probe_models(self) -> None:
+    async def probe_models(self, *, skip_nim_models: set[str] | None = None) -> None:
         """Probe each enabled unified model through its automatic route."""
         # Refresh discovery once before selecting enabled models. Selection
         # itself follows normal health checks and never records business use.
@@ -897,12 +900,21 @@ class RouterBackend:
         self._probe_dispatch = {
             model: ts for model, ts in self._probe_dispatch.items() if model in known
         }
-        for provider, model in specs:
+        skip_nim_models = skip_nim_models or set()
+        dispatch_specs = [
+            (provider, model)
+            for provider, model in specs
+            if not (provider == "nim" and model in skip_nim_models)
+        ]
+        for provider, model in dispatch_specs:
             self._probes.setdefault(
                 model, self._empty_probe_state(provider, model)
             )
         await asyncio.gather(
-            *(self._probe_model(provider, model) for provider, model in specs),
+            *(
+                self._probe_model(provider, model)
+                for provider, model in dispatch_specs
+            ),
             return_exceptions=False,
         )
 
@@ -938,12 +950,18 @@ class RouterBackend:
             snapshot[model] = item
         return snapshot
 
+    async def _probe_cycle(self) -> None:
+        due_models = self.nim_pool.due_recovery_models()
+        await self.probe_models(skip_nim_models=due_models)
+        while self.nim_pool.due_recovery_models():
+            await self.nim_pool.recover_due()
+
     async def _probe_loop(self) -> None:
         interval = max(1.0, self.cfg.nim_probe_interval_s)
         while True:
             started = time.monotonic()
             try:
-                await self.probe_models()
+                await self._probe_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - keep probing after failures
