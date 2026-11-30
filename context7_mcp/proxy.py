@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -47,10 +48,15 @@ class CacheProxy:
         poll_interval_seconds: float = 0.1,
         now: Callable[[], float] = time.time,
     ) -> None:
-        if ttl_seconds <= 0:
-            raise ValueError("cache TTL must be positive")
-        if refresh_lease_seconds <= 0 or poll_interval_seconds <= 0:
-            raise ValueError("refresh lease and poll interval must be positive")
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("cache TTL must be a finite positive number")
+        if (
+            not math.isfinite(refresh_lease_seconds)
+            or not math.isfinite(poll_interval_seconds)
+            or refresh_lease_seconds <= 0
+            or poll_interval_seconds <= 0
+        ):
+            raise ValueError("refresh lease and poll interval must be finite positive numbers")
         self.store = store
         self.upstream = upstream
         self.secret = secret

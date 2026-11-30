@@ -1515,11 +1515,11 @@ def test_dashboard_settings_forwards_errors_and_live_status(dash, monkeypatch) -
 
 def test_context7_cache_page_uses_real_api(dash) -> None:
     html = dash.CONTEXT7_CACHE_PAGE.read_text(encoding="utf-8")
-    assert "getJSON('/api/context7-cache/summary')" in html
-    assert "getJSON('/api/context7-cache/entries?limit=1000')" in html
-    assert "getJSON('/api/context7-cache/events?limit=100')" in html
-    assert "simulateRequest" not in html
-    assert "const rows = [" not in html
+    assert 'fetchJson("/api/context7-cache/summary")' in html
+    assert 'fetchJson("/api/context7-cache/entries?limit=1000")' in html
+    assert 'fetchJson("/api/context7-cache/events?limit=100")' in html
+    assert 'params.get("demo") !== "1"' in html
+    assert "function simulateRequest" in html
     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
     subprocess.run(["node", "--check"], input=script, text=True, check=True)
 

@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import importlib.util
+import json
+import pathlib
 import sqlite3
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
 
 from context7_mcp import dashboard
 from context7_mcp.identity import cache_key, content_hash
 from context7_mcp.results import result_size
+from context7_mcp.proxy import CacheProxy
 from context7_mcp.store import CacheStore
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 SECRET = bytes(range(32))
 ENDPOINT = "https://mcp.context7.com/mcp"
 ARGS = {"libraryId": "/org/docs", "query": "cache"}
@@ -117,3 +128,114 @@ def test_dashboard_query_errors_return_json_unavailable(tmp_path, monkeypatch):
     assert status == 503
     assert result["ok"] is False
     assert result["error"] == "cache_unavailable"
+
+
+class Upstream:
+    async def call_tool(self, name, arguments):
+        return {"content": [{"type": "text", "text": "private documentation body"}]}
+
+
+def seed_cache(path):
+    store = CacheStore(path)
+    proxy = CacheProxy(
+        store=store,
+        upstream=Upstream(),
+        secret=SECRET,
+        credential="private-key",
+    )
+    args = {"query": "secret query text", "libraryId": "/org/docs"}
+    asyncio.run(proxy.call_tool("query-docs", args))
+    asyncio.run(proxy.call_tool("query-docs", args))
+    key = proxy.key("query-docs", args)
+    store.close()
+    return key
+
+
+def test_dashboard_api_is_read_only_and_redacts_content(monkeypatch, tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    key = seed_cache(path)
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(path))
+
+    status, summary = dashboard.api("summary")
+    assert status == 200
+    assert summary["entries"] == 1
+    assert summary["requests"] == 2
+    assert summary["upstream_attempts"] == 1
+    assert summary["local_serves"] == 1
+    assert summary["hit_rate"] == .5
+
+    status, listing = dashboard.api("entries")
+    assert status == 200
+    entry = listing["entries"][0]
+    assert entry["cache_key"] == key
+    assert "result" not in entry
+    assert "result_json" not in entry
+
+    status, detail = dashboard.api(f"entries/{key}")
+    assert status == 200
+    assert detail["entry"]["cache_key"] == key
+    assert detail["history"][0]["outcome"] == "INITIAL"
+    assert detail["events"][0]["outcome"] == "HIT"
+
+    status, events = dashboard.api("events", "limit=10")
+    assert status == 200
+    assert len(events["events"]) == 2
+
+    serialized = json.dumps([summary, listing, detail, events])
+    for forbidden in (
+        "private documentation body", "secret query text", "private-key",
+        "result_json", '"result"',
+    ):
+        assert forbidden not in serialized
+
+
+def test_dashboard_api_missing_cache_and_unknown_key(monkeypatch, tmp_path):
+    missing = tmp_path / "missing.sqlite3"
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(missing))
+    status, payload = dashboard.api("summary")
+    assert status == 503
+    assert payload["error"] == "cache_unavailable"
+    assert not missing.exists()
+
+    path = tmp_path / "cache.sqlite3"
+    seed_cache(path)
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(path))
+    assert dashboard.api("entries/not-a-key")[0] == 404
+    assert dashboard.api("unknown")[0] == 404
+
+
+def test_dashboard_http_routes_and_live_page(monkeypatch, tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    key = seed_cache(path)
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(path))
+    spec = importlib.util.spec_from_file_location(
+        "nim_dashboard_context7_test", ROOT / "scripts" / "nim_dashboard.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    server = mod.ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/context7-cache/summary", timeout=5) as response:
+            assert json.load(response)["entries"] == 1
+        with urllib.request.urlopen(
+            base + f"/api/context7-cache/entries/{key}", timeout=5
+        ) as response:
+            assert json.load(response)["entry"]["cache_key"] == key
+        with urllib.request.urlopen(base + "/context7-cache.html", timeout=5) as response:
+            html = response.read().decode("utf-8")
+            assert "Context7 文档缓存" in html
+            assert "/api/context7-cache/summary" in html
+            assert "private documentation body" not in html
+        with urllib.request.urlopen(base + "/", timeout=5) as response:
+            assert 'href="/context7-cache.html"' in response.read().decode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(base + "/api/context7-cache/nope", timeout=5)
+        assert excinfo.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
