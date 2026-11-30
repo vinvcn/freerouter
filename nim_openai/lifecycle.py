@@ -263,6 +263,9 @@ class LifecycleManager:
         self._router_failures_at = 0.0
         self._last_router_payload: dict[str, Any] | None = None
         self._lifecycle_lock = threading.Lock()
+        # Wrapper health is transiently slow when the host is busy; only a
+        # repeated miss demotes a ready node. Keyed by (model, node).
+        self._health_misses: dict[tuple[str, str], int] = {}
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> None:
@@ -662,6 +665,10 @@ class LifecycleManager:
                 return "preparing"
             if ready == 0:
                 state["recovering"] = True
+            else:
+                # One recovered node is enough to serve traffic again; the
+                # model only returns to "ready" once every node is healthy.
+                state["recovering"] = False
             if state.get("recovering"):
                 return "unavailable"
             if ready:
@@ -747,6 +754,7 @@ class LifecycleManager:
             and node_state.get("category") in PRESERVE_TAB_CATEGORIES
         )
         self._set_node(public_id, node.id, phase="preparing", error=None)
+        self._health_misses.pop((public_id, node.id), None)
         lock = self._locks[node.id]
         with lock:
             if not self._is_desired(public_id):
@@ -814,6 +822,7 @@ class LifecycleManager:
                 last_validation_ts=time.time(),
                 preserve_tab=False,
             )
+            self._health_misses.pop((public_id, node.id), None)
             log.info(
                 "node %s/%s validated; observing for %.0fs",
                 spec.public_id, node.id, self.config.settle_s,
@@ -828,13 +837,24 @@ class LifecycleManager:
             return
         failure: Failure | None = None
         health = self.runtime.wrapper_health(spec, node)
+        miss_key = (public_id, node.id)
         if health.get("ok") is not True:
+            misses = self._health_misses.get(miss_key, 0) + 1
+            self._health_misses[miss_key] = misses
+            detail = str(health.get("error") or "wrapper health failed")
+            if misses < 2:
+                # A single slow CDP health call must not take the node out of
+                # rotation; the next poll either recovers or confirms it.
+                log.warning(
+                    "ready node %s/%s health miss %d/2: %s",
+                    public_id, node.id, misses, detail,
+                )
+                return
             failure = classify_failure(
-                None,
-                str(health.get("error") or "wrapper health failed"),
-                stage="health",
+                None, detail, stage="health",
             )
         else:
+            self._health_misses.pop(miss_key, None)
             remote = self._read_router_failures().get(
                 self.config.instance_name(spec, node),
             ) or {}
