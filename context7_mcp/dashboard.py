@@ -113,6 +113,7 @@ def detail(cache_key: str) -> dict[str, Any]:
                 "ok": True,
                 "entry": _state(entry, time.time(), ttl, store),
                 "history": store.history(cache_key),
+                "events": store.events(cache_key=cache_key, limit=100),
             }
     except (sqlite3.Error, OSError, ValueError) as exc:
         return {"ok": False, "error": "cache_unavailable", "detail": type(exc).__name__}

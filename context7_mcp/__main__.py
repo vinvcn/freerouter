@@ -19,7 +19,13 @@ def main() -> None:
     )
     secret = load_or_create_secret(settings.secret_path)
     with CacheStore(settings.cache_path) as store:
-        store.prune(now=time.time())
+        removed = store.prune(
+            now=time.time(),
+            unused_days=settings.cache_unused_days,
+            history_days=settings.history_retention_days,
+        )
+        if any(removed.values()):
+            logging.getLogger(__name__).info("cache retention cleanup: %s", removed)
         upstream = RemoteContext7(
             settings.endpoint,
             api_key=settings.api_key,
@@ -33,6 +39,7 @@ def main() -> None:
             endpoint=settings.endpoint,
             credential=settings.api_key,
             ttl_seconds=settings.ttl_seconds,
+            refresh_lease_seconds=settings.refresh_lease_seconds,
         )
         # The remote connection is lazy: startup and fresh cache hits need no
         # upstream request or persistent remote session.

@@ -5,16 +5,15 @@
       "context7": {
         "type": "local",
         "command": [
-          "python3",
+          "/home/pc/projects/intercept_nvidia_nim_web/.venv-context7/bin/python",
           "-m",
           "context7_mcp"
         ],
-        // Set this to the absolute repository path before using the example.
-        "cwd": "/absolute/path/to/intercept_nvidia_nim_web",
+        "cwd": "/home/pc/projects/intercept_nvidia_nim_web",
         "environment": {
           "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}",
           "CONTEXT7_CACHE_TTL_S": "86400",
-          "CONTEXT7_CACHE_PATH": ".tmp/context7-mcp/cache.sqlite3"
+          "CONTEXT7_CACHE_PATH": "~/.local/share/context7-mcp/cache.sqlite3"
         },
         "protocol": "legacy"
       }

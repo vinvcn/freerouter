@@ -1,0 +1,1207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context7 文档缓存 — NIM 看板</title>
+<!--
+  Context7 cache dashboard. Served by the 8010 NIM dashboard it reads the local
+  SQLite cache through same-origin APIs. Open the file directly or add ?demo=1
+  for the self-contained simulated prototype.
+-->
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #0d1117; color: #c9d1d9;
+         font: 16px/1.6 -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: wait; opacity: .55; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid #58a6ff; outline-offset: 3px;
+  }
+  a { color: #79c0ff; }
+  code { background: #161b22; color: #79c0ff; padding: 2px 6px; border-radius: 4px;
+         font-size: .9em; overflow-wrap: anywhere; }
+  .dashboard-shell { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
+  .dashboard-shell.nav-collapsed { grid-template-columns: 64px minmax(0, 1fr); }
+  .dashboard-content { min-width: 0; }
+  .sidebar { position: sticky; top: 0; z-index: 80; height: 100vh; padding: 18px 10px;
+             background: #10161f; border-right: 1px solid #30363d; overflow: hidden auto; }
+  .sidebar-brand { display: flex; align-items: center; justify-content: space-between;
+                   gap: 6px; min-height: 38px; margin: 0 2px 20px; }
+  .sidebar-title { color: #e6edf3; font-size: 15px; font-weight: 600; white-space: nowrap; }
+  .sidebar-toggle { flex: 0 0 32px; width: 32px; height: 32px; padding: 0; border: 1px solid #30363d;
+                    border-radius: 6px; background: #161b22; color: #79c0ff; cursor: pointer;
+                    font-size: 20px; line-height: 1; }
+  .sidebar-toggle:hover, .nav-link:hover { border-color: #58a6ff; color: #58a6ff; }
+  .nav-link { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 3px 0;
+              padding: 7px 9px; border: 1px solid transparent; border-radius: 6px;
+              color: #c9d1d9; text-decoration: none; font-size: 13px; white-space: nowrap; }
+  .nav-link:hover { background: #161b22; }
+  .nav-link[aria-current="page"] { background: #58a6ff12; border-color: #1f6feb; color: #79c0ff; }
+  .nav-icon { display: inline-flex; flex: 0 0 24px; width: 24px; height: 24px; align-items: center;
+              justify-content: center; border-radius: 5px; background: #161b22; color: #79c0ff;
+              font-size: 12px; font-weight: 600; }
+  .nav-section-label { display: block; margin: 20px 10px 6px; color: #8b949e; font-size: 11px;
+                       text-transform: uppercase; letter-spacing: .08em; white-space: nowrap; }
+  .sidebar-footer { margin: 24px 10px 0; color: #8b949e; font-size: 11px; white-space: nowrap; }
+  .nav-collapsed .sidebar-title, .nav-collapsed .nav-label,
+  .nav-collapsed .nav-section-label, .nav-collapsed .sidebar-footer { display: none; }
+  .nav-collapsed .sidebar-brand { justify-content: center; }
+  .nav-collapsed .nav-link { justify-content: center; padding: 7px 4px; }
+  .mobile-nav-open { display: none; }
+  header { max-width: 1440px; margin: auto; padding: 28px 24px 18px;
+           display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
+  h2 { font-size: 18px; margin: 0; color: #e6edf3; }
+  h3 { font-size: 15px; margin: 0; color: #e6edf3; }
+  p { margin: 6px 0 0; }
+  .sub { color: #8b949e; font-size: 13px; }
+  .heading-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .back-link { font-size: 13px; text-decoration: none; }
+  .back-link:hover { text-decoration: underline; }
+  main { max-width: 1440px; margin: auto; padding: 0 24px 36px; }
+  footer { max-width: 1400px; margin: auto; color: #8b949e; font-size: 13px; padding: 0 24px 24px; }
+  .prototype-notice { display: flex; align-items: center; justify-content: space-between; gap: 10px 20px;
+                      margin-bottom: 14px; padding: 8px 12px; border: 1px solid #9e6a0366;
+                      border-radius: 6px; background: #d299220a; color: #d8b565; font-size: 12px; }
+  .prototype-notice span:last-child { color: #8b949e; }
+  .service-panel { display: flex; justify-content: space-between; align-items: center; gap: 20px;
+                   padding: 17px 20px; background: #10161f; border: 1px solid #30363d; border-radius: 8px; }
+  .service-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status-badge, .state-badge, .event-badge { display: inline-flex; align-items: center; gap: 6px;
+    width: fit-content; padding: 1px 8px; border: 1px solid #30363d; border-radius: 999px;
+    color: #8b949e; font-size: 12px; white-space: nowrap; }
+  .status-badge::before, .state-badge::before { content: ""; width: 6px; height: 6px;
+                                                border-radius: 50%; background: currentColor; }
+  .status-badge.online, .state-badge.fresh { color: #3fb950; border-color: #238636; }
+  .state-badge.expired { color: #8b949e; border-color: #484f58; }
+  .state-badge.refreshing { color: #79c0ff; border-color: #1f6feb; }
+  .state-badge.stale { color: #d29922; border-color: #9e6a03; }
+  .policy-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+  .policy-tag { padding: 1px 7px; border: 1px solid #21262d; border-radius: 4px;
+                color: #8b949e; font-size: 11px; white-space: nowrap; }
+  .service-side { text-align: right; flex: 0 0 auto; }
+  .service-side strong { display: block; color: #e6edf3; font-size: 15px; font-weight: 600; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+  .metric { min-width: 0; padding: 14px 17px; background: #10161f; border: 1px solid #30363d;
+            border-radius: 8px; }
+  .metric-label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+                  color: #8b949e; font-size: 12px; }
+  .metric-label span:last-child { color: #6e7681; font-size: 11px; }
+  .metric strong { display: block; margin: 3px 0 2px; color: #58a6ff; font-size: 28px;
+                   font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; }
+  .metric .metric-note { display: block; min-height: 19px; color: #8b949e; font-size: 12px; }
+  .meter { height: 3px; margin-top: 9px; overflow: hidden; border-radius: 3px; background: #21262d; }
+  .meter > span { display: block; height: 100%; width: 0; background: #3fb950; }
+  .panel { background: #10161f; border: 1px solid #30363d; border-radius: 8px; }
+  .cache-panel { margin-top: 20px; overflow: hidden; }
+  .panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
+                   padding: 16px 18px 12px; }
+  .panel-heading p { max-width: 690px; }
+  .result-count { color: #8b949e; font-size: 12px; white-space: nowrap; }
+  .filters { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(150px, .7fr)
+             minmax(180px, .8fr) auto; gap: 8px; padding: 0 18px 14px; }
+  input[type="search"], select { width: 100%; min-height: 36px; padding: 6px 10px;
+    border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #e6edf3; font-size: 13px; }
+  input::placeholder { color: #6e7681; }
+  input:hover, select:hover { border-color: #484f58; }
+  .button { min-height: 34px; padding: 5px 11px; border: 1px solid #30363d; border-radius: 6px;
+            background: #161b22; color: #c9d1d9; font-size: 12px; white-space: nowrap; }
+  .button:hover:not(:disabled) { border-color: #8b949e; background: #21262d; }
+  .button.primary { color: #79c0ff; border-color: #1f6feb; }
+  .button.primary:hover:not(:disabled) { border-color: #58a6ff; background: #58a6ff10; }
+  .table-wrap { overflow-x: auto; border-top: 1px solid #21262d; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid #21262d; text-align: left; vertical-align: middle; }
+  th { color: #8b949e; font-size: 11px; font-weight: 400; white-space: nowrap; background: #0d1117; }
+  td:first-child, th:first-child { padding-left: 18px; }
+  td:last-child, th:last-child { padding-right: 18px; }
+  tbody tr:last-child td { border-bottom: 0; }
+  .cache-table { min-width: 1040px; }
+  .cache-row[data-state="stale"] { background: #d2992205; }
+  .cache-row[data-state="refreshing"] { background: #58a6ff05; }
+  .library-name { display: block; color: #e6edf3; font-weight: 600; overflow-wrap: anywhere; }
+  .tool-name { display: block; margin-top: 2px; color: #8b949e; font-size: 11px;
+               font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .param-list { display: flex; gap: 4px; flex-wrap: wrap; }
+  .param { padding: 1px 6px; border: 1px solid #30363d; border-radius: 4px; color: #8b949e;
+           font-size: 11px; white-space: nowrap; }
+  .time-main { display: block; color: #c9d1d9; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .time-sub { display: block; margin-top: 2px; color: #8b949e; font-size: 11px; white-space: nowrap; }
+  .time-sub.warning { color: #d29922; }
+  .size { color: #8b949e; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
+  .row-actions .button { min-height: 30px; padding: 3px 8px; }
+  .detail-button[aria-expanded="true"] { color: #79c0ff; border-color: #1f6feb; }
+  .detail-row td { padding: 0; background: #0d1117; }
+  .entry-detail { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 26px;
+                  padding: 14px 18px 16px 74px; border-top: 1px dashed #30363d; }
+  .entry-detail dt { color: #8b949e; font-size: 11px; }
+  .entry-detail dd { margin: 2px 0 0; color: #c9d1d9; font-size: 12px; overflow-wrap: anywhere; }
+  .entry-detail .detail-wide { grid-column: 1 / -1; }
+  .change-time { color: #e3b341; font-weight: 600; }
+  .comparison { display: inline-flex; width: fit-content; padding: 1px 7px; border: 1px solid #30363d;
+                border-radius: 4px; font-size: 11px; }
+  .comparison.changed { color: #e3b341; border-color: #9e6a03; }
+  .comparison.unchanged { color: #3fb950; border-color: #238636; }
+  .comparison.error { color: #ff7b72; border-color: #6e2a2a; }
+  .fetch-history { margin-top: 2px; padding-top: 12px; border-top: 1px solid #21262d; }
+  .fetch-history h4 { margin: 0 0 7px; color: #c9d1d9; font-size: 12px; font-weight: 600; }
+  .history-list { margin: 0; padding: 0; list-style: none; }
+  .history-list li { display: grid; grid-template-columns: 150px 112px minmax(0, 1fr); gap: 10px;
+                     padding: 5px 0; color: #8b949e; font-size: 11px; }
+  .history-list time { color: #c9d1d9; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .fingerprint { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #79c0ff; }
+  .empty-state { padding: 30px 18px; text-align: center; color: #8b949e; font-size: 13px; }
+  .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(290px, .7fr);
+                 gap: 20px; margin-top: 20px; align-items: start; }
+  .activity-list { list-style: none; margin: 0; padding: 0 18px 8px; }
+  .activity-item { display: grid; grid-template-columns: 64px 78px minmax(0, 1fr) auto;
+                   gap: 10px; align-items: center; padding: 10px 0; border-top: 1px solid #21262d; font-size: 12px; }
+  .activity-time { color: #6e7681; font-variant-numeric: tabular-nums; }
+  .event-badge { justify-content: center; padding: 0 6px; }
+  .event-badge.hit { color: #3fb950; border-color: #238636; }
+  .event-badge.miss, .event-badge.refresh, .event-badge.unchanged { color: #79c0ff; border-color: #1f6feb; }
+  .event-badge.changed { color: #e3b341; border-color: #9e6a03; }
+  .event-badge.stale { color: #d29922; border-color: #9e6a03; }
+  .event-badge.skipped { color: #8b949e; }
+  .activity-target { min-width: 0; }
+  .activity-target strong { display: block; overflow: hidden; color: #c9d1d9; font-size: 12px;
+                            font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+  .activity-target span { display: block; overflow: hidden; color: #8b949e; font-size: 11px;
+                          text-overflow: ellipsis; white-space: nowrap; }
+  .upstream-count { color: #8b949e; font-size: 11px; text-align: right; white-space: nowrap; }
+  .upstream-count.saved { color: #3fb950; }
+  .policy-panel .panel-heading { padding-bottom: 14px; }
+  .policy-content { padding: 0 18px 18px; }
+  .policy-step { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px;
+                 padding: 10px 0; border-top: 1px solid #21262d; }
+  .step-mark { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px;
+               margin-top: 1px; border: 1px solid #30363d; border-radius: 50%; color: #79c0ff; font-size: 11px; }
+  .policy-step strong { display: block; color: #c9d1d9; font-size: 12px; font-weight: 600; }
+  .policy-step span { display: block; color: #8b949e; font-size: 11px; }
+  .demo-controls { margin-top: 14px; padding-top: 14px; border-top: 1px solid #30363d; }
+  .demo-controls label { display: block; margin-bottom: 6px; color: #c9d1d9; font-size: 12px; }
+  .demo-controls .sub { margin-top: 8px; font-size: 11px; }
+  .guide-panel { margin-top: 20px; overflow: hidden; scroll-margin-top: 20px; }
+  .guide-heading { align-items: center; }
+  .guide-heading p { max-width: 780px; }
+  .guide-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(290px, .7fr);
+                  border-top: 1px solid #21262d; }
+  .guide-main { min-width: 0; padding: 0 18px 18px; }
+  .guide-aside { min-width: 0; padding: 16px 18px 18px; border-left: 1px solid #21262d; background: #0d1117; }
+  .guide-aside h3 { margin-top: 18px; }
+  .guide-aside h3:first-child { margin-top: 0; }
+  .guide-tabs { display: flex; gap: 4px; margin: 0 -18px; padding: 0 18px; border-bottom: 1px solid #21262d; }
+  .guide-tab { min-height: 42px; padding: 8px 13px; border: 0; border-bottom: 2px solid transparent;
+               background: transparent; color: #8b949e; font-size: 13px; }
+  .guide-tab:hover { color: #e6edf3; }
+  .guide-tab[aria-selected="true"] { border-bottom-color: #58a6ff; color: #79c0ff; }
+  .guide-tab:focus-visible { outline-offset: -3px; }
+  .guide-step { margin-top: 16px; }
+  .guide-step h3 { font-size: 14px; }
+  .guide-step p { margin-top: 4px; }
+  .code-block { position: relative; margin-top: 10px; border: 1px solid #30363d; border-radius: 6px;
+                background: #0d1117; overflow: hidden; }
+  .code-block pre { margin: 0; padding: 13px 14px; overflow-x: auto; color: #c9d1d9;
+                    font: 12px/1.75 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                    white-space: pre; tab-size: 2; }
+  .code-block pre code { padding: 0; background: none; color: inherit; font: inherit; overflow-wrap: normal; }
+  .code-comment { color: #8b949e; }
+  .code-string { color: #a5d6ff; }
+  .code-key { color: #79c0ff; }
+  .copy-button { min-height: 30px; padding: 3px 9px; }
+  .guide-note { margin-top: 12px; padding: 8px 10px; border-left: 2px solid #9e6a03;
+                background: #d2992208; color: #d8b565; font-size: 12px; }
+  .connection-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+                      margin: 14px 0 0; }
+  .connection-facts > div { padding: 9px 10px; border: 1px solid #21262d; border-radius: 5px; }
+  .connection-facts dt { color: #8b949e; font-size: 11px; }
+  .connection-facts dd { margin: 3px 0 0; color: #c9d1d9; font-size: 12px; overflow-wrap: anywhere; }
+  .prompt-example { margin: 8px 0 0; padding: 10px 12px; border-left: 2px solid #1f6feb;
+                    background: #161b22; color: #c9d1d9; font-size: 12px; }
+  .prompt-example p { margin: 0 0 6px; }
+  .prompt-example p:last-child { margin-bottom: 0; }
+  .usage-table { min-width: 600px; margin-top: 12px; font-size: 12px; }
+  .usage-table th, .usage-table td { padding: 7px 10px; }
+  .usage-table td:first-child, .usage-table th:first-child { padding-left: 10px; }
+  .usage-table td:last-child, .usage-table th:last-child { padding-right: 10px; }
+  .usage-table td:nth-child(2) { color: #c9d1d9; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .usage-table .zero { color: #3fb950; }
+  .timestamp-list { margin: 8px 0 0; }
+  .timestamp-list > div { padding: 8px 0; border-top: 1px solid #21262d; }
+  .timestamp-list dt { color: #c9d1d9; font-size: 11px; font-weight: 600; }
+  .timestamp-list dt span { color: #8b949e; font-weight: 400; }
+  .timestamp-list dd { margin: 3px 0 0; color: #8b949e; font-size: 11px; }
+  .guide-list { margin: 8px 0 0; padding-left: 18px; color: #8b949e; font-size: 12px; }
+  .guide-list li { margin-top: 5px; }
+  .guide-list strong { color: #c9d1d9; font-weight: 500; }
+  .toast { position: fixed; right: 24px; bottom: 24px; z-index: 100; max-width: min(430px, calc(100vw - 32px));
+           padding: 11px 14px; border: 1px solid #238636; border-radius: 6px; background: #10161f;
+           color: #c9d1d9; font-size: 13px; box-shadow: 0 5px 20px #0008; }
+  .toast.warning { border-color: #9e6a03; }
+  @media (max-width: 1100px) {
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .bottom-grid, .guide-layout { grid-template-columns: 1fr; }
+    .guide-aside { border-top: 1px solid #21262d; border-left: 0; }
+  }
+  @media (max-width: 1000px) {
+    .dashboard-shell, .dashboard-shell.nav-collapsed { display: block; }
+    .sidebar { position: fixed; left: 0; top: 0; width: 240px; visibility: hidden;
+               transform: translateX(-100%); transition: transform .18s ease, visibility .18s;
+               box-shadow: 12px 0 28px #0008; }
+    .sidebar.mobile-open { visibility: visible; transform: translateX(0); }
+    .dashboard-shell.nav-collapsed .sidebar-title,
+    .dashboard-shell.nav-collapsed .nav-label,
+    .dashboard-shell.nav-collapsed .nav-section-label,
+    .dashboard-shell.nav-collapsed .sidebar-footer { display: initial; }
+    .dashboard-shell.nav-collapsed .sidebar-brand { justify-content: space-between; }
+    .dashboard-shell.nav-collapsed .nav-link { justify-content: flex-start; padding: 7px 9px; }
+    .mobile-nav-open { display: inline-flex; position: fixed; left: 12px; bottom: 16px; z-index: 90;
+                       width: 42px; height: 42px; border-radius: 50%; background: #161b22;
+                       border: 1px solid #30363d; color: #79c0ff; cursor: pointer;
+                       align-items: center; justify-content: center; font-size: 22px; }
+  }
+  @media (max-width: 700px) {
+    header, main, footer { padding-left: 16px; padding-right: 16px; }
+    header { padding-top: 20px; }
+    .heading-meta { width: 100%; justify-content: space-between; }
+    .prototype-notice { align-items: flex-start; flex-direction: column; gap: 2px; }
+    .service-panel { align-items: flex-start; padding: 14px; }
+    .service-side { max-width: 120px; }
+    .metrics { gap: 10px; }
+    .metric { padding: 12px; }
+    .metric strong { font-size: 24px; }
+    .metric-label span:last-child { display: none; }
+    .filters { grid-template-columns: 1fr 1fr; padding-left: 12px; padding-right: 12px; }
+    .filters > :first-child { grid-column: 1 / -1; }
+    .panel-heading { padding-left: 12px; padding-right: 12px; }
+    .entry-detail { grid-template-columns: 1fr; padding-left: 18px; }
+    .entry-detail .detail-wide { grid-column: auto; }
+    .history-list li { grid-template-columns: 1fr; gap: 2px; padding: 8px 0; }
+    .activity-item { grid-template-columns: 56px 68px minmax(0, 1fr); gap: 7px; }
+    .upstream-count { grid-column: 3; text-align: left; }
+    .guide-main, .guide-aside { padding-left: 12px; padding-right: 12px; }
+    .guide-tabs { margin-left: -12px; margin-right: -12px; padding-left: 8px; padding-right: 8px;
+                  overflow-x: auto; }
+    .guide-tab { flex: 0 0 auto; }
+    .connection-facts { grid-template-columns: 1fr; }
+    .toast { right: 16px; bottom: 70px; }
+  }
+  @media (max-width: 420px) {
+    .metrics { grid-template-columns: 1fr; }
+    .metric .metric-note { min-height: 0; }
+    .service-panel { display: block; }
+    .service-side { max-width: none; margin-top: 12px; text-align: left; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="dashboard-shell" id="dashboard-shell">
+<aside class="sidebar" id="sidebar" aria-label="看板区域导航">
+  <div class="sidebar-brand">
+    <span class="sidebar-title">区域导航</span>
+    <button class="sidebar-toggle" id="sidebar-toggle" type="button" aria-expanded="true"
+            aria-controls="dashboard-nav" title="折叠导航" aria-label="折叠导航">‹</button>
+  </div>
+  <nav id="dashboard-nav">
+    <span class="nav-section-label">概览</span>
+    <a class="nav-link" href="http://127.0.0.1:8010/#overview" title="全局聚合">
+      <span class="nav-icon" aria-hidden="true">全</span><span class="nav-label">全局聚合</span>
+    </a>
+    <a class="nav-link" href="http://127.0.0.1:8010/egress-monitor" title="线路检测">
+      <span class="nav-icon" aria-hidden="true">测</span><span class="nav-label">线路检测</span>
+    </a>
+    <a class="nav-link" href="#cache-overview" aria-current="page" title="文档缓存">
+      <span class="nav-icon" aria-hidden="true">文</span><span class="nav-label">文档缓存</span>
+    </a>
+    <a class="nav-link" href="#usage-guide" title="缓存接入与使用">
+      <span class="nav-icon" aria-hidden="true">用</span><span class="nav-label">缓存接入与使用</span>
+    </a>
+    <span class="nav-section-label">服务</span>
+    <a class="nav-link" href="http://127.0.0.1:8010/#section-provider-nim" title="NIM API">
+      <span class="nav-icon" aria-hidden="true">N</span><span class="nav-label">NIM API</span>
+    </a>
+    <a class="nav-link" href="http://127.0.0.1:8010/#section-provider-opencode-go" title="OpenCode Go">
+      <span class="nav-icon" aria-hidden="true">G</span><span class="nav-label">OpenCode Go</span>
+    </a>
+    <a class="nav-link" href="http://127.0.0.1:8010/#section-provider-playground" title="Playground">
+      <span class="nav-icon" aria-hidden="true">P</span><span class="nav-label">Playground</span>
+    </a>
+    <span class="nav-section-label">Provider 设置</span>
+    <a class="nav-link" href="http://127.0.0.1:8010/opencode-go-settings.html" title="OpenCode Go 设置">
+      <span class="nav-icon" aria-hidden="true">Go</span><span class="nav-label">OpenCode Go</span>
+    </a>
+    <span class="nav-section-label">接入</span>
+    <a class="nav-link" href="http://127.0.0.1:8010/#connection-guide" title="连接和使用">
+      <span class="nav-icon" aria-hidden="true">接</span><span class="nav-label">连接和使用</span>
+    </a>
+  </nav>
+  <p class="sidebar-footer">静态原型 · 非实时数据</p>
+</aside>
+<button class="mobile-nav-open" id="mobile-nav-open" type="button" aria-expanded="false"
+        aria-controls="sidebar" aria-label="展开区域导航" title="展开区域导航">☰</button>
+<div class="dashboard-content">
+<header>
+  <div>
+    <h1>Context7 文档缓存</h1>
+    <p class="sub">只在请求到达时读取或刷新，不为不常用文档支付同步成本。</p>
+  </div>
+  <div class="heading-meta">
+    <span class="status-badge online" id="proxy-status">代理正常 · 模拟</span>
+    <a class="back-link" href="http://127.0.0.1:8010/">← 返回运行看板</a>
+  </div>
+</header>
+<main>
+  <div class="prototype-notice" role="note">
+    <span id="mode-notice">静态交互原型 · 数据与按钮均为本地模拟，不会访问 Context7</span>
+    <span>基准画面：NIM / 8010</span>
+  </div>
+
+  <section class="service-panel" id="cache-overview" aria-labelledby="cache-heading">
+    <div>
+      <div class="service-title">
+        <h2 id="cache-heading">24 小时惰性 TTL</h2>
+        <span class="status-badge online">按需更新</span>
+      </div>
+      <div class="policy-tags" aria-label="缓存策略">
+        <span class="policy-tag">无定时任务</span>
+        <span class="policy-tag">无启动预热</span>
+        <span class="policy-tag">相同刷新合并</span>
+        <span class="policy-tag">内容指纹对比</span>
+        <span class="policy-tag">失败后 stale 降级</span>
+      </div>
+    </div>
+    <div class="service-side">
+      <strong id="pending-summary">2 条过期等待</strong>
+      <span class="sub" id="degraded-summary">1 条正在使用降级结果</span>
+    </div>
+  </section>
+
+  <section class="metrics" aria-label="缓存汇总指标">
+    <div class="metric">
+      <div class="metric-label"><span>缓存文档</span><span>本地 SQLite</span></div>
+      <strong id="metric-entries">8</strong>
+      <span class="metric-note" id="entries-note">5 条有效 · 3 条已到期</span>
+    </div>
+    <div class="metric">
+      <div class="metric-label"><span>缓存命中率</span><span>全部工具请求</span></div>
+      <strong id="metric-hit-rate">82.6%</strong>
+      <span class="metric-note" id="requests-note">46 次请求 · 8 次访问上游</span>
+      <div class="meter" role="img" id="hit-meter" aria-label="缓存命中率 82.6%"><span id="hit-meter-fill"></span></div>
+    </div>
+    <div class="metric">
+      <div class="metric-label"><span>已避免上游调用</span><span>本地命中</span></div>
+      <strong id="metric-saved">38</strong>
+      <span class="metric-note">每次命中，上游调用为 0</span>
+    </div>
+    <div class="metric">
+      <div class="metric-label"><span id="metric-size-label">缓存响应体积</span><span id="metric-size-kind">完整 tool result</span></div>
+      <strong id="metric-size">186 KB</strong>
+      <span class="metric-note">不保存 API key 或会话 ID</span>
+    </div>
+  </section>
+
+  <section class="panel cache-panel" aria-labelledby="entries-heading">
+    <div class="panel-heading">
+      <div>
+        <h2 id="entries-heading">缓存条目</h2>
+        <p class="sub">过期不等于刷新：只有相同请求再次到达，才会访问上游。</p>
+      </div>
+      <span class="result-count" id="result-count" role="status">显示 8 / 8 条</span>
+    </div>
+    <div class="filters" aria-label="缓存筛选">
+      <input type="search" id="search-filter" placeholder="搜索 library、版本或参数指纹" aria-label="搜索缓存条目">
+      <select id="tool-filter" aria-label="按工具筛选">
+        <option value="all">全部工具</option>
+        <option value="query-docs">query-docs</option>
+        <option value="resolve-library-id">resolve-library-id</option>
+      </select>
+      <select id="state-filter" aria-label="按状态筛选">
+        <option value="all">全部状态</option>
+        <option value="fresh">有效缓存</option>
+        <option value="expired">过期等待</option>
+        <option value="refreshing">正在刷新</option>
+        <option value="stale">stale 降级</option>
+      </select>
+      <button class="button" id="reset-filters" type="button">重置筛选</button>
+    </div>
+    <div class="table-wrap">
+      <table class="cache-table">
+        <thead><tr>
+          <th>状态</th><th>Library / 工具</th><th>参数</th><th>上次成功获取</th>
+          <th>TTL / 最近结果</th><th>响应大小</th><th style="text-align:right">操作</th>
+        </tr></thead>
+        <tbody id="cache-rows"></tbody>
+      </table>
+    </div>
+    <div class="empty-state" id="empty-state" hidden>没有符合当前筛选条件的缓存条目。</div>
+  </section>
+
+  <div class="bottom-grid">
+    <section class="panel" aria-labelledby="activity-heading">
+      <div class="panel-heading">
+        <div>
+          <h2 id="activity-heading">最近请求</h2>
+          <p class="sub">上游次数包含成功与失败尝试；只有未过期命中明确节省一次调用。</p>
+        </div>
+      </div>
+      <ol class="activity-list" id="activity-list"></ol>
+    </section>
+
+    <section class="panel policy-panel" aria-labelledby="behavior-heading">
+      <div class="panel-heading">
+        <div>
+          <h2 id="behavior-heading">请求如何流过缓存</h2>
+          <p class="sub">当前状态随上面的模拟操作更新。</p>
+        </div>
+      </div>
+      <div class="policy-content">
+        <div class="policy-step">
+          <span class="step-mark" aria-hidden="true">1</span>
+          <div><strong>先查完全相同的请求</strong><span>工具、原始参数与凭据主体共同确定缓存键。</span></div>
+        </div>
+        <div class="policy-step">
+          <span class="step-mark" aria-hidden="true">2</span>
+          <div><strong>未过期就直接返回</strong><span id="fresh-explainer">当前 5 条有效缓存不访问上游。</span></div>
+        </div>
+        <div class="policy-step">
+          <span class="step-mark" aria-hidden="true">3</span>
+          <div><strong>过期后等待新请求</strong><span id="expired-explainer">当前 2 条已到期，但不会后台刷新。</span></div>
+        </div>
+        <div class="policy-step">
+          <span class="step-mark" aria-hidden="true">4</span>
+          <div><strong>成功获取后比较内容指纹</strong><span>哈希相同只记录确认时间；不同则 revision +1，并记录发现变化的获取时间。</span></div>
+        </div>
+        <div class="policy-step">
+          <span class="step-mark" aria-hidden="true">5</span>
+          <div><strong>失败才使用旧成功结果</strong><span>返回 stale 警告且不重置 TTL，也不修改内容变化时间。</span></div>
+        </div>
+        <div class="demo-controls" id="demo-controls">
+          <label for="upstream-mode">模拟下一次上游响应</label>
+          <select id="upstream-mode">
+            <option value="changed">成功 · 内容发生变化（CHANGED）</option>
+            <option value="unchanged">成功 · 内容没有变化（UNCHANGED）</option>
+            <option value="fail">不可用 · 网络请求失败（ERROR）</option>
+          </select>
+          <p class="sub">在表格中点击“再次请求”观察 HIT、CHANGED、UNCHANGED 或 STALE。变化时间表示本地发现时间，不是上游发布时间。</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel guide-panel" id="usage-guide" aria-labelledby="guide-heading">
+    <div class="panel-heading guide-heading">
+      <div>
+        <h2 id="guide-heading">接入与使用</h2>
+        <p class="sub">从本地代理到第一次缓存命中：以下配置与当前实现一致。</p>
+      </div>
+      <button class="button copy-button" type="button" data-copy-current>复制当前内容</button>
+    </div>
+    <div class="guide-layout">
+      <div class="guide-main">
+        <div class="guide-tabs" role="tablist" aria-label="接入步骤">
+          <button class="guide-tab" id="tab-start" type="button" role="tab" aria-selected="true"
+                  aria-controls="panel-start" data-guide-tab="start">1. 启动代理</button>
+          <button class="guide-tab" id="tab-config" type="button" role="tab" aria-selected="false"
+                  aria-controls="panel-config" data-guide-tab="config" tabindex="-1">2. OpenCode 配置</button>
+          <button class="guide-tab" id="tab-verify" type="button" role="tab" aria-selected="false"
+                  aria-controls="panel-verify" data-guide-tab="verify" tabindex="-1">3. 验证缓存</button>
+        </div>
+
+        <div class="guide-step" id="panel-start" role="tabpanel" aria-labelledby="tab-start" data-guide-panel="start">
+          <h3>在本机启动 stdio 代理</h3>
+          <p class="sub">API key 只从当前环境读取；不要写进 OpenCode 配置、看板或 HTML。</p>
+          <div class="code-block"><pre><code id="start-command">cd /home/pc/projects/intercept_nvidia_nim_web
+
+python3 -m venv .venv-context7
+.venv-context7/bin/pip install -r requirements-context7-mcp.txt
+
+export CONTEXT7_API_KEY="你的 Context7 API Key"
+export CONTEXT7_CACHE_TTL_S=86400
+
+.venv-context7/bin/python -m context7_mcp</code></pre></div>
+          <dl class="connection-facts">
+            <div><dt>默认缓存位置</dt><dd><code>~/.local/share/context7-mcp/cache.sqlite3</code></dd></div>
+            <div><dt>本地传输</dt><dd>stdio · 不新增监听端口</dd></div>
+            <div><dt>Context7 上游</dt><dd><code>https://mcp.context7.com/mcp</code></dd></div>
+          </dl>
+          <p class="guide-note">此页面不会启动进程、读取环境变量或保存密钥。实时模式只读取本地 SQLite 的元数据。</p>
+        </div>
+
+        <div class="guide-step" id="panel-config" role="tabpanel" aria-labelledby="tab-config" data-guide-panel="config" hidden>
+          <h3>替换现有 Context7 MCP 连接</h3>
+          <p class="sub">服务器仍命名为 <code>context7</code>，因此工具名称和调用习惯保持不变。</p>
+          <div class="code-block"><pre><code id="opencode-config">{
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "local",
+        "command": [
+          "/home/pc/projects/intercept_nvidia_nim_web/.venv-context7/bin/python",
+          "-m",
+          "context7_mcp"
+        ],
+        "cwd": "/home/pc/projects/intercept_nvidia_nim_web",
+        "environment": {
+          "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}",
+          "CONTEXT7_CACHE_TTL_S": "86400",
+          "CONTEXT7_CACHE_PATH": "~/.local/share/context7-mcp/cache.sqlite3"
+        },
+        "protocol": "legacy"
+      }
+    }
+  }
+}</code></pre></div>
+          <p class="guide-note">安装完成后使用此配置。OpenCode 使用 <code>{env:…}</code> 读取环境变量，不会展开 <code>$NAME</code>；API key 不写入配置文件。</p>
+        </div>
+
+        <div class="guide-step" id="panel-verify" role="tabpanel" aria-labelledby="tab-verify" data-guide-panel="verify" hidden>
+          <h3>连续发送两次完全相同的查询</h3>
+          <p class="sub">第一次建立缓存，第二次直接命中。然后在上方缓存详情里核对获取历史与四个时间字段。</p>
+          <div class="table-wrap">
+            <table class="usage-table">
+              <thead><tr><th>场景</th><th>页面结果</th><th>上游调用</th></tr></thead>
+              <tbody>
+                <tr><td>第一次查询</td><td>MISS / INITIAL</td><td>1 次</td></tr>
+                <tr><td>24 小时内重复查询</td><td>HIT</td><td class="zero">0 次</td></tr>
+                <tr><td>过期后再次查询</td><td>CHANGED 或 UNCHANGED</td><td>1 次</td></tr>
+                <tr><td>刷新失败但有旧缓存</td><td>STALE</td><td>1 次尝试</td></tr>
+                <tr><td>过期但没人再次查询</td><td>过期等待</td><td class="zero">0 次</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="guide-note"><code>HIT</code> 才明确表示没有访问上游。过期条目不会自动刷新；错误不会覆盖上一次成功内容。</p>
+        </div>
+      </div>
+
+      <aside class="guide-aside" aria-label="查询和时间字段说明">
+        <h3>给 agent 的查询示例</h3>
+        <blockquote class="prompt-example" id="query-example">
+          <p>使用 Context7 查询 Next.js 的 middleware 配置。</p>
+          <p>library 使用 /vercel/next.js，version 使用 16.2.9，language 使用 TypeScript。</p>
+        </blockquote>
+        <ul class="guide-list">
+          <li><strong>相同请求才会命中：</strong>工具、原始参数、版本和凭据主体共同确定缓存键。</li>
+          <li><strong>不要随意改写：</strong>标点、空白和大小写不同都可能形成不同缓存项。</li>
+        </ul>
+
+        <h3>四个时间字段怎么读</h3>
+        <dl class="timestamp-list">
+          <div>
+            <dt>首次获取 <span>first_fetched_at</span></dt>
+            <dd>相同请求第一次成功进入缓存的时间；删除后重新缓存才会重置。</dd>
+          </div>
+          <div>
+            <dt>最近成功获取 <span>last_fetched_at</span></dt>
+            <dd>最近一次真正访问上游并成功取得结果的时间，无论内容是否变化。</dd>
+          </div>
+          <div>
+            <dt>最近发现内容变化 <span>content_changed_at</span></dt>
+            <dd>最近一次获取成功且内容哈希与上次不同的时间；只有变化才更新。</dd>
+          </div>
+          <div>
+            <dt>最近确认未变化 <span>last_verified_at</span></dt>
+            <dd>最近一次获取成功且内容哈希与上次相同的时间。</dd>
+          </div>
+        </dl>
+        <p class="guide-note">这些都是代理的本地观察时间。内容变化时间是“本地何时发现变化”，不是上游文档的发布时间。</p>
+      </aside>
+    </div>
+  </section>
+</main>
+<footer>内容变化时间为本地发现时间 · 不默认展示 query 正文或 API key</footer>
+</div>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script>
+// Demo data is deterministic. Live mode reads the same-origin 8010 read-only API.
+const params = new URLSearchParams(location.search);
+const liveMode = location.protocol !== "file:" && params.get("demo") !== "1";
+let liveSummary = null;
+let liveTotal = 0;
+let liveLoading = false;
+let liveTimer;
+const initialNow = Date.parse("2026-11-29T10:20:00+08:00");
+let simulatedNow = initialNow;
+let requestNumber = 46;
+let hitCount = 38;
+let upstreamCount = 8;
+let nextEventId = 7;
+let nextFetchHistoryId = 31;
+let nextHashId = 1;
+let toastTimer;
+const openDetails = new Set();
+const upstreamMode = document.getElementById("upstream-mode");
+
+function timestamp(hoursAgo) {
+  return new Date(initialNow - hoursAgo * 3600000).toISOString();
+}
+function fetchRecord(hoursAgo, outcome, detail) {
+  return { id: 0, requestedAt: timestamp(hoursAgo), outcome, detail };
+}
+function seedHistory(row, firstAge, changes) {
+  row.history = [fetchRecord(firstAge, "INITIAL", "首次成功获取 · revision 1 · 建立初始内容指纹")];
+  let revision = 1;
+  for (const change of changes) {
+    if (change.outcome === "CHANGED") revision += 1;
+    row.history.push(fetchRecord(change.age, change.outcome,
+      change.outcome === "CHANGED" ? `内容指纹不同 · revision ${revision} · 记录本地发现变化时间` :
+      change.outcome === "UNCHANGED" ? "内容指纹相同 · 最近确认未变化" :
+      "获取失败 · 保留旧成功结果 · 不修改变化时间"));
+  }
+  row.history.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+  row.revision = revision;
+  row.firstFetchedAt = timestamp(firstAge);
+  row.lastFetchedAt = row.history.find(item => item.outcome !== "ERROR").requestedAt;
+  row.contentChangedAt = revision > 1 ? timestamp([...changes].reverse().find(item => item.outcome === "CHANGED").age) : null;
+  const latest = row.history[0];
+  row.lastVerifiedAt = row.history.find(item => item.outcome === "UNCHANGED")?.requestedAt || null;
+  row.lastComparison = latest.outcome;
+  row.unchangedFetchCount = 0;
+  for (const item of row.history) {
+    if (item.outcome === "UNCHANGED") row.unchangedFetchCount += 1;
+    else if (item.outcome !== "ERROR") break;
+  }
+  return row;
+}
+let rows = [
+  seedHistory({ id: 1, library: "/vercel/next.js", tool: "query-docs", age: .6, size: 28640,
+    language: "TypeScript", version: "16.2.9", fingerprint: "8bf3a91c…d072", state: "fresh" },
+    96.4, [{ age: 24.8, outcome: "CHANGED" }, { age: .6, outcome: "UNCHANGED" }]),
+  seedHistory({ id: 2, library: "/reactjs/react.dev", tool: "query-docs", age: 6.2, size: 24180,
+    language: "TypeScript", version: "latest", fingerprint: "5ee1840a…93bc", state: "fresh" },
+    54.2, [{ age: 30.2, outcome: "CHANGED" }, { age: 6.2, outcome: "UNCHANGED" }]),
+  seedHistory({ id: 3, library: "/supabase/supabase", tool: "resolve-library-id", age: 2.4, size: 12620,
+    language: "", version: "", fingerprint: "310ae027…ca81", state: "fresh" },
+    2.4, []),
+  seedHistory({ id: 4, library: "/modelcontextprotocol/python-sdk", tool: "query-docs", age: 12.8, size: 31820,
+    language: "Python", version: "latest", fingerprint: "bc170f63…e4a9", state: "fresh" },
+    84.8, [{ age: 36.8, outcome: "CHANGED" }, { age: 12.8, outcome: "UNCHANGED" }]),
+  seedHistory({ id: 5, library: "/vuejs/docs", tool: "query-docs", age: 22.9, size: 17360,
+    language: "TypeScript", version: "3.5", fingerprint: "dd904ab2…761f", state: "fresh" },
+    118.9, [{ age: 70.9, outcome: "CHANGED" }, { age: 22.9, outcome: "CHANGED" }]),
+  seedHistory({ id: 6, library: "/expressjs/express", tool: "query-docs", age: 26.4, size: 22410,
+    language: "JavaScript", version: "5.1", fingerprint: "a9420cf7…129d", state: "expired" },
+    74.4, [{ age: 26.4, outcome: "CHANGED" }]),
+  seedHistory({ id: 7, library: "/pydantic/pydantic", tool: "query-docs", age: 49.1, size: 19870,
+    language: "Python", version: "2.12", fingerprint: "704be8d1…a510", state: "expired" },
+    49.1, []),
+  seedHistory({ id: 8, library: "/django/django", tool: "query-docs", age: 31.8, size: 27190,
+    language: "Python", version: "5.2", fingerprint: "c2853ea6…4d9b", state: "stale",
+    failure: "网络连接超时" },
+    103.8, [{ age: 55.8, outcome: "CHANGED" }, { age: 31.8, outcome: "UNCHANGED" },
+      { age: .2, outcome: "ERROR" }]),
+];
+let activities = [
+  { id: 1, time: "10:19:42", event: "HIT", library: "/vercel/next.js", tool: "query-docs", upstream: 0,
+    note: "有效缓存 · 未访问上游" },
+  { id: 2, time: "10:19:13", event: "HIT", library: "/supabase/supabase", tool: "resolve-library-id", upstream: 0,
+    note: "有效缓存 · 未访问上游" },
+  { id: 3, time: "10:18:48", event: "STALE", library: "/django/django", tool: "query-docs", upstream: 1,
+    note: "刷新失败 · 变化时间保持不变" },
+  { id: 4, time: "10:17:02", event: "CHANGED", library: "/vuejs/docs", tool: "query-docs", upstream: 1,
+    note: "内容指纹不同 · revision +1 · 记录变化时间" },
+  { id: 5, time: "10:12:10", event: "UNCHANGED", library: "/modelcontextprotocol/python-sdk", tool: "query-docs", upstream: 1,
+    note: "内容指纹相同 · 记录最近确认时间" },
+  { id: 6, time: "10:11:54", event: "INITIAL", library: "/supabase/supabase", tool: "resolve-library-id", upstream: 1,
+    note: "首次请求 · revision 1 · 建立初始内容指纹" },
+];
+
+function esc(value) {
+  return String(value).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[c]);
+}
+function clockTime(epoch = simulatedNow) {
+  return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour12: false, timeZone: "Asia/Shanghai" }).format(epoch);
+}
+function fetchedTime(row) {
+  const date = row.lastFetchedAt ? new Date(row.lastFetchedAt) :
+    new Date(simulatedNow - row.age * 3600000);
+  return new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit",
+    minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" }).format(date).replace("/", "-");
+}
+function fullTimestamp(value, emptyLabel = "暂无记录") {
+  if (!value) return emptyLabel;
+  return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    timeZone: "Asia/Shanghai" }).format(new Date(value)).replaceAll("/", "-");
+}
+function shortTimestamp(value) {
+  return new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit",
+    minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
+    .format(new Date(value)).replace("/", "-");
+}
+function ageLabel(hours) {
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))} 分钟前`;
+  return `${hours.toFixed(1)} 小时前`;
+}
+function formatBytes(bytes) {
+  return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+}
+function totalBytes() { return rows.reduce((sum, row) => sum + row.size, 0); }
+function stateLabel(state) {
+  return { fresh: "有效缓存", expired: "过期等待", refreshing: "正在刷新", stale: "stale 降级" }[state];
+}
+function stateBadge(state) {
+  return `<span class="state-badge ${state}">${stateLabel(state)}</span>`;
+}
+function paramsHTML(row) {
+  const params = [];
+  if (row.language) params.push(`<span class="param">${esc(row.language)}</span>`);
+  if (row.version) params.push(`<span class="param">v ${esc(row.version)}</span>`);
+  return params.length ? params.join("") : '<span class="param">默认参数</span>';
+}
+function ttlHTML(row) {
+  if (row.state === "fresh") {
+    const remaining = row.remainingTtlS != null ? row.remainingTtlS / 3600 : 24 - row.age;
+    return `<span class="time-main">剩余 ${remaining.toFixed(1)} 小时</span>
+      <span class="time-sub">再次请求返回缓存</span>`;
+  }
+  if (row.state === "refreshing") {
+    return `<span class="time-main">正在获取最新结果</span><span class="time-sub">等待上游响应</span>`;
+  }
+  if (row.state === "stale") {
+    return `<span class="time-main">已过期 ${(row.age - 24).toFixed(1)} 小时</span>
+      <span class="time-sub warning">${esc(row.failure)} · 已降级</span>`;
+  }
+  const expired = row.remainingTtlS != null ? -row.remainingTtlS / 3600 : row.age - 24;
+  return `<span class="time-main">已过期 ${expired.toFixed(1)} 小时</span>
+    <span class="time-sub">不刷新，等待新请求</span>`;
+}
+function detailHTML(row) {
+  const responseState = row.state === "stale" ? "旧成功结果 + stale 警告" :
+    row.state === "refreshing" ? "保留旧成功结果，等待刷新" : "完整 CallToolResult";
+  const latest = row.history[0];
+  const comparison = !latest ? "等待详情加载" :
+    latest.outcome === "CHANGED" ? "内容有变化" :
+    latest.outcome === "UNCHANGED" ? "内容未变化" :
+    latest.outcome === "INITIAL" ? "首次建立基线" : "获取失败，未比较内容";
+  const comparisonClass = !latest ? "" :
+    latest.outcome === "CHANGED" ? "changed" :
+    latest.outcome === "UNCHANGED" ? "unchanged" : latest.outcome === "ERROR" ? "error" : "";
+  const history = row.history.slice(0, 5).map(item => `<li>
+    <time>${shortTimestamp(item.requestedAt)}</time>
+    <span class="comparison ${item.outcome.toLowerCase()}">${item.outcome}</span>
+    <span>${esc(item.detail)}</span></li>`).join("");
+  return `<tr class="detail-row" data-detail-for="${esc(row.id)}"><td colspan="7">
+    <dl class="entry-detail">
+      <div><dt>Library ID</dt><dd><code>${esc(row.library)}</code></dd></div>
+      <div><dt>MCP 工具</dt><dd><code>${esc(row.tool)}</code></dd></div>
+      <div><dt>首次获取 · first_fetched_at</dt><dd><time>${fullTimestamp(row.firstFetchedAt)}</time></dd></div>
+      <div><dt>最近成功获取 · last_fetched_at</dt><dd><time>${fullTimestamp(row.lastFetchedAt)}</time></dd></div>
+      <div><dt>最近发现内容变化 · content_changed_at</dt><dd class="change-time"><time>${fullTimestamp(row.contentChangedAt, "尚未发现后续变化")}</time></dd></div>
+      <div><dt>最近确认未变化 · last_verified_at</dt><dd><time>${fullTimestamp(row.lastVerifiedAt, "尚无内容相同的复核记录")}</time></dd></div>
+      <div><dt>内容版本 / 连续未变化</dt><dd>revision ${row.revision} · ${row.unchangedFetchCount} 次连续获取相同</dd></div>
+      <div><dt>最近一次获取对比</dt><dd>${latest ? `<span class="comparison ${comparisonClass}">${latest.outcome}</span> ${comparison}` : comparison}</dd></div>
+      <div><dt>当前内容指纹 · content_hash</dt><dd class="fingerprint">sha256:${esc(row.fingerprint)}</dd></div>
+      <div><dt>参数指纹</dt><dd class="fingerprint">request:sha256:${esc(row.cacheKey || row.fingerprint)}</dd></div>
+      <div><dt>凭据主体</dt><dd class="fingerprint">${esc(row.principal ? `principal:hmac:${row.principal.slice(0, 8)}…${row.principal.slice(-4)}` : "principal:hmac:71c0…9ae2")}</dd></div>
+      <div><dt>保存内容</dt><dd>${responseState} · text content + _meta</dd></div>
+      <div><dt>时间戳含义</dt><dd>变化时间是本地成功获取并发现哈希变化的时间，不是上游文档发布时间。</dd></div>
+      <div class="detail-wide fetch-history"><h4>获取历史 · 每次真实上游尝试一条</h4>
+        <ol class="history-list">${history}</ol></div>
+      <div class="detail-wide"><dt>Query 内容</dt><dd>默认不显示。缓存键使用完整原始参数计算，列表仅展示不可逆参数指纹。</dd></div>
+    </dl></td></tr>`;
+}
+function rowHTML(row) {
+  const isBusy = row.state === "refreshing";
+  const actionLabel = isBusy ? "刷新中…" : row.state === "fresh" ? "再次请求" : "再次请求";
+  const detailOpen = openDetails.has(String(row.id));
+  return `<tr class="cache-row" data-state="${row.state}" data-row-id="${row.id}">
+    <td>${stateBadge(row.state)}</td>
+    <td><span class="library-name">${esc(row.library)}</span><span class="tool-name">${esc(row.tool)}</span></td>
+    <td><div class="param-list">${paramsHTML(row)}</div></td>
+    <td><span class="time-main">${fetchedTime(row)}</span><span class="time-sub">${ageLabel(row.age)}</span></td>
+    <td>${ttlHTML(row)}</td>
+    <td><span class="size">${formatBytes(row.size)}</span></td>
+    <td><div class="row-actions">
+      <button class="button detail-button" type="button" data-detail="${esc(row.id)}"
+        aria-expanded="${detailOpen}" aria-label="${detailOpen ? "收起" : "查看"} ${esc(row.library)} 缓存详情">详情</button>
+      ${liveMode ? '<span class="sub">只读</span>' :
+        `<button class="button primary" type="button" data-request="${row.id}" ${isBusy ? "disabled" : ""}>${actionLabel}</button>`}
+    </div></td>
+  </tr>${detailOpen ? detailHTML(row) : ""}`;
+}
+function filteredRows() {
+  const query = document.getElementById("search-filter").value.trim().toLowerCase();
+  const tool = document.getElementById("tool-filter").value;
+  const state = document.getElementById("state-filter").value;
+  return rows.filter(row => (tool === "all" || row.tool === tool) &&
+    (state === "all" || row.state === state) &&
+    (!query || [row.library, row.tool, row.language, row.version, row.fingerprint]
+      .join(" ").toLowerCase().includes(query)));
+}
+function renderSummary() {
+  const fresh = liveSummary ? liveSummary.fresh : rows.filter(row => row.state === "fresh").length;
+  const expired = liveSummary ? liveSummary.expired : rows.filter(row => row.state === "expired").length;
+  const stale = liveSummary ? liveSummary.stale_serves : rows.filter(row => row.state === "stale").length;
+  const refreshing = liveSummary ? liveSummary.refreshing : rows.filter(row => row.state === "refreshing").length;
+  const waiting = expired + refreshing;
+  const rate = liveSummary ? liveSummary.hit_rate * 100 : requestNumber ? hitCount / requestNumber * 100 : 0;
+  const requests = liveSummary ? liveSummary.requests : requestNumber;
+  const upstream = liveSummary ? liveSummary.upstream_attempts : upstreamCount;
+  const saved = liveSummary ? liveSummary.local_serves : hitCount;
+  document.getElementById("metric-entries").textContent = liveSummary ? liveSummary.entries : rows.length;
+  document.getElementById("entries-note").textContent =
+    `${fresh} 条有效 · ${waiting} 条已到期`;
+  document.getElementById("metric-hit-rate").textContent = `${rate.toFixed(1)}%`;
+  document.getElementById("requests-note").textContent =
+    `${requests} 次请求 · ${upstream} 次访问上游`;
+  document.getElementById("hit-meter-fill").style.width = `${rate}%`;
+  document.getElementById("hit-meter").setAttribute("aria-label", `缓存命中率 ${rate.toFixed(1)}%`);
+  document.getElementById("metric-saved").textContent = saved;
+  document.getElementById("metric-size").textContent = liveSummary ?
+    `${Math.round(liveSummary.database_bytes / 1024)} KB` : `${Math.round(totalBytes() / 1024)} KB`;
+  document.getElementById("metric-size-label").textContent = liveSummary ? "缓存数据库体积" : "缓存响应体积";
+  document.getElementById("metric-size-kind").textContent = liveSummary ? "SQLite + WAL" : "完整 tool result";
+  document.getElementById("pending-summary").textContent = `${waiting} 条过期等待`;
+  document.getElementById("degraded-summary").textContent = liveSummary ?
+    `累计 ${stale} 次 stale 降级` : `${stale} 条正在使用降级结果`;
+  document.getElementById("fresh-explainer").textContent = `当前 ${fresh} 条有效缓存不访问上游。`;
+  document.getElementById("expired-explainer").textContent =
+    `当前 ${expired} 条等待新请求，${refreshing} 条刷新中；没有后台任务。`;
+}
+function eventClass(event) {
+  return { HIT: "hit", MISS: "miss", INITIAL: "miss", REFRESH: "refresh",
+    CHANGED: "changed", UNCHANGED: "unchanged", COALESCED: "unchanged",
+    STALE: "stale", ERROR: "stale", CANCELLED: "skipped", SKIPPED: "skipped" }[event];
+}
+function renderActivities() {
+  document.getElementById("activity-list").innerHTML = activities.slice(0, 7).map(item => `
+    <li class="activity-item">
+      <span class="activity-time">${esc(item.time)}</span>
+      <span class="event-badge ${eventClass(item.event)}">${item.event}</span>
+      <div class="activity-target"><strong>${esc(item.library)}</strong><span>${esc(item.tool)} · ${esc(item.note)}</span></div>
+      <span class="upstream-count ${item.upstream === 0 ? "saved" : ""}">${item.upstream === 0 ? "0 次上游调用" : "1 次上游尝试"}</span>
+    </li>`).join("");
+}
+function render() {
+  const visible = filteredRows();
+  document.getElementById("cache-rows").innerHTML = visible.map(rowHTML).join("");
+  document.getElementById("empty-state").hidden = visible.length > 0;
+  document.getElementById("result-count").textContent =
+    `显示 ${visible.length} / ${liveMode ? liveTotal : rows.length} 条`;
+  renderSummary();
+  renderActivities();
+}
+function showToast(message, warning = false) {
+  clearTimeout(toastTimer);
+  const toast = document.getElementById("toast");
+  toast.textContent = message;
+  toast.classList.toggle("warning", warning);
+  toast.hidden = false;
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 4200);
+}
+function addActivity(row, event, upstream, note) {
+  activities.unshift({ id: nextEventId++, time: clockTime(), event, library: row.library,
+    tool: row.tool, upstream, note });
+}
+function simulateRequest(id) {
+  const row = rows.find(candidate => String(candidate.id) === String(id));
+  if (!row || row.state === "refreshing") return;
+  simulatedNow += 60000;
+  requestNumber += 1;
+  if (row.state === "fresh") {
+    hitCount += 1;
+    addActivity(row, "HIT", 0, "有效缓存 · 未访问上游 · 不修改获取历史");
+    showToast(`HIT · ${row.library} 直接返回缓存，0 次上游调用`);
+    render();
+    return;
+  }
+  const previousHash = row.fingerprint;
+  const previousChangedAt = row.contentChangedAt;
+  const previousLastFetchedAt = row.lastFetchedAt;
+  const previousVerifiedAt = row.lastVerifiedAt;
+  row.state = "refreshing";
+  render();
+  showToast(`缓存已过期，正在按需请求 ${row.library}`);
+  setTimeout(() => {
+    upstreamCount += 1;
+    const requestedAt = new Date(simulatedNow).toISOString();
+    if (upstreamMode.value === "fail") {
+      row.state = "stale";
+      row.failure = "网络连接超时";
+      row.lastComparison = "ERROR";
+      row.history.unshift({ id: nextFetchHistoryId++, requestedAt, outcome: "ERROR",
+        detail: "获取失败 · 保留旧成功结果 · 不修改变化时间" });
+      addActivity(row, "STALE", 1, "刷新失败 · 返回旧成功结果，TTL 与变化时间均未重置");
+      showToast(`STALE · 刷新失败，${row.library} 的变化时间保持不变`, true);
+      console.assert(row.fingerprint === previousHash && row.contentChangedAt === previousChangedAt &&
+        row.lastFetchedAt === previousLastFetchedAt && row.lastVerifiedAt === previousVerifiedAt,
+        "ERROR must preserve content and successful-fetch timestamps");
+    } else {
+      const changed = upstreamMode.value === "changed";
+      row.state = "fresh";
+      row.age = 0;
+      row.failure = "";
+      row.lastFetchedAt = requestedAt;
+      row.lastComparison = changed ? "CHANGED" : "UNCHANGED";
+      if (changed) {
+        row.revision += 1;
+        row.contentChangedAt = requestedAt;
+        row.lastVerifiedAt = null;
+        row.unchangedFetchCount = 0;
+        row.fingerprint = `模拟${String(nextHashId++).padStart(6, "0")}…new${row.id}`;
+        row.size += 128;
+        row.history.unshift({ id: nextFetchHistoryId++, requestedAt, outcome: "CHANGED",
+          detail: `内容指纹不同 · revision ${row.revision} · 记录本地发现变化时间` });
+        addActivity(row, "CHANGED", 1, `内容指纹不同 · revision ${row.revision} · 已记录变化时间`);
+        showToast(`CHANGED · ${row.library} 内容有变化，revision ${row.revision}，已记录变化时间`);
+      } else {
+        row.lastVerifiedAt = requestedAt;
+        row.unchangedFetchCount += 1;
+        row.history.unshift({ id: nextFetchHistoryId++, requestedAt, outcome: "UNCHANGED",
+          detail: "内容指纹相同 · 最近确认未变化 · TTL 已重置" });
+        addActivity(row, "UNCHANGED", 1, "内容指纹相同 · 变化时间不变 · 记录最近确认时间");
+        showToast(`UNCHANGED · ${row.library} 内容未变化，变化时间保持不变`);
+        console.assert(row.fingerprint === previousHash && row.contentChangedAt === previousChangedAt,
+          "UNCHANGED must preserve content hash and content_changed_at");
+      }
+    }
+    render();
+  }, 850);
+}
+
+function isoFromEpoch(value) {
+  return value == null ? null : new Date(value * 1000).toISOString();
+}
+function mapEntry(entry) {
+  return {
+    id: entry.cache_key,
+    cacheKey: entry.cache_key,
+    principal: entry.principal,
+    library: entry.library_id || entry.cache_key,
+    tool: entry.tool_name,
+    age: entry.age_s / 3600,
+    size: entry.response_bytes,
+    language: entry.language || "",
+    version: entry.version || "",
+    fingerprint: String(entry.content_hash || "").replace(/^sha256:/, ""),
+    state: entry.state,
+    remainingTtlS: entry.remaining_ttl_s,
+    firstFetchedAt: isoFromEpoch(entry.first_fetched_at),
+    lastFetchedAt: isoFromEpoch(entry.last_fetched_at),
+    lastVerifiedAt: isoFromEpoch(entry.last_verified_at),
+    contentChangedAt: isoFromEpoch(entry.content_changed_at),
+    revision: entry.revision,
+    unchangedFetchCount: entry.unchanged_fetch_count,
+    history: [],
+    detailLoading: false,
+  };
+}
+function historyDetail(item) {
+  if (item.outcome === "INITIAL") return "首次成功获取 · revision 1 · 建立初始内容指纹";
+  if (item.outcome === "CHANGED") return "内容指纹不同 · 记录本地发现变化时间";
+  if (item.outcome === "UNCHANGED") return "内容指纹相同 · 最近确认未变化";
+  return `获取失败 · ${item.error_kind || "upstream_error"} · 保留旧成功结果`;
+}
+function mapEvent(item) {
+  const notes = {
+    HIT: "有效缓存 · 未访问上游",
+    INITIAL: "首次成功获取 · 建立内容基线",
+    CHANGED: "内容指纹不同 · revision +1",
+    UNCHANGED: "内容指纹相同 · 记录最近确认时间",
+    COALESCED: "共享刷新结果 · 本次未访问上游",
+    STALE: "刷新失败 · 返回旧成功结果",
+    ERROR: item.error_kind || "请求失败",
+    SKIPPED: "未进入正常文档缓存",
+    CANCELLED: "调用方取消",
+  };
+  return {
+    id: item.id,
+    time: clockTime(item.created_at * 1000),
+    event: item.outcome,
+    library: item.library_id || item.cache_key,
+    tool: item.tool_name,
+    upstream: item.upstream_attempts,
+    note: notes[item.outcome] || item.outcome,
+  };
+}
+async function fetchJson(path) {
+  const response = await fetch(path, {cache: "no-store"});
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    throw new Error(payload.error || `HTTP ${response.status}`);
+  }
+  return payload;
+}
+async function loadLive() {
+  if (!liveMode || liveLoading || document.hidden) return;
+  liveLoading = true;
+  try {
+    const [summary, entryPayload, eventPayload] = await Promise.all([
+      fetchJson("/api/context7-cache/summary"),
+      fetchJson("/api/context7-cache/entries?limit=1000"),
+      fetchJson("/api/context7-cache/events?limit=100"),
+    ]);
+    liveSummary = summary;
+    liveTotal = entryPayload.total;
+    rows = entryPayload.entries.map(mapEntry);
+    activities = eventPayload.events.map(mapEvent);
+    document.getElementById("proxy-status").textContent = "缓存服务正常 · 实时";
+    document.getElementById("proxy-status").className = "status-badge online";
+    document.getElementById("mode-notice").textContent =
+      "实时只读 · 数据来自本地 SQLite · 每 5 秒刷新";
+    render();
+  } catch (error) {
+    liveSummary = null;
+    liveTotal = 0;
+    rows = [];
+    activities = [];
+    document.getElementById("proxy-status").textContent = "缓存服务不可用";
+    document.getElementById("proxy-status").className = "status-badge";
+    document.getElementById("mode-notice").textContent =
+      `无法读取本地缓存：${error.message}`;
+    render();
+  } finally {
+    liveLoading = false;
+  }
+}
+async function toggleDetail(id) {
+  id = String(id);
+  if (openDetails.has(id)) {
+    openDetails.delete(id);
+    render();
+    return;
+  }
+  const row = rows.find(candidate => String(candidate.id) === id);
+  if (!row) return;
+  if (liveMode && !row.history.length) {
+    if (row.detailLoading) return;
+    row.detailLoading = true;
+    try {
+      const payload = await fetchJson(`/api/context7-cache/entries/${encodeURIComponent(id)}`);
+      Object.assign(row, mapEntry(payload.entry));
+      row.history = payload.history.map(item => ({
+        requestedAt: isoFromEpoch(item.completed_at || item.requested_at),
+        outcome: item.outcome,
+        detail: historyDetail(item),
+      }));
+    } catch (error) {
+      row.detailLoading = false;
+      showToast(`详情加载失败：${error.message}`, true);
+      return;
+    }
+    row.detailLoading = false;
+  }
+  openDetails.add(id);
+  render();
+}
+
+for (const id of ["search-filter", "tool-filter", "state-filter"]) {
+  document.getElementById(id).addEventListener(id === "search-filter" ? "input" : "change", render);
+}
+document.getElementById("reset-filters").addEventListener("click", () => {
+  document.getElementById("search-filter").value = "";
+  document.getElementById("tool-filter").value = "all";
+  document.getElementById("state-filter").value = "all";
+  render();
+});
+document.getElementById("cache-rows").addEventListener("click", event => {
+  const detail = event.target.closest("[data-detail]");
+  const request = event.target.closest("[data-request]");
+  if (detail) toggleDetail(detail.dataset.detail);
+  else if (request && !liveMode) simulateRequest(request.dataset.request);
+});
+
+const guideTabs = [...document.querySelectorAll("[data-guide-tab]")];
+function selectGuideTab(name, focus = false) {
+  for (const tab of guideTabs) {
+    const selected = tab.dataset.guideTab === name;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    if (selected && focus) tab.focus();
+  }
+  for (const panel of document.querySelectorAll("[data-guide-panel]")) {
+    panel.hidden = panel.dataset.guidePanel !== name;
+  }
+  document.querySelector("[data-copy-current]").textContent = {
+    start: "复制启动命令", config: "复制配置", verify: "复制验证步骤"
+  }[name];
+}
+for (const tab of guideTabs) {
+  tab.addEventListener("click", () => selectGuideTab(tab.dataset.guideTab));
+  tab.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const index = guideTabs.indexOf(tab);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? guideTabs.length - 1 :
+      (index + (event.key === "ArrowRight" ? 1 : -1) + guideTabs.length) % guideTabs.length;
+    selectGuideTab(guideTabs[next].dataset.guideTab, true);
+  });
+}
+document.querySelector("[data-copy-current]").addEventListener("click", async () => {
+  const name = guideTabs.find(tab => tab.getAttribute("aria-selected") === "true").dataset.guideTab;
+  const text = {
+    start: document.getElementById("start-command").textContent,
+    config: document.getElementById("opencode-config").textContent,
+    verify: document.getElementById("panel-verify").innerText
+  }[name];
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const copied = document.execCommand("copy");
+      area.remove();
+      if (!copied) throw new Error("copy command unavailable");
+    }
+    showToast("已复制示例内容 · 不包含 API key");
+  } catch {
+    showToast("浏览器未允许复制，请选中代码后手动复制", true);
+  }
+});
+selectGuideTab("start");
+
+const shell = document.getElementById("dashboard-shell");
+const sidebar = document.getElementById("sidebar");
+function setSidebarCollapsed(collapsed) {
+  shell.classList.toggle("nav-collapsed", collapsed);
+  const button = document.getElementById("sidebar-toggle");
+  button.setAttribute("aria-expanded", String(!collapsed));
+  button.textContent = collapsed ? "›" : "‹";
+  button.title = collapsed ? "展开导航" : "折叠导航";
+  button.setAttribute("aria-label", button.title);
+}
+function setMobileNav(open) {
+  sidebar.classList.toggle("mobile-open", open);
+  document.getElementById("mobile-nav-open").setAttribute("aria-expanded", String(open));
+}
+document.getElementById("sidebar-toggle").addEventListener("click", () => {
+  if (window.matchMedia("(max-width: 1000px)").matches) setMobileNav(false);
+  else setSidebarCollapsed(!shell.classList.contains("nav-collapsed"));
+});
+document.getElementById("mobile-nav-open").addEventListener("click", () => setMobileNav(true));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") setMobileNav(false);
+});
+document.getElementById("dashboard-nav").addEventListener("click", () => setMobileNav(false));
+if (liveMode) {
+  document.getElementById("demo-controls").hidden = true;
+  loadLive();
+  liveTimer = setInterval(loadLive, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadLive();
+  });
+} else {
+  render();
+}
+</script>
+</body>
+</html>

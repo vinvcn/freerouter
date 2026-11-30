@@ -171,10 +171,7 @@ def test_default_cache_path_is_independent_of_working_directory(monkeypatch, tmp
     monkeypatch.chdir(tmp_path)
     settings = Settings.from_env()
     assert settings.cache_path == (
-        pathlib.Path(__file__).resolve().parents[1]
-        / ".tmp"
-        / "context7-mcp"
-        / "cache.sqlite3"
+        pathlib.Path.home() / ".local" / "share" / "context7-mcp" / "cache.sqlite3"
     )
 
 
@@ -194,3 +191,7 @@ def test_settings_defaults_and_validation(monkeypatch, tmp_path):
     monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", "nope")
     with pytest.raises(ValueError, match="number"):
         Settings.from_env()
+    for invalid in ("nan", "inf", "-inf"):
+        monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", invalid)
+        with pytest.raises(ValueError, match="finite positive"):
+            Settings.from_env()

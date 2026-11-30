@@ -101,7 +101,7 @@ OPENCODE_GO_SETTINGS_PAGE = (
 )
 CONTEXT7_CACHE_PAGE = (
     Path(__file__).resolve().parents[1]
-    / "reports" / "context7-mcp-proxy" / "dashboard-prototype.html"
+    / "context7_mcp" / "dashboard.html"
 )
 LIFECYCLE_URL = os.environ.get(
     "NIM_LIFECYCLE_URL", "http://127.0.0.1:8012"

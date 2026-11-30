@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ENDPOINT = "https://mcp.context7.com/mcp"
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / ".tmp" / "context7-mcp"
+DEFAULT_CACHE_DIR = str(
+    Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser()
+    / "context7-mcp"
+)
 
 
 def positive_float(value: str, name: str) -> float:
@@ -13,8 +17,8 @@ def positive_float(value: str, name: str) -> float:
         result = float(value)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number") from exc
-    if result <= 0:
-        raise ValueError(f"{name} must be positive")
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
     return result
 
 
@@ -27,6 +31,9 @@ class Settings:
     ttl_seconds: float
     connect_timeout: float
     read_timeout: float
+    refresh_lease_seconds: float
+    cache_unused_days: float
+    history_retention_days: float
     log_level: str
 
     @classmethod
@@ -56,6 +63,18 @@ class Settings:
             read_timeout=positive_float(
                 os.environ.get("CONTEXT7_READ_TIMEOUT_S", "90"),
                 "CONTEXT7_READ_TIMEOUT_S",
+            ),
+            refresh_lease_seconds=positive_float(
+                os.environ.get("CONTEXT7_REFRESH_LEASE_S", "180"),
+                "CONTEXT7_REFRESH_LEASE_S",
+            ),
+            cache_unused_days=positive_float(
+                os.environ.get("CONTEXT7_CACHE_UNUSED_DAYS", "90"),
+                "CONTEXT7_CACHE_UNUSED_DAYS",
+            ),
+            history_retention_days=positive_float(
+                os.environ.get("CONTEXT7_HISTORY_RETENTION_DAYS", "180"),
+                "CONTEXT7_HISTORY_RETENTION_DAYS",
             ),
             log_level=os.environ.get("CONTEXT7_LOG_LEVEL", "INFO").upper(),
         )

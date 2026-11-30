@@ -148,7 +148,8 @@ class CacheStore:
         )
         self._db.row_factory = sqlite3.Row
         lock_path = self.path.with_name(self.path.name + ".init.lock")
-        with lock_path.open("a+b") as lock:
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(lock_fd, "a+b") as lock:
             lock_path.chmod(0o600)
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
