@@ -679,6 +679,23 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   loopback router's `/control/opencode-go/settings`; it binds to `127.0.0.1`
   and must not be exposed to a wider audience.
 
+- **Context7 MCP cache proxy.** Run `python -m context7_mcp` to expose the
+  `resolve-library-id` and `query-docs` tools over stdio. Successful complete
+  results are cached in SQLite for 24 hours; fresh hits and startup do not open
+  an upstream session. Expired entries refresh only when the same request
+  arrives, parallel callers share one refresh, and failed refreshes may return
+  the previous result with a stale warning without changing its revision or
+  freshness. Errors, empty/transient responses and incomplete task results are
+  not cached as successful documents. Cache keys are HMAC-isolated by endpoint,
+  principal, tool and canonical arguments; credentials are never persisted.
+  The default cache is `.tmp/context7-mcp/cache.sqlite3` with a sibling HMAC
+  secret, both private. Override `CONTEXT7_CACHE_PATH`,
+  `CONTEXT7_CACHE_SECRET_PATH`, `CONTEXT7_MCP_URL`, `CONTEXT7_API_KEY`,
+  `CONTEXT7_CACHE_TTL_S`, `CONTEXT7_CONNECT_TIMEOUT_S`,
+  `CONTEXT7_READ_TIMEOUT_S` or `CONTEXT7_LOG_LEVEL` as needed. Use
+  `python -m context7_mcp.inspect_cache` for a local cache summary without
+  contacting upstream.
+
   NIM credentials remain in the separate env-style router credential file:
 
   ```bash
