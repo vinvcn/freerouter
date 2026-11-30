@@ -4,11 +4,10 @@
 
 The Images worktrees include a separate Playground Images API,
 a two-FLUX management UI, two independent browser workers with Hongkong 2
-egress, a restricted global-dashboard integration, and acceptance artifacts.
-It is not connected to the production text router.
+egress, and a restricted global-dashboard integration. It is not connected to
+the production text router.
 
 - [Image provider usage and capabilities](docs/image-provider.md)
-- [Live acceptance report](reports/acceptance/nvidia-image-provider/README.md)
 
 Start only from an Images worktree after assigning non-conflicting isolated
 ports: `python3 scripts/image_node.py start`. See `docs/image-provider.md`.

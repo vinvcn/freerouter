@@ -71,8 +71,8 @@ only into ignored per-worker files under `.tmp/egress/` (mode `0600`). The sourc
 modified or reloaded. No production listener is reused.
 
 Generated files, Chrome profiles, metrics, desired model states, logs, and
-process ownership records live under `.tmp/`. Acceptance evidence lives under
-`reports/acceptance/nvidia-image-provider/`.
+process ownership records live under `.tmp/`; these runtime artifacts are not
+tracked in Git.
 
 ## Standalone and global management UI
 
@@ -241,18 +241,12 @@ guaranteed saving or a measurement of the current two-Chrome stack. The image
 composers had no active Nebula canvas; no separate Nebula-only saving is
 claimed.
 
-## Tests and evidence
+## Tests
 
 ```bash
 python3 -m pytest -q
 ruff check .
 ```
 
-Final full-suite result: **510 passed**; Ruff passed. Standalone and embedded
-JavaScript passed `node --check`, and neither rendered page contains unresolved
-template placeholders. Resource/parallel-generation evidence is in
-[`resource-peaks/`](../reports/acceptance/nvidia-image-provider/resource-peaks/README.md).
-
-See [the acceptance report](../reports/acceptance/nvidia-image-provider/README.md)
-for request results, image hashes, global/standalone UI evidence, the two-worker
-parallel run, Qwen diagnostics, CPU samples, and remaining upstream limitations.
+Final full-suite result: **510 passed**; Ruff passed. Generated images and
+runtime acceptance artifacts are intentionally excluded from this repository.

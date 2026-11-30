@@ -1,6 +1,0 @@
-{
-  "event": "review_restart_failure",
-  "provider_exit_code": 3,
-  "reason": "FLUX readiness changed between preparation and adoption; fixed by deterministic frozen creation and active readiness verification",
-  "rollback_issue": "stop treated an exited child as alive; fixed idempotent process-group stop and child reaping"
-}

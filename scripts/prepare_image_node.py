@@ -161,6 +161,6 @@ if __name__ == "__main__":
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--include-unavailable", action="store_true")
     parser.add_argument(
-        "--output", default="reports/acceptance/nvidia-image-provider/pages.json"
+        "--output", default=".tmp/image-acceptance/pages.json"
     )
     raise SystemExit(asyncio.run(main(parser.parse_args())))

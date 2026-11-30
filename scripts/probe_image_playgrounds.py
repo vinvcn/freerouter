@@ -223,6 +223,6 @@ if __name__ == "__main__":
     parser.add_argument("--cdp-port", type=int, default=21509)
     parser.add_argument("--models", nargs="+", choices=PAGES, default=list(PAGES))
     parser.add_argument(
-        "--output", default="reports/acceptance/nvidia-image-provider/probe"
+        "--output", default=".tmp/image-probes"
     )
     raise SystemExit(asyncio.run(main(parser.parse_args())))
