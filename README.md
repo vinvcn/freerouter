@@ -1,5 +1,17 @@
 # NVIDIA Playground / NIM OpenAI-compatible router
 
+## Isolated image provider (this worktree)
+
+The Images worktrees include a separate Playground Images API,
+a two-FLUX management UI, two independent browser workers with Hongkong 2
+egress, and a restricted global-dashboard integration. It is not connected to
+the production text router.
+
+- [Image provider usage and capabilities](docs/image-provider.md)
+
+Start only from an Images worktree after assigning non-conflicting isolated
+ports: `python3 scripts/image_node.py start`. See `docs/image-provider.md`.
+
 Reverse-engineered the network interaction of
 `https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground` (with **Tools**
 enabled) and reproduced it from Python.
