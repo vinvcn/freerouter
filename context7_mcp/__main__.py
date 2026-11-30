@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from .config import Settings
 from .identity import load_or_create_secret
@@ -18,6 +19,7 @@ def main() -> None:
     )
     secret = load_or_create_secret(settings.secret_path)
     with CacheStore(settings.cache_path) as store:
+        store.prune(now=time.time())
         upstream = RemoteContext7(
             settings.endpoint,
             api_key=settings.api_key,

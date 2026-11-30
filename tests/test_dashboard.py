@@ -1513,6 +1513,45 @@ def test_dashboard_settings_forwards_errors_and_live_status(dash, monkeypatch) -
     assert seen == [None, {"action": "set_enabled", "enabled": False}]
 
 
+def test_context7_cache_page_uses_real_api(dash) -> None:
+    html = dash.CONTEXT7_CACHE_PAGE.read_text(encoding="utf-8")
+    assert "getJSON('/api/context7-cache/summary')" in html
+    assert "getJSON('/api/context7-cache/entries?limit=1000')" in html
+    assert "getJSON('/api/context7-cache/events?limit=100')" in html
+    assert "simulateRequest" not in html
+    assert "const rows = [" not in html
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    subprocess.run(["node", "--check"], input=script, text=True, check=True)
+
+
+def test_context7_cache_http_routes(dash, monkeypatch) -> None:
+    seen = []
+
+    def fake_api(kind, query=""):
+        seen.append((kind, query))
+        if kind == "summary":
+            return 200, {"ok": True, "entries": 0}
+        return 200, {"ok": True, "items": []}
+
+    monkeypatch.setattr(dash, "context7_cache_api", fake_api)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/context7-cache.html", timeout=5) as resp:
+            assert resp.status == 200
+            assert "Context7 文档缓存" in resp.read().decode("utf-8")
+        with urllib.request.urlopen(base + "/api/context7-cache/summary", timeout=5) as resp:
+            assert resp.status == 200
+            assert json.load(resp) == {"ok": True, "entries": 0}
+        assert seen == [("summary", "")]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_opencode_go_settings_script_is_valid(dash) -> None:
     html = dash.OPENCODE_GO_SETTINGS_PAGE.read_text(encoding="utf-8")
     script = html.split("<script>", 1)[1].split("</script>", 1)[0]

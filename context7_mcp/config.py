@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ENDPOINT = "https://mcp.context7.com/mcp"
-DEFAULT_CACHE_DIR = ".tmp/context7-mcp"
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / ".tmp" / "context7-mcp"
 
 
 def positive_float(value: str, name: str) -> float:

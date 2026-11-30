@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "local",
+        "command": [
+          "python3",
+          "-m",
+          "context7_mcp"
+        ],
+        // Set this to the absolute repository path before using the example.
+        "cwd": "/absolute/path/to/intercept_nvidia_nim_web",
+        "environment": {
+          "CONTEXT7_API_KEY": "{env:CONTEXT7_API_KEY}",
+          "CONTEXT7_CACHE_TTL_S": "86400",
+          "CONTEXT7_CACHE_PATH": ".tmp/context7-mcp/cache.sqlite3"
+        },
+        "protocol": "legacy"
+      }
+    }
+  }
+}

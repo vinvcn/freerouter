@@ -1,0 +1,2 @@
+# Optional Context7 cache proxy. Pin the SDK line validated by this repository.
+mcp==2.0.0
