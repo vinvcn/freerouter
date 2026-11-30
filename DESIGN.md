@@ -214,6 +214,15 @@ sequenceDiagram
   S-->>C: application/json
 ```
 
+The unified router uses the same protocol adaptation for NIM, OpenCode Go and
+Playground wrapper upstreams. A downstream `stream=false` request is sent
+upstream as SSE with final usage requested, then aggregated into one JSON
+completion. This avoids applying the HTTP read timeout to the whole generation:
+`read_timeout` remains the limit between upstream reads (default 300 s), not a
+total-generation deadline. Upstream timeouts before a response are returned as
+`504 timeout_error/upstream_timeout`; incomplete streams, stream errors and
+invalid chunks are never returned as partial successful answers.
+
 ## 5. Sequence — client-side tool loop
 
 ```mermaid

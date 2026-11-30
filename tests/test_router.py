@@ -160,11 +160,10 @@ def test_router_client_has_wrapper_timeouts(tmp_path) -> None:
 
 
 class FakeHTTPResponse:
-    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "", headers: dict[str, str] | None = None) -> None:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
         self.status_code = status_code
         self._payload = payload
         self.text = text
-        self.headers = headers or {}
 
     def json(self) -> Any:
         if self._payload is None:
@@ -227,14 +226,6 @@ class FakeClient:
         return result
 
 
-async def finish_nim_forward(pool, body, base, pinned):
-    response = await pool.forward(body, base, pinned)
-    if hasattr(response, "body_iterator"):
-        async for _ in response.body_iterator:
-            pass
-    return response
-
-
 URL = "http://127.0.0.1:8000/v1/chat/completions"
 NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 
@@ -287,18 +278,28 @@ async def test_unknown_model_is_openai_error(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_stream_forwarded_without_rewrite(tmp_path, monkeypatch) -> None:
-    ok = FakeHTTPResponse(200, {"id": "1", "object": "chat.completion", "usage": {"total_tokens": 7}})
+async def test_non_stream_aggregates_wrapper_stream(tmp_path, monkeypatch) -> None:
+    ok = FakeStreamResponse(200, (
+        b'data: {"id":"1","created":1,"model":"moonshotai/kimi-k3.1-pro",'
+        b'"choices":[{"index":0,"delta":{"content":"answer"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
     backend, client, fake = make_router_app(tmp_path, monkeypatch, {
         URL: ok, "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
     })
-    # default name must reach the wrapper byte-for-byte: no rewrite
     body = {"model": "playground/moonshotai/kimi-k3.1-pro", "messages": [{"role": "user", "content": "hi"}]}
     r = await client.post("/v1/chat/completions", json=body)
     assert r.status_code == 200
-    assert fake.post_calls[0][0] == URL
-    assert fake.post_calls[0][1]["model"] == "playground/moonshotai/kimi-k3.1-pro"
+    assert fake.post_calls == []
+    _, payload, _ = fake.stream_calls[0]
+    assert payload["model"] == "playground/moonshotai/kimi-k3.1-pro"
+    assert payload["stream"] is True
+    assert payload["stream_options"]["include_usage"] is True
+    assert r.json()["choices"][0]["message"]["content"] == "answer"
     assert backend.routing_metrics()["inflight"]["kimi-k3.1-pro-ph01"] == 0
+    assert backend.routing_metrics()["completion_tokens_total"] == 2
     metrics = (await client.get("/metrics")).json()
     assert metrics["requests_total"] == 1
     assert metrics["errors_total"] == 0
@@ -312,7 +313,7 @@ async def test_upstream_http_error_counts_one_request_and_one_error(
     tmp_path, monkeypatch, stream: bool,
 ) -> None:
     payload = {"error": {"message": "capacity"}}
-    err = FakeStreamResponse(429, payload=payload) if stream else FakeHTTPResponse(429, payload)
+    err = FakeStreamResponse(429, payload=payload)
     backend, client, _ = make_router_app(tmp_path, monkeypatch, {URL: err})
     body = {
         "model": "playground/moonshotai/kimi-k3.1-pro@ph01",
@@ -497,11 +498,14 @@ async def test_pool_sticky_expires_after_affinity_ttl(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_router_forwards_to_nim_api_with_key(tmp_path, monkeypatch) -> None:
-    ok = FakeHTTPResponse(200, {
-        "id": "1", "object": "chat.completion",
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5,
-                  "prompt_tokens_details": {"cached_tokens": 4}},
-    })
+    ok = FakeStreamResponse(200, (
+        b'data: {"id":"1","created":1,"model":"z-ai/glm-5.3-flash",'
+        b'"choices":[{"index":0,"delta":{"content":"answer"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,'
+        b'"prompt_tokens_details":{"cached_tokens":4}}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
     backend, client, fake = make_router_app(
         tmp_path, monkeypatch, {NIM_URL: ok}, api_keys="k1,k2"
     )
@@ -511,15 +515,17 @@ async def test_router_forwards_to_nim_api_with_key(tmp_path, monkeypatch) -> Non
     }
     r = await client.post("/v1/chat/completions", json=body)
     assert r.status_code == 200
-    url, payload, headers = fake.post_calls[0]
-    assert url == NIM_URL
+    _, payload, headers = fake.stream_calls[0]
+    assert fake.post_calls == []
+    assert payload["stream"] is True
+    assert payload["stream_options"]["include_usage"] is True
     assert payload["model"] == "z-ai/glm-5.3-flash"  # public provider prefix stripped
     assert headers["authorization"] == "Bearer k2"
     leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 1)
     assert leaf.requests == 1 and leaf.errors == 0
     assert leaf.prompt == 10 and leaf.completion == 5 and leaf.cached == 4
     assert leaf.inflight == 0
-    assert leaf.ttft_samples == 0  # non-stream requests never contribute
+    assert leaf.ttft_samples == 0  # non-stream requests stay out of TTFT
     await client.aclose()
     await backend.close()
 
@@ -732,7 +738,6 @@ async def test_nim_429_cools_account_and_next_request_uses_another(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
 
     first = await client.post("/v1/chat/completions", json=body)
@@ -742,7 +747,7 @@ async def test_nim_429_cools_account_and_next_request_uses_another(
 
     second = await client.post("/v1/chat/completions", json=body)
     assert second.status_code == 200
-    assert b'"content":"ok"' in second.content
+    assert second.json()["choices"][0]["message"]["content"] == "ok"
     assert len(fake.calls) == 2
     assert fake.calls[1][1]["authorization"] == "Bearer k2"
 
@@ -780,7 +785,6 @@ async def test_nim_429_body_read_failure_still_cools_account(
     response = await client.post("/v1/chat/completions", json={
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     })
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "rate_limit_exceeded"
@@ -820,13 +824,12 @@ async def test_nim_pinned_429_while_cooling_never_fails_over(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
     assert fake.calls == ["Bearer k1", "Bearer k1"]
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 200
+    assert (await pool.forward(body, base, None)).status_code == 200
     assert fake.calls[-1] == "Bearer k2"
     state = pool.snapshot()["models_state"][base]["accounts"]
     assert state["account-1"]["consecutive_rate_limits"] == 2
@@ -847,7 +850,6 @@ async def test_nim_all_accounts_cooling_fails_before_upstream(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     first = await client.post("/v1/chat/completions", json=body)
     assert first.status_code == 429
@@ -882,7 +884,6 @@ async def test_nim_error_preserves_safe_rate_limit_headers(
     response = await client.post("/v1/chat/completions", json={
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     })
     assert response.status_code == 429
     assert response.headers["retry-after"] == "7"
@@ -918,10 +919,9 @@ async def test_nim_recovery_probe_clears_cooldown_on_200(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    response = await finish_nim_forward(pool, body, base, None)
+    response = await pool.forward(body, base, None)
     assert response.status_code == 429
     assert fake.calls == 1
 
@@ -966,13 +966,13 @@ async def test_nim_sse_error_before_done_does_not_clear_cooldown(
         "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
 
     fake.response = FakeStreamResponse(200, (
         b'data: {"error":{"message":"still limited"}}\n\n',
         b"data: [DONE]\n\n",
     ))
-    response = await finish_nim_forward(pool, body, base, 0)
+    response = await pool.forward(body, base, 0)
     async for _ in response.body_iterator:
         pass
     state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
@@ -1003,10 +1003,9 @@ async def test_nim_recovery_probe_sse_error_before_done_does_not_clear_cooldown(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     clock[0] = 1300.0
     fake.response = FakeStreamResponse(200, (
@@ -1048,10 +1047,9 @@ async def test_nim_recovery_probe_200_body_failure_does_not_clear_cooldown(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     clock[0] = 1300.0
     fake.response = BrokenBody(200)
@@ -1095,16 +1093,15 @@ async def test_nim_older_inflight_200_cannot_erase_newer_429(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
 
     fake.mode = "success"
-    older = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    older = asyncio.create_task(pool.forward(body, base, 0))
     await asyncio.wait_for(started.wait(), timeout=1)
     fake.mode = "limited"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
     release.set()
     assert (await older).status_code == 200
 
@@ -1148,14 +1145,13 @@ async def test_nim_ordinary_200_does_not_swallow_concurrent_429(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    delayed = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    delayed = asyncio.create_task(pool.forward(body, base, 0))
     await asyncio.wait_for(started.wait(), timeout=1)
 
     fake.mode = "success"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 200
+    assert (await pool.forward(body, base, 0)).status_code == 200
     release.set()
     assert (await delayed).status_code == 429
     state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
@@ -1203,14 +1199,13 @@ async def test_nim_older_inflight_429_cannot_undo_newer_recovery(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
 
     clock[0] = 1300.0
     fake.mode = "stale429"
-    older = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    older = asyncio.create_task(pool.forward(body, base, 0))
     await asyncio.wait_for(started.wait(), timeout=1)
     fake.mode = "recovered"
     await pool.recover_due()
@@ -1250,14 +1245,13 @@ async def test_nim_pinned_200_body_failure_does_not_clear_cooldown(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     fake.response = BrokenBody(200)
     with pytest.raises(httpx.ReadError):
-        await finish_nim_forward(pool, body, base, 0)
+        await pool.forward(body, base, 0)
     state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
     assert state["rate_limit_state"] == "cooling"
     assert state["consecutive_rate_limits"] == 1
@@ -1288,10 +1282,9 @@ async def test_nim_recovery_probe_transport_error_does_not_clear_cooldown(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     clock[0] = 1300.0
     fake.response = httpx.ConnectError("offline")
@@ -1351,12 +1344,11 @@ async def test_nim_recovery_revalidates_pairs_after_earlier_probe(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
-    assert (await finish_nim_forward(pool, body, base, 1)).status_code == 429
-    assert (await finish_nim_forward(pool, body, base, 2)).status_code == 429
+    assert (await pool.forward(body, base, 0)).status_code == 429
+    assert (await pool.forward(body, base, 1)).status_code == 429
+    assert (await pool.forward(body, base, 2)).status_code == 429
 
     clock[0] = 1300.0
     fake.mode = "recover"
@@ -1364,7 +1356,7 @@ async def test_nim_recovery_revalidates_pairs_after_earlier_probe(
     task = asyncio.create_task(pool.recover_due())
     await asyncio.wait_for(both_started.wait(), timeout=1)
     # Pinned traffic proves account-3 recovered while the first two probes wait.
-    assert (await finish_nim_forward(pool, body, base, 2)).status_code == 200
+    assert (await pool.forward(body, base, 2)).status_code == 200
     release.set()
     await task
 
@@ -1394,10 +1386,9 @@ async def test_nim_persistent_recovery_503_keeps_six_hour_cadence(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     clock[0] = 44200.0
     fake.response = FakeStreamResponse(503, payload={"error": "offline"})
@@ -1438,10 +1429,9 @@ async def test_nim_recovery_probe_429_follows_checkpoint_schedule(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
-    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await pool.forward(body, base, None)).status_code == 429
 
     clock[0] = checked_at
     await pool.recover_due()
@@ -1476,7 +1466,6 @@ async def test_nim_rate_limit_state_survives_restart_without_keys(
     body = {
         "model": "nim/z-ai/glm-5.3-flash",
         "messages": [{"role": "user", "content": "hi"}],
-        "stream": True,
     }
     base = "nim/z-ai/glm-5.3-flash"
 
@@ -1557,38 +1546,8 @@ def test_nim_corrupt_rate_limit_ledger_entries_are_ignored(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_nim_non_stream_429_cools_account_and_preserves_headers(
-    tmp_path, monkeypatch,
-) -> None:
-    err = FakeHTTPResponse(
-        429,
-        {"error": {"message": "rate limited"}},
-        headers={"retry-after": "7", "authorization": "must-not-leak"},
-    )
-    backend, client, fake = make_router_app(
-        tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1",
-    )
-    body = {
-        "model": "nim/z-ai/glm-5.3-flash",
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    response = await client.post("/v1/chat/completions", json=body)
-    assert response.status_code == 429
-    assert response.headers["retry-after"] == "7"
-    assert "authorization" not in response.headers
-    assert len(fake.post_calls) == 1 and not fake.stream_calls
-    state = backend.nim_pool.snapshot()["models_state"][
-        "nim/z-ai/glm-5.3-flash"
-    ]["accounts"]["account-1"]
-    assert state["rate_limit_state"] == "cooling"
-    assert state["consecutive_rate_limits"] == 1
-    await client.aclose()
-    await backend.close()
-
-
-@pytest.mark.asyncio
 async def test_nim_non_stream_error_forwarded(tmp_path, monkeypatch) -> None:
-    err = FakeHTTPResponse(402, {"error": {"message": "insufficient credits"}})
+    err = FakeStreamResponse(402, payload={"error": {"message": "insufficient credits"}})
     backend, client, _ = make_router_app(
         tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1"
     )
@@ -1607,7 +1566,7 @@ async def test_nim_non_stream_error_forwarded(tmp_path, monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_nim_pinned_error_never_tries_another_account(tmp_path, monkeypatch) -> None:
-    err = FakeHTTPResponse(500, {"error": {"message": "upstream unavailable"}})
+    err = FakeStreamResponse(500, payload={"error": {"message": "upstream unavailable"}})
     backend, client, fake = make_router_app(
         tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1,k2"
     )
@@ -1617,8 +1576,8 @@ async def test_nim_pinned_error_never_tries_another_account(tmp_path, monkeypatc
     })
     assert r.status_code == 500
     assert r.json()["error"]["message"] == "upstream unavailable"
-    assert len(fake.post_calls) == 1
-    assert fake.post_calls[0][2]["authorization"] == "Bearer k2"
+    assert len(fake.stream_calls) == 1
+    assert fake.stream_calls[0][2]["authorization"] == "Bearer k2"
     state = backend.nim_pool.snapshot()["models_state"]["nim/z-ai/glm-5.3-flash"]["accounts"]
     assert state["account-2"]["requests_total"] == 1
     assert state["account-2"]["errors_total"] == 1
@@ -2061,12 +2020,8 @@ async def test_probe_cycle_drains_more_than_one_recovery_batch(
         "messages": [{"role": "user", "content": "hi"}],
     }
     base = "nim/z-ai/glm-5.3-flash"
-    body["stream"] = True
     for index in range(3):
-        response = await finish_nim_forward(
-            backend.nim_pool, body, base, index,
-        )
-        assert response.status_code == 429
+        assert (await backend.nim_pool.forward(body, base, index)).status_code == 429
 
     clock[0] = 1300.0
     fake.mode = "recover"
@@ -2124,12 +2079,8 @@ async def test_blocked_recovery_batch_does_not_stall_regular_probes(
         "messages": [{"role": "user", "content": "hi"}],
     }
     base = "nim/z-ai/glm-5.3-flash"
-    body["stream"] = True
     for index in range(3):
-        response = await finish_nim_forward(
-            backend.nim_pool, body, base, index,
-        )
-        assert response.status_code == 429
+        assert (await backend.nim_pool.forward(body, base, index)).status_code == 429
 
     clock[0] = 1300.0
     fake.mode = "recover"
@@ -2686,3 +2637,262 @@ def test_ready_lifecycle_step_is_probed_despite_registry_default(
     assert ("playground", "playground/stepfun-ai/step-5-preview") in (
         router._probe_targets()
     )
+
+
+@pytest.mark.asyncio
+async def test_nim_non_stream_timeout_returns_504(tmp_path, monkeypatch) -> None:
+    class TimeoutClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("k1 must not escape")
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1",
+    )
+    monkeypatch.setattr(
+        NimKeyPool, "_get_client", lambda self: TimeoutClient({}),
+    )
+    r = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert r.status_code == 504
+    assert r.json()["error"]["code"] == "upstream_timeout"
+    assert "upstream read timeout after 300s" in r.text
+    assert "ReadTimeout('')" not in r.text
+    assert "k1 must not escape" not in r.text
+    assert "k1 must not escape" not in json.dumps(backend.nim_pool.snapshot())
+    leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
+    assert leaf.errors == 1 and leaf.inflight == 0
+    assert leaf.last_error == (
+        "upstream read timeout after 300s (waiting for response headers)"
+    )
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_playground_non_stream_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("wrapper-secret must not escape")
+
+    responses = {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    }
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, responses)
+    monkeypatch.setattr(
+        RouterBackend, "_get_client", lambda self: TimeoutClient(responses),
+    )
+    r = await client.post("/v1/chat/completions", json={
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert r.status_code == 504
+    assert r.json()["error"]["code"] == "upstream_timeout"
+    assert "upstream read timeout after 300s" in r.text
+    assert "wrapper-secret" not in r.text
+    assert backend._inflight["kimi-k3.1-pro-ph01"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["nim", "playground"])
+async def test_stream_connect_timeout_returns_504_for_other_providers(
+    tmp_path, monkeypatch, provider,
+) -> None:
+    class TimeoutClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("")
+
+    responses = {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    }
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, responses, api_keys="k1",
+    )
+    if provider == "nim":
+        monkeypatch.setattr(
+            NimKeyPool, "_get_client", lambda self: TimeoutClient({}),
+        )
+        model = "nim/z-ai/glm-5.3-flash"
+    else:
+        monkeypatch.setattr(
+            RouterBackend, "_get_client", lambda self: TimeoutClient(responses),
+        )
+        model = "playground/moonshotai/kimi-k3.1-pro"
+    response = await client.post("/v1/chat/completions", json={
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    assert "waiting for response headers" in response.text
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_read_timeout_during_aggregation_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutStream(FakeStreamResponse):
+        async def aiter_bytes(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.ReadTimeout("k1 must not escape")
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: TimeoutStream(200)}, api_keys="k1",
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    assert "non-streaming response" in response.text
+    assert "partial" not in response.text
+    assert "k1 must not escape" not in response.text
+    leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
+    assert leaf.errors == 1 and leaf.inflight == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_malformed_aggregated_usage_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    class SequentialClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"error": {"message": "rate limited"}},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            return self.response
+
+    fake = SequentialClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await pool.forward(body, base, 0)).status_code == 429
+
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":"bad",'
+        b'"completion_tokens":1}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    with pytest.raises(ValueError):
+        await pool.forward(body, base, 0)
+
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["errors_total"] == 2
+    assert state["prompt_tokens_total"] == 0
+    assert state["completion_tokens_total"] == 0
+    assert state["last_success_ts"] is None
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_non_object_usage_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    class SequentialClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"error": {"message": "rate limited"}},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            return self.response
+
+    fake = SequentialClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await pool.forward(body, base, 0)).status_code == 429
+
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":"bad"}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    with pytest.raises(OpenAIError) as exc:
+        await pool.forward(body, base, 0)
+    assert exc.value.code == "upstream_protocol_error"
+
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["errors_total"] == 2
+    assert state["last_success_ts"] is None
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_error_body_read_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutBody(FakeStreamResponse):
+        async def aread(self) -> bytes:
+            raise httpx.ReadTimeout("k1 must not escape")
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: TimeoutBody(500)}, api_keys="k1",
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    assert "reading error response" in response.text
+    assert "k1 must not escape" not in response.text
+    leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
+    assert leaf.errors == 1 and leaf.inflight == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_playground_error_body_read_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutBody(FakeStreamResponse):
+        async def aread(self) -> bytes:
+            raise httpx.ReadTimeout("wrapper-secret must not escape")
+
+    backend, client, _ = make_router_app(
+        tmp_path,
+        monkeypatch,
+        {
+            URL: TimeoutBody(500),
+            "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        },
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    assert "reading error response" in response.text
+    assert "wrapper-secret must not escape" not in response.text
+    assert backend._inflight["kimi-k3.1-pro-ph01"] == 0
+    await client.aclose()
+    await backend.close()

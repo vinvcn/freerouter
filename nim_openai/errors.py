@@ -150,5 +150,37 @@ class UpstreamTimeout(OpenAIError):
     code = "upstream_timeout"
 
 
+def upstream_timeout_error(
+    exc: BaseException,
+    *,
+    read_timeout: float,
+    connect_timeout: float,
+    stage: str = "",
+) -> UpstreamTimeout:
+    """Map an httpx timeout to a readable 504.
+
+    ``httpx.ReadTimeout`` usually carries an empty message, so the raw
+    ``repr`` is just ``ReadTimeout('')``. Report which phase timed out and
+    how long the configured limit was instead.
+
+    Imported lazily: ``scripts/ph_chrome.py`` imports ``tokens`` which only
+    needs the pure-Python browser errors, and its systemd shebang interpreter
+    does not have httpx installed.
+    """
+    import httpx
+
+    if isinstance(exc, httpx.ConnectTimeout):
+        message = f"upstream connect timeout after {connect_timeout:g}s"
+    elif isinstance(exc, httpx.PoolTimeout):
+        message = f"upstream pool timeout after {connect_timeout:g}s"
+    elif isinstance(exc, httpx.WriteTimeout):
+        message = f"upstream write timeout after {read_timeout:g}s"
+    else:
+        message = f"upstream read timeout after {read_timeout:g}s"
+    if stage:
+        message = f"{message} ({stage})"
+    return UpstreamTimeout(message)
+
+
 class UpstreamProtocolError(UpstreamError):
     code = "upstream_protocol_error"

@@ -27,7 +27,8 @@ from typing import Any
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .errors import OpenAIError
+from .completion import SseCompletionAggregator
+from .errors import OpenAIError, upstream_timeout_error
 from .probe import empty_measurement, upstream_error_text
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 from .usage_events import UsageEventLog
@@ -579,11 +580,14 @@ class NimKeyPool:
     def _record_usage(self, model: str, index: int, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
-        leaf = self._leaf(model, index)
-        leaf.prompt += int(usage.get("prompt_tokens") or 0)
-        leaf.completion += int(usage.get("completion_tokens") or 0)
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
         details = usage.get("prompt_tokens_details") or {}
-        leaf.cached += int(details.get("cached_tokens") or 0)
+        cached = int(details.get("cached_tokens") or 0)
+        leaf = self._leaf(model, index)
+        leaf.prompt += prompt
+        leaf.completion += completion
+        leaf.cached += cached
 
     def _commit_usage(
         self, model: str, index: int, usage: Any, *, started: float,
@@ -716,14 +720,29 @@ class NimKeyPool:
         payload["model"] = NIM_UPSTREAM_MODELS[base]
         headers = {"authorization": f"Bearer {self.keys[index]}"}
         client = self._get_client()
+        aggregate = not payload.get("stream")
+        if aggregate:
+            payload["stream"] = True
+            stream_options = dict(payload.get("stream_options") or {})
+            stream_options["include_usage"] = True
+            payload["stream_options"] = stream_options
         if payload.get("stream"):
             try:
                 cm = client.stream(
                     "POST", NIM_UPSTREAM, json=payload, headers=headers
                 )
                 upstream = await cm.__aenter__()
-            except BaseException:
+            except BaseException as exc:
                 self._release(base, index)
+                if isinstance(exc, httpx.TimeoutException):
+                    error = upstream_timeout_error(
+                        exc,
+                        read_timeout=self.cfg.read_timeout,
+                        connect_timeout=self.cfg.connect_timeout,
+                        stage="waiting for response headers",
+                    )
+                    self._record_end(base, index, ok=False, error=str(error))
+                    raise error from exc
                 self._record_end(
                     base, index, ok=False, error="upstream connect failed"
                 )
@@ -746,7 +765,7 @@ class NimKeyPool:
                                 "message": data.decode(errors="replace")[:400]
                             }
                         }
-                except Exception:
+                except Exception as exc:
                     if status == 429:
                         self._record_end(
                             base, index, ok=False, error="upstream HTTP 429",
@@ -761,6 +780,17 @@ class NimKeyPool:
                             },
                             status_code=429,
                             headers=error_headers,
+                        )
+                    if isinstance(exc, httpx.TimeoutException):
+                        error = upstream_timeout_error(
+                            exc,
+                            read_timeout=self.cfg.read_timeout,
+                            connect_timeout=self.cfg.connect_timeout,
+                            stage="reading error response",
+                        )
+                        self._record_end(base, index, ok=False, error=str(error))
+                        return JSONResponse(
+                            error.to_dict(), status_code=504, headers=error_headers,
                         )
                     raise
                 finally:
@@ -777,6 +807,50 @@ class NimKeyPool:
                     status_code=status,
                     headers=error_headers,
                 )
+
+            if aggregate:
+                collector = SseCompletionAggregator(body, started=started)
+                event_status = "cancelled"
+                usage_attempted = False
+                try:
+                    result = await collector.collect(upstream)
+                    result = self._restore_model(result, public_model)
+                    response = JSONResponse(result)
+                    usage_attempted = True
+                    self._commit_usage(
+                        base, index, collector.usage, started=started,
+                        first_token_s=collector.first_token_s, stream=False,
+                        status="ok",
+                    )
+                    self._record_success(base, index, expected_epoch=request_epoch)
+                    self._record_end(base, index, ok=True, error=None)
+                    event_status = "ok"
+                    return response
+                except Exception as exc:
+                    event_status = "error"
+                    if isinstance(exc, httpx.TimeoutException):
+                        error = upstream_timeout_error(
+                            exc,
+                            read_timeout=self.cfg.read_timeout,
+                            connect_timeout=self.cfg.connect_timeout,
+                            stage="non-streaming response",
+                        )
+                        self._record_end(base, index, ok=False, error=str(error))
+                        raise error from exc
+                    error_text = str(exc) if isinstance(exc, OpenAIError) else (
+                        f"{type(exc).__name__}: {exc}"[:300]
+                    )
+                    self._record_end(base, index, ok=False, error=error_text)
+                    raise
+                finally:
+                    await cm.__aexit__(None, None, None)
+                    self._release(base, index)
+                    if not usage_attempted:
+                        self._commit_usage(
+                            base, index, collector.usage, started=started,
+                            first_token_s=collector.first_token_s, stream=False,
+                            status=event_status,
+                        )
 
             async def stream():
                 first_token_s: float | None = None
@@ -846,48 +920,7 @@ class NimKeyPool:
                     )
 
             return StreamingResponse(stream(), media_type="text/event-stream")
-        try:
-            response = await client.post(
-                NIM_UPSTREAM, json=payload, headers=headers
-            )
-            if response.status_code == 429:
-                self._record_rate_limit(
-                    base, index,
-                    expected_success_generation=request_success_generation,
-                )
-            try:
-                result = response.json()
-            except ValueError:
-                result = {"error": {"message": response.text[:400]}}
-            ok = response.status_code < 400
-            self._commit_usage(
-                base, index, result.get("usage"), started=started,
-                first_token_s=None, stream=False,
-                status="ok" if ok else "error",
-            )
-            self._record_end(
-                base,
-                index,
-                ok=ok,
-                error=None if ok else upstream_error_text(result, response.status_code),
-            )
-            if (
-                response.status_code == 200
-                and not (isinstance(result, dict) and result.get("error"))
-            ):
-                self._record_success(base, index, expected_epoch=request_epoch)
-            return JSONResponse(
-                self._restore_model(result, public_model),
-                status_code=response.status_code,
-                headers=self._error_headers(response),
-            )
-        except Exception as exc:  # noqa: BLE001 - count then re-raise
-            self._record_end(
-                base, index, ok=False, error=repr(exc)[:300],
-            )
-            raise
-        finally:
-            self._release(base, index)
+        raise AssertionError("non-streaming requests use the aggregation path")
 
     # -- reporting -------------------------------------------------------
 
