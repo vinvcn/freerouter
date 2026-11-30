@@ -5,7 +5,8 @@ and treats every key as one account. All accounts serve the same models.
 Auto mode picks the least-loaded account per model and keeps a session
 stuck to it for ``router_affinity_ttl_s``; ``model@account-N`` pins one
 account and only rewrites the ``model`` field. Upstream errors are
-forwarded verbatim — there is never a failover to another account.
+forwarded without inline retry or failover; a 429 only changes eligibility
+for later automatic requests.
 
 Keys exist only in memory and in the ``Authorization`` header. They are
 never logged and never appear in any endpoint payload; account labels
@@ -16,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -28,6 +31,8 @@ from .errors import OpenAIError
 from .probe import empty_measurement, upstream_error_text
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 from .usage_events import UsageEventLog
+
+log = logging.getLogger(__name__)
 
 NIM_UPSTREAM = "https://integrate.api.nvidia.com/v1/chat/completions"
 # deepseek-ai/deepseek-v4.1-flash reached upstream end of life on
@@ -58,6 +63,10 @@ NIM_MODEL_LABELS: dict[str, str] = {
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
+_RECOVERY_CHECKPOINTS_S = (300, 900, 1800, 3600, 7200, 14400, 28800, 43200)
+_PERSISTENT_PROBE_INTERVAL_S = 6 * 3600
+_RECOVERY_BATCH_SIZE = 2
+_RECOVERY_TIMEOUT_S = 10.0
 
 
 def parse_api_keys(text: str) -> list[str]:
@@ -108,6 +117,16 @@ class _Leaf:
         "ttft_samples",
         "last_error",
         "last_error_ts",
+        "rate_limit_state",
+        "rate_limited_since_ts",
+        "consecutive_rate_limits",
+        "last_rate_limit_ts",
+        "next_recovery_probe_ts",
+        "last_recovery_probe_ts",
+        "last_recovery_probe_status",
+        "last_success_ts",
+        "rate_limit_epoch",
+        "success_generation",
     )
 
     def __init__(self) -> None:
@@ -123,6 +142,16 @@ class _Leaf:
         self.ttft_samples = 0
         self.last_error: str | None = None
         self.last_error_ts: float | None = None
+        self.rate_limit_state = "available"
+        self.rate_limited_since_ts: float | None = None
+        self.consecutive_rate_limits = 0
+        self.last_rate_limit_ts: float | None = None
+        self.next_recovery_probe_ts: float | None = None
+        self.last_recovery_probe_ts: float | None = None
+        self.last_recovery_probe_status: str | None = None
+        self.last_success_ts: float | None = None
+        self.rate_limit_epoch = 0
+        self.success_generation = 0
 
 
 class NimKeyPool:
@@ -138,8 +167,15 @@ class NimKeyPool:
         self._client: httpx.AsyncClient | None = None
         self._select_lock = asyncio.Lock()
         self._affinity: dict[str, tuple[int, float]] = {}
+        self._selection_cursor: dict[str, int] = {}
+        self._probe_selection_cursor: dict[str, int] = {}
         self._leaves: dict[tuple[str, int], _Leaf] = {}
         self._probe_inflight: dict[tuple[str, int], int] = {}
+        self._recovery_inflight: set[tuple[str, int]] = set()
+        self._recovery_lock = asyncio.Lock()
+        state_file = getattr(cfg, "nim_rate_limit_state_file", "")
+        self._state_file = Path(state_file).expanduser() if state_file else None
+        self._load_state()
 
     # -- setup -----------------------------------------------------------
 
@@ -161,6 +197,104 @@ class NimKeyPool:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+    def _load_state(self) -> None:
+        if self._state_file is None:
+            return
+        try:
+            payload = json.loads(self._state_file.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("version") != 1:
+                return
+            entries = payload.get("entries")
+            if not isinstance(entries, list):
+                return
+
+            def finite_float(value: Any) -> float | None:
+                if value is None:
+                    return None
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ValueError("non-finite timestamp")
+                return number
+
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                model = entry.get("model")
+                label = entry.get("account")
+                state = entry.get("state")
+                if (
+                    model not in NIM_MODELS
+                    or label not in self.accounts
+                    or not isinstance(state, str)
+                    or state not in {"cooling", "persistent"}
+                ):
+                    continue
+                try:
+                    limited_since = finite_float(entry.get("rate_limited_since_ts"))
+                    next_probe = finite_float(entry.get("next_recovery_probe_ts"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if limited_since is None or next_probe is None:
+                    continue
+                index = self.accounts.index(label)
+                leaf = self._leaf(model, index)
+                leaf.rate_limit_state = state
+                leaf.rate_limited_since_ts = limited_since
+                leaf.next_recovery_probe_ts = next_probe
+                for field in (
+                    "last_rate_limit_ts",
+                    "last_recovery_probe_ts",
+                    "last_success_ts",
+                ):
+                    try:
+                        setattr(leaf, field, finite_float(entry.get(field)))
+                    except (TypeError, ValueError, OverflowError):
+                        setattr(leaf, field, None)
+                try:
+                    leaf.consecutive_rate_limits = max(
+                        0, int(entry.get("consecutive_rate_limits") or 0)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    leaf.consecutive_rate_limits = 0
+                status = entry.get("last_recovery_probe_status")
+                leaf.last_recovery_probe_status = (
+                    status if isinstance(status, str) else None
+                )
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            log.warning("ignoring invalid NIM rate-limit state: %s", exc)
+
+    def _save_state(self) -> None:
+        if self._state_file is None:
+            return
+        entries = []
+        for (model, index), leaf in self._leaves.items():
+            if leaf.rate_limit_state == "available":
+                continue
+            entries.append({
+                "model": model,
+                "account": self.accounts[index],
+                "state": leaf.rate_limit_state,
+                "rate_limited_since_ts": leaf.rate_limited_since_ts,
+                "consecutive_rate_limits": leaf.consecutive_rate_limits,
+                "last_rate_limit_ts": leaf.last_rate_limit_ts,
+                "next_recovery_probe_ts": leaf.next_recovery_probe_ts,
+                "last_recovery_probe_ts": leaf.last_recovery_probe_ts,
+                "last_recovery_probe_status": leaf.last_recovery_probe_status,
+                "last_success_ts": leaf.last_success_ts,
+            })
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._state_file.with_suffix(self._state_file.suffix + ".tmp")
+            temporary.write_text(
+                json.dumps({"version": 1, "entries": entries}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(self._state_file)
+        except OSError as exc:
+            log.warning("could not persist NIM rate-limit state: %s", exc)
 
     # -- routing ---------------------------------------------------------
 
@@ -202,16 +336,47 @@ class NimKeyPool:
             load += self._probe_inflight.get((model, index), 0)
         return load
 
-    def _least_loaded(self, model: str, *, monitor_probe: bool = False) -> int:
-        return min(
-            range(len(self.keys)),
-            key=lambda i: (self._load(model, i, monitor_probe=monitor_probe), i),
+    def _available(self, model: str, index: int) -> bool:
+        return self._leaf(model, index).rate_limit_state == "available"
+
+    def _pool_exhausted(self, model: str) -> OpenAIError:
+        next_probe = min(
+            (
+                leaf.next_recovery_probe_ts
+                for (leaf_model, _), leaf in self._leaves.items()
+                if leaf_model == model and leaf.next_recovery_probe_ts is not None
+            ),
+            default=time.time() + 300,
         )
+        retry_after = max(1, int(next_probe - time.time() + 0.999))
+        return OpenAIError(
+            f"All NIM accounts for `{model}` are temporarily rate limited.",
+            status_code=429,
+            error_type="rate_limit_error",
+            code="account_pool_exhausted",
+            headers={"retry-after": str(retry_after)},
+        )
+
+    def _least_loaded(self, model: str, *, monitor_probe: bool = False) -> int:
+        eligible = [i for i in range(len(self.keys)) if self._available(model, i)]
+        if not eligible:
+            raise self._pool_exhausted(model)
+        cursors = self._probe_selection_cursor if monitor_probe else self._selection_cursor
+        cursor = cursors.get(model, 0)
+        chosen = min(
+            eligible,
+            key=lambda i: (
+                self._load(model, i, monitor_probe=monitor_probe),
+                (i - cursor) % len(self.keys),
+            ),
+        )
+        cursors[model] = (chosen + 1) % len(self.keys)
+        return chosen
 
     async def _auto_select(
         self, model: str, session: str, *, count: bool = True
     ) -> int:
-        """Reuse the sticky account for this session, else least-loaded."""
+        """Reuse an eligible sticky account, else the least-loaded account."""
         async with self._select_lock:
             if not count:
                 # A unique monitor session measures the automatic selection
@@ -226,10 +391,12 @@ class NimKeyPool:
             }
             key = f"{model}|{session}"
             sticky = self._affinity.get(key)
-            if sticky is not None:
+            if sticky is not None and self._available(model, sticky[0]):
                 index = sticky[0]
                 self._leaf(model, index).sticky += 1
             else:
+                if sticky is not None:
+                    self._affinity.pop(key, None)
                 index = self._least_loaded(model)
                 self._leaf(model, index).routes += 1
                 self._affinity[key] = (index, now)
@@ -253,7 +420,13 @@ class NimKeyPool:
             return "–", result
         probe_key: tuple[str, int] | None = None
         try:
-            index = await self._auto_select(model, session, count=False)
+            try:
+                index = await self._auto_select(model, session, count=False)
+            except OpenAIError as exc:
+                result = empty_measurement()
+                result["http_status"] = exc.status_code
+                result["error"] = exc.message
+                return "–", result
             probe_key = (model, index)
             self._probe_inflight[probe_key] = (
                 self._probe_inflight.get(probe_key, 0) + 1
@@ -262,6 +435,8 @@ class NimKeyPool:
             payload["model"] = NIM_UPSTREAM_MODELS[model]
             payload["stream"] = True
             payload["max_tokens"] = max_tokens
+            request_epoch = self._leaf(model, index).rate_limit_epoch
+            request_success_generation = self._leaf(model, index).success_generation
             result = await measure_stream(
                 self._get_client(),
                 url=NIM_UPSTREAM,
@@ -269,12 +444,125 @@ class NimKeyPool:
                 headers={"authorization": f"Bearer {self.keys[index]}"},
                 timeout=timeout,
             )
+            if result.get("http_status") == 429:
+                self._record_rate_limit(
+                    model, index,
+                    expected_success_generation=request_success_generation,
+                )
+            elif result.get("ok") and result.get("http_status") == 200:
+                self._record_success(model, index, expected_epoch=request_epoch)
             return self.accounts[index], result
         finally:
             if probe_key is not None:
                 self._probe_inflight[probe_key] = max(
                     0, self._probe_inflight.get(probe_key, 0) - 1
                 )
+
+    def due_recovery_models(self) -> set[str]:
+        now = time.time()
+        return {
+            model
+            for (model, index), leaf in self._leaves.items()
+            if leaf.rate_limit_state in {"cooling", "persistent"}
+            and leaf.next_recovery_probe_ts is not None
+            and leaf.next_recovery_probe_ts <= now
+            and (model, index) not in self._recovery_inflight
+        }
+
+    async def recover_due(self) -> set[str]:
+        """Probe due pairs once; return models recovered by a complete HTTP 200."""
+        recovered: set[str] = set()
+        async with self._recovery_lock:
+            now = time.time()
+            due = [
+                (model, index)
+                for (model, index), leaf in self._leaves.items()
+                if leaf.rate_limit_state in {"cooling", "persistent"}
+                and leaf.next_recovery_probe_ts is not None
+                and leaf.next_recovery_probe_ts <= now
+                and (model, index) not in self._recovery_inflight
+            ][:_RECOVERY_BATCH_SIZE]
+            semaphore = asyncio.Semaphore(2)
+
+            async def run(model: str, index: int) -> None:
+                async with semaphore:
+                    if await self._recover_pair(model, index):
+                        recovered.add(model)
+
+            await asyncio.gather(*(run(model, index) for model, index in due))
+        return recovered
+
+    async def _recover_pair(self, model: str, index: int) -> bool:
+        from .probe import measure_stream
+
+        key = (model, index)
+        leaf = self._leaf(model, index)
+        if (
+            leaf.rate_limit_state not in {"cooling", "persistent"}
+            or leaf.next_recovery_probe_ts is None
+            or leaf.next_recovery_probe_ts > time.time()
+            or key in self._recovery_inflight
+        ):
+            return False
+        self._recovery_inflight.add(key)
+        try:
+            payload = {
+                "model": NIM_UPSTREAM_MODELS[model],
+                "messages": [{"role": "user", "content": "Reply OK."}],
+                "stream": True,
+                "max_tokens": 1,
+            }
+            request_epoch = leaf.rate_limit_epoch
+            request_success_generation = leaf.success_generation
+            result = await measure_stream(
+                self._get_client(),
+                url=NIM_UPSTREAM,
+                payload=payload,
+                headers={"authorization": f"Bearer {self.keys[index]}"},
+                timeout=min(_RECOVERY_TIMEOUT_S, self.cfg.nim_probe_timeout_s),
+            )
+            checked_at = time.time()
+            leaf.last_recovery_probe_ts = checked_at
+            status = result.get("http_status")
+            if result.get("ok") and status == 200:
+                leaf.last_recovery_probe_status = "200"
+                return self._record_success(
+                    model, index, expected_epoch=request_epoch,
+                )
+            if status == 429:
+                leaf.last_recovery_probe_status = "429"
+                self._record_rate_limit(
+                    model, index,
+                    expected_success_generation=request_success_generation,
+                )
+            else:
+                leaf.last_recovery_probe_status = (
+                    f"http_{status}" if status is not None else "transport_error"
+                )
+                if (
+                    leaf.rate_limited_since_ts is not None
+                    and checked_at - leaf.rate_limited_since_ts >= 43200
+                ):
+                    leaf.rate_limit_state = "persistent"
+                leaf.next_recovery_probe_ts = self._next_recovery_probe(
+                    leaf.rate_limited_since_ts or checked_at, checked_at,
+                )
+        except Exception:
+            checked_at = time.time()
+            leaf.last_recovery_probe_ts = checked_at
+            leaf.last_recovery_probe_status = "transport_error"
+            if (
+                leaf.rate_limited_since_ts is not None
+                and checked_at - leaf.rate_limited_since_ts >= 43200
+            ):
+                leaf.rate_limit_state = "persistent"
+            leaf.next_recovery_probe_ts = self._next_recovery_probe(
+                leaf.rate_limited_since_ts or checked_at, checked_at,
+            )
+        finally:
+            self._recovery_inflight.discard(key)
+            self._save_state()
+        return False
 
     def _session(self, body: dict[str, Any]) -> str:
         # Imported lazily: router.py imports this module at load time.
@@ -324,6 +612,65 @@ class NimKeyPool:
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
 
+    def _next_recovery_probe(self, limited_since: float, now: float) -> float:
+        for checkpoint in _RECOVERY_CHECKPOINTS_S:
+            candidate = limited_since + checkpoint
+            if candidate > now:
+                return candidate
+        return now + _PERSISTENT_PROBE_INTERVAL_S
+
+    def _evict_affinity(self, model: str, index: int) -> None:
+        prefix = f"{model}|"
+        self._affinity = {
+            key: entry
+            for key, entry in self._affinity.items()
+            if not (key.startswith(prefix) and entry[0] == index)
+        }
+
+    def _record_rate_limit(
+        self, model: str, index: int, *,
+        expected_success_generation: int | None = None,
+    ) -> None:
+        leaf = self._leaf(model, index)
+        if (
+            expected_success_generation is not None
+            and leaf.success_generation != expected_success_generation
+        ):
+            return
+        now = time.time()
+        if leaf.rate_limited_since_ts is None:
+            leaf.rate_limited_since_ts = now
+        leaf.rate_limit_state = (
+            "persistent"
+            if now - leaf.rate_limited_since_ts >= 43200
+            else "cooling"
+        )
+        leaf.rate_limit_epoch += 1
+        leaf.consecutive_rate_limits += 1
+        leaf.last_rate_limit_ts = now
+        leaf.next_recovery_probe_ts = self._next_recovery_probe(
+            leaf.rate_limited_since_ts, now,
+        )
+        self._evict_affinity(model, index)
+        self._save_state()
+
+    def _record_success(
+        self, model: str, index: int, *, expected_epoch: int | None = None,
+    ) -> bool:
+        leaf = self._leaf(model, index)
+        if expected_epoch is not None and leaf.rate_limit_epoch != expected_epoch:
+            return False
+        was_limited = leaf.rate_limit_state != "available"
+        leaf.rate_limit_state = "available"
+        leaf.rate_limited_since_ts = None
+        leaf.consecutive_rate_limits = 0
+        leaf.next_recovery_probe_ts = None
+        leaf.last_success_ts = time.time()
+        if was_limited:
+            leaf.success_generation += 1
+            self._save_state()
+        return True
+
     # -- forwarding ------------------------------------------------------
 
     @staticmethod
@@ -332,6 +679,16 @@ class NimKeyPool:
             result = dict(result)
             result["model"] = public_model
         return result
+
+    @staticmethod
+    def _error_headers(upstream: Any) -> dict[str, str]:
+        headers = getattr(upstream, "headers", None) or {}
+        safe = {"retry-after", "x-request-id"}
+        return {
+            key: value
+            for key, value in headers.items()
+            if key.lower() in safe or key.lower().startswith("x-ratelimit-")
+        }
 
     async def forward(
         self, body: dict[str, Any], base: str, pinned: int | None,
@@ -350,6 +707,8 @@ class NimKeyPool:
         else:
             index = pinned
         leaf = self._leaf(base, index)
+        request_epoch = leaf.rate_limit_epoch
+        request_success_generation = leaf.success_generation
         leaf.inflight += 1
         leaf.requests += 1
         public_model = str(body.get("model") or base)
@@ -369,10 +728,16 @@ class NimKeyPool:
                     base, index, ok=False, error="upstream connect failed"
                 )
                 raise
+            if upstream.status_code == 429:
+                self._record_rate_limit(
+                    base, index,
+                    expected_success_generation=request_success_generation,
+                )
             if upstream.status_code >= 400:
+                status = upstream.status_code
+                error_headers = self._error_headers(upstream)
                 try:
                     data = await upstream.aread()
-                    status = upstream.status_code
                     try:
                         result: Any = json.loads(data)
                     except ValueError:
@@ -381,6 +746,23 @@ class NimKeyPool:
                                 "message": data.decode(errors="replace")[:400]
                             }
                         }
+                except Exception:
+                    if status == 429:
+                        self._record_end(
+                            base, index, ok=False, error="upstream HTTP 429",
+                        )
+                        return JSONResponse(
+                            {
+                                "error": {
+                                    "message": "Too Many Requests",
+                                    "type": "rate_limit_error",
+                                    "code": "rate_limit_exceeded",
+                                }
+                            },
+                            status_code=429,
+                            headers=error_headers,
+                        )
+                    raise
                 finally:
                     await cm.__aexit__(None, None, None)
                     self._release(base, index)
@@ -391,20 +773,23 @@ class NimKeyPool:
                     error=upstream_error_text(result, status),
                 )
                 return JSONResponse(
-                    self._restore_model(result, public_model), status_code=status
+                    self._restore_model(result, public_model),
+                    status_code=status,
+                    headers=error_headers,
                 )
 
             async def stream():
                 first_token_s: float | None = None
                 detector = SseTokenDetector()
                 completed = False
+                saw_done = False
                 final_usage: dict[str, Any] | None = None
                 stream_error: str | None = None
                 event_status = "cancelled"
                 sse_buffer = b""
 
                 def consume(event: bytes) -> bytes:
-                    nonlocal final_usage, stream_error, completed, event_status
+                    nonlocal final_usage, stream_error, completed, event_status, saw_done
                     # Imported lazily: router.py imports this module at load time.
                     from .router import _restore_stream_model
 
@@ -416,6 +801,7 @@ class NimKeyPool:
                         event_status = "error"
                     if sse_done(event):
                         completed = True
+                        saw_done = True
                     return _restore_stream_model(event, public_model)
 
                 try:
@@ -431,9 +817,12 @@ class NimKeyPool:
                     if first_token_s is None and detector.finish():
                         first_token_s = time.perf_counter() - started
                     completed = True
-                    event_status = "ok"
+                    if stream_error is None:
+                        event_status = "ok"
                 except (asyncio.CancelledError, GeneratorExit):
-                    event_status = "ok" if completed else "cancelled"
+                    event_status = (
+                        "ok" if completed and stream_error is None else "cancelled"
+                    )
                     raise
                 except Exception as exc:
                     stream_error = f"{type(exc).__name__}: {exc}"[:300]
@@ -447,6 +836,8 @@ class NimKeyPool:
                         first_token_s=first_token_s, stream=True,
                         status=event_status,
                     )
+                    if saw_done and event_status == "ok" and stream_error is None:
+                        self._record_success(base, index, expected_epoch=request_epoch)
                     # Preserve the pool's existing stream error accounting;
                     # event status above distinguishes cancellation/errors.
                     self._record_end(
@@ -459,6 +850,11 @@ class NimKeyPool:
             response = await client.post(
                 NIM_UPSTREAM, json=payload, headers=headers
             )
+            if response.status_code == 429:
+                self._record_rate_limit(
+                    base, index,
+                    expected_success_generation=request_success_generation,
+                )
             try:
                 result = response.json()
             except ValueError:
@@ -475,9 +871,15 @@ class NimKeyPool:
                 ok=ok,
                 error=None if ok else upstream_error_text(result, response.status_code),
             )
+            if (
+                response.status_code == 200
+                and not (isinstance(result, dict) and result.get("error"))
+            ):
+                self._record_success(base, index, expected_epoch=request_epoch)
             return JSONResponse(
                 self._restore_model(result, public_model),
                 status_code=response.status_code,
+                headers=self._error_headers(response),
             )
         except Exception as exc:  # noqa: BLE001 - count then re-raise
             self._record_end(
@@ -511,6 +913,34 @@ class NimKeyPool:
             "last_error_age_s": (
                 round(now - leaf.last_error_ts, 1)
                 if leaf.last_error_ts is not None
+                else None
+            ),
+            "rate_limit_state": (
+                "probing"
+                if leaf.rate_limit_state != "available"
+                and (model, index) in self._recovery_inflight
+                else leaf.rate_limit_state
+            ),
+            "rate_limited_since_ts": leaf.rate_limited_since_ts,
+            "rate_limit_age_s": (
+                round(max(0.0, now - leaf.rate_limited_since_ts), 1)
+                if leaf.rate_limited_since_ts is not None
+                else None
+            ),
+            "consecutive_rate_limits": leaf.consecutive_rate_limits,
+            "last_rate_limit_ts": leaf.last_rate_limit_ts,
+            "next_recovery_probe_ts": leaf.next_recovery_probe_ts,
+            "next_recovery_probe_in_s": (
+                round(max(0.0, leaf.next_recovery_probe_ts - now), 1)
+                if leaf.next_recovery_probe_ts is not None
+                else None
+            ),
+            "last_recovery_probe_ts": leaf.last_recovery_probe_ts,
+            "last_recovery_probe_status": leaf.last_recovery_probe_status,
+            "last_success_ts": leaf.last_success_ts,
+            "last_success_age_s": (
+                round(max(0.0, now - leaf.last_success_ts), 1)
+                if leaf.last_success_ts is not None
                 else None
             ),
         }

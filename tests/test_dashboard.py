@@ -715,6 +715,13 @@ def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
                     "requests_total": 2, "errors_total": 1,
                     "routes_total": 1, "sticky_routes": 0,
                     "last_error": "rate limited", "last_error_age_s": 4.0,
+                    "rate_limit_state": "cooling",
+                    "rate_limited_since_ts": now - 240,
+                    "rate_limit_age_s": 240.0,
+                    "consecutive_rate_limits": 3,
+                    "next_recovery_probe_ts": now + 600,
+                    "next_recovery_probe_in_s": 600.0,
+                    "last_recovery_probe_status": "429",
                 },
             },
         },
@@ -785,6 +792,9 @@ def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
     )
     assert glm["metrics"]["errors_24h"] == 1
     assert glm["leaves"][1]["state"]["last_error"] == "rate limited"
+    assert glm["leaves"][1]["state"]["rate_limit_state"] == "cooling"
+    assert glm["leaves"][1]["state"]["rate_limit_age_s"] == 240.0
+    assert glm["leaves"][1]["state"]["next_recovery_probe_in_s"] == 600.0
     assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
     assert glm["probe"]["target"] == "@account-2"
     assert glm["metrics"]["ttft_samples"] == 4
@@ -1535,6 +1545,8 @@ def test_http_routes(dash) -> None:
             assert ".metrics .trend.is-empty" in html
             assert ".aggregate-panel.is-charts-only > .table-wrap { display: none; }" in html
             assert 'classList.toggle("is-charts-only", state.openTrends)' in html
+            assert "function accountNote" in html
+            assert "限流中" in html
             # Model metrics are nested but their chart series are top-level.
             assert 'nimCells(m.metrics || {}, "model", p.label)' in html
             assert 'pgCells(m.metrics || {}, "model")' in html

@@ -684,6 +684,21 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   systemctl --user restart nim-router.service
   ```
 
+  NIM account/model 429s use a durable cooldown ledger at
+  `~/.local/share/nim-openai/nim-rate-limit-state.json` (override with
+  `NIM_RATE_LIMIT_STATE_FILE` or `--nim-rate-limit-state-file`). The ledger
+  contains account labels, model ids and timestamps only, never API keys.
+  A 429 never retries inline: automatic routing drops affinity for that
+  account/model and skips it on later requests. Recovery probes run at
+  5m, 15m, 30m, 1h, 2h, 4h, 8h and 12h; after 12h they continue every 6h
+  until a complete HTTP 200 completion. Transport errors and 5xx responses
+  neither clear the cooldown nor reset its quota-derived schedule. Fixed
+  `@account-N` requests remain pinned. Metrics and the dashboard expose
+  `rate_limit_state`, `rate_limit_age_s`, `consecutive_rate_limits`,
+  `next_recovery_probe_in_s` and the last recovery result. If every automatic
+  account is cooling, the router returns local 429 `account_pool_exhausted`
+  without an upstream call.
+
   Do not add the Go subscription key to that NIM credential file. Disabled
   models disappear from `/v1/models` and current dashboard business views.
   DeepSeek V4.1 Flash metadata is 1,000,000 context and 384,000

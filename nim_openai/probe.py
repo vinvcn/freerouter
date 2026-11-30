@@ -169,6 +169,10 @@ def _consume_event(
             payload = json.loads(raw)
         except ValueError:
             continue
+        if isinstance(payload, dict) and payload.get("error"):
+            result["error"] = upstream_error_text(
+                payload, int(result.get("http_status") or 200),
+            )
         usage = payload.get("usage") if isinstance(payload, dict) else None
         if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
             result["completion_tokens"] = int(usage["completion_tokens"])
@@ -237,7 +241,7 @@ async def measure_stream(
     try:
         async with asyncio.timeout(timeout) as deadline:
             await consume_response()
-        result["ok"] = done
+        result["ok"] = done and result.get("error") is None
         if not done and result["error"] is None:
             result["error"] = "incomplete upstream stream: missing [DONE]"
     except TimeoutError as exc:

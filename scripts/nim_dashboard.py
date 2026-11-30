@@ -1791,6 +1791,23 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                     "sticky_routes": st.get("sticky_routes"),
                     "last_error": st.get("last_error"),
                     "last_error_age_s": st.get("last_error_age_s"),
+                    "rate_limit_state": st.get("rate_limit_state", "available"),
+                    "rate_limited_since_ts": st.get("rate_limited_since_ts"),
+                    "rate_limit_age_s": st.get("rate_limit_age_s"),
+                    "consecutive_rate_limits": st.get(
+                        "consecutive_rate_limits", 0
+                    ),
+                    "last_rate_limit_ts": st.get("last_rate_limit_ts"),
+                    "next_recovery_probe_ts": st.get("next_recovery_probe_ts"),
+                    "next_recovery_probe_in_s": st.get(
+                        "next_recovery_probe_in_s"
+                    ),
+                    "last_recovery_probe_ts": st.get("last_recovery_probe_ts"),
+                    "last_recovery_probe_status": st.get(
+                        "last_recovery_probe_status"
+                    ),
+                    "last_success_ts": st.get("last_success_ts"),
+                    "last_success_age_s": st.get("last_success_age_s"),
                 },
                 **payload([scope]),
             })
@@ -2485,6 +2502,16 @@ function fmtTokens(n) {
   return String(Math.round(n));
 }
 function fmtAge(s) { return s == null ? "" : `${Math.round(s)}s 前`; }
+function accountNote(st, live) {
+  const state = st.rate_limit_state || "available";
+  if (["cooling", "persistent", "probing"].includes(state)) {
+    const age = formatCoverage(st.rate_limit_age_s || 0);
+    if (state === "probing") return `恢复探测中 · 已限流 ${age}`;
+    return `限流中 · 已持续 ${age} · 下次探测 ${formatCoverage(st.next_recovery_probe_in_s || 0)}`;
+  }
+  if (st.last_error) return `最近错误 · ${fmtAge(st.last_error_age_s)}`;
+  return (live.requests_window || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量";
+}
 const esc = value => String(value).replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]);
@@ -3456,8 +3483,7 @@ function updateRowCells(tr, leaf, isNode) {
     statusCell = nodeStatusHTML(leaf) + nebulaStatusHTML(leaf);
     errText = leaf.last_error || leaf.error || "";
   } else {
-    const note = st.last_error ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
-      : ((live.requests_window || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量");
+    const note = accountNote(st, live);
     nameCell = `<span class="name"><span class="dot ${inflight > 0 ? "ok" : ""}"></span>${leaf.id}
         <span class="caret">▾</span></span><br><span class="sub">自动 / 固定路由（@account-N）</span>`;
     statusCell = `<span class="dot ${inflight > 0 ? "ok" : ""}"></span>${inflight > 0 ? "可接收" : "空闲"}<br>
@@ -3497,9 +3523,7 @@ function rowCellsHTML(leaf, isNode) {
     errText = leaf.last_error || leaf.error || "";
   } else {
     const st = leaf.state || {};
-    const note = st.last_error
-      ? `最近错误 · ${fmtAge(st.last_error_age_s)}`
-      : ((live.requests_window || 0) > 0 ? "最近请求成功" : "已配置 · 暂无流量");
+    const note = accountNote(st, live);
     nameCell = `<span class="name"><span class="dot ${inflight > 0 ? "ok" : ""}"></span>${leaf.id}
         <span class="caret">▾</span></span><br>
       <span class="sub">自动 / 固定路由（@account-N）</span>`;

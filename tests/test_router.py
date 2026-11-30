@@ -160,10 +160,11 @@ def test_router_client_has_wrapper_timeouts(tmp_path) -> None:
 
 
 class FakeHTTPResponse:
-    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "", headers: dict[str, str] | None = None) -> None:
         self.status_code = status_code
         self._payload = payload
         self.text = text
+        self.headers = headers or {}
 
     def json(self) -> Any:
         if self._payload is None:
@@ -172,10 +173,11 @@ class FakeHTTPResponse:
 
 
 class FakeStreamResponse:
-    def __init__(self, status_code: int = 200, chunks: tuple[bytes, ...] = (), payload: Any = None) -> None:
+    def __init__(self, status_code: int = 200, chunks: tuple[bytes, ...] = (), payload: Any = None, headers: dict[str, str] | None = None) -> None:
         self.status_code = status_code
         self._chunks = chunks
         self._payload = payload
+        self.headers = headers or {}
 
     async def __aenter__(self) -> FakeStreamResponse:
         return self
@@ -207,7 +209,7 @@ class FakeClient:
         self.post_calls: list[tuple[str, Any, dict | None]] = []
         self.get_calls: list[str] = []
 
-    def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None) -> FakeStreamResponse:
+    def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None) -> FakeStreamResponse:
         self.stream_calls.append(
             (json.get("model") if isinstance(json, dict) else json, json, headers)
         )
@@ -223,6 +225,14 @@ class FakeClient:
         if isinstance(result, Exception):
             raise result
         return result
+
+
+async def finish_nim_forward(pool, body, base, pinned):
+    response = await pool.forward(body, base, pinned)
+    if hasattr(response, "body_iterator"):
+        async for _ in response.body_iterator:
+            pass
+    return response
 
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
@@ -456,6 +466,18 @@ async def test_pool_auto_select_least_loaded_then_sticky(tmp_path, monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_nim_monitor_selection_does_not_advance_business_round_robin(
+    monkeypatch,
+) -> None:
+    pool = NimKeyPool(Config(), ["k1", "k2"])
+    model = "nim/z-ai/glm-5.3-flash"
+    assert await pool._auto_select(model, "probe", count=False) == 0
+    assert not pool._affinity
+    assert await pool._auto_select(model, "business") == 0
+    await pool.close()
+
+
+@pytest.mark.asyncio
 async def test_pool_sticky_expires_after_affinity_ttl(monkeypatch) -> None:
     clock = [100.0]
     monkeypatch.setattr(nim_pool.time, "monotonic", lambda: clock[0])
@@ -675,6 +697,891 @@ async def test_nim_stream_error_forwarded_without_failover(tmp_path, monkeypatch
     leaf = backend.nim_pool._leaf("nim/z-ai/glm-5.3-flash", 0)
     assert leaf.requests == 1 and leaf.errors == 1 and leaf.inflight == 0
     assert leaf.last_error == "rate limited"
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_429_cools_account_and_next_request_uses_another(
+    tmp_path, monkeypatch,
+) -> None:
+    class SequentialNimClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[Any, dict[str, str] | None]] = []
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            self.calls.append((json, headers))
+            if len(self.calls) == 1:
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return FakeStreamResponse(200, (
+                b'data: {"id":"1","created":1,"model":"z-ai/glm-5.3-flash",'
+                b'"choices":[{"index":0,"delta":{"content":"ok"},'
+                b'"finish_reason":"stop"}]}\n\n',
+                b'data: {"choices":[],"usage":{"prompt_tokens":1,'
+                b'"completion_tokens":1}}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1,k2",
+    )
+    fake = SequentialNimClient()
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+
+    first = await client.post("/v1/chat/completions", json=body)
+    assert first.status_code == 429
+    assert len(fake.calls) == 1  # no inline retry or account failover
+    assert fake.calls[0][1]["authorization"] == "Bearer k1"
+
+    second = await client.post("/v1/chat/completions", json=body)
+    assert second.status_code == 200
+    assert b'"content":"ok"' in second.content
+    assert len(fake.calls) == 2
+    assert fake.calls[1][1]["authorization"] == "Bearer k2"
+
+    state = backend.nim_pool.snapshot()["models_state"][
+        "nim/z-ai/glm-5.3-flash"
+    ]["accounts"]
+    assert state["account-1"]["rate_limit_state"] == "cooling"
+    assert state["account-1"]["consecutive_rate_limits"] == 1
+    assert state["account-1"]["next_recovery_probe_in_s"] > 0
+    assert state["account-2"]["rate_limit_state"] == "available"
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_429_body_read_failure_still_cools_account(
+    tmp_path, monkeypatch,
+) -> None:
+    class BodyReadTimeout(FakeStreamResponse):
+        async def aread(self) -> bytes:
+            raise httpx.ReadTimeout("body read failed")
+
+    class TimeoutBodyClient:
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            return BodyReadTimeout(
+                429,
+                payload={"status": 429, "title": "Too Many Requests"},
+                headers={"retry-after": "7"},
+            )
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1",
+    )
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: TimeoutBodyClient())
+    response = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "rate_limit_exceeded"
+    assert response.headers["retry-after"] == "7"
+    state = backend.nim_pool.snapshot()["models_state"][
+        "nim/z-ai/glm-5.3-flash"
+    ]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_pinned_429_while_cooling_never_fails_over(
+    tmp_path, monkeypatch,
+) -> None:
+    class PinnedClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            key = headers["authorization"]
+            self.calls.append(key)
+            if key == "Bearer k1":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    fake = PinnedClient()
+    pool = NimKeyPool(Config(), ["k1", "k2"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert fake.calls == ["Bearer k1", "Bearer k1"]
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 200
+    assert fake.calls[-1] == "Bearer k2"
+    state = pool.snapshot()["models_state"][base]["accounts"]
+    assert state["account-1"]["consecutive_rate_limits"] == 2
+    assert state["account-2"]["rate_limit_state"] == "available"
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_all_accounts_cooling_fails_before_upstream(
+    tmp_path, monkeypatch,
+) -> None:
+    err = FakeStreamResponse(
+        429, payload={"status": 429, "title": "Too Many Requests"},
+    )
+    backend, client, fake = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1",
+    )
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    first = await client.post("/v1/chat/completions", json=body)
+    assert first.status_code == 429
+    assert len(fake.stream_calls) == 1
+
+    second = await client.post("/v1/chat/completions", json=body)
+    assert second.status_code == 429
+    assert second.json()["error"]["code"] == "account_pool_exhausted"
+    assert int(second.headers["retry-after"]) > 0
+    assert len(fake.stream_calls) == 1  # no upstream call while the pool is cooling
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_error_preserves_safe_rate_limit_headers(
+    tmp_path, monkeypatch,
+) -> None:
+    err = FakeStreamResponse(
+        429,
+        payload={"status": 429, "title": "Too Many Requests"},
+        headers={
+            "retry-after": "7",
+            "x-ratelimit-remaining-requests": "0",
+            "x-request-id": "upstream-request",
+            "authorization": "must-not-leak",
+        },
+    )
+    backend, client, fake = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1",
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "7"
+    assert response.headers["x-ratelimit-remaining-requests"] == "0"
+    assert response.headers["x-request-id"] == "upstream-request"
+    assert "authorization" not in response.headers
+    assert len(fake.stream_calls) == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_probe_clears_cooldown_on_200(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+            self.calls = 0
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            self.calls += 1
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    response = await finish_nim_forward(pool, body, base, None)
+    assert response.status_code == 429
+    assert fake.calls == 1
+
+    clock[0] += 300
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"id":"1","created":1,"model":"z-ai/glm-5.3-flash",'
+        b'"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    await pool.recover_due()
+
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "available"
+    assert state["consecutive_rate_limits"] == 0
+    assert state["next_recovery_probe_ts"] is None
+    assert state["last_recovery_probe_status"] == "200"
+    assert state["last_success_ts"] == clock[0]
+    assert fake.calls == 2
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_sse_error_before_done_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    class ErrorThenDoneClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            return self.response
+
+    fake = ErrorThenDoneClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"error":{"message":"still limited"}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    response = await finish_nim_forward(pool, body, base, 0)
+    async for _ in response.body_iterator:
+        pass
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_probe_sse_error_before_done_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    clock[0] = 1300.0
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"error":{"message":"still limited"}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["last_recovery_probe_status"] == "http_200"
+    assert state["next_recovery_probe_ts"] == 1900.0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_probe_200_body_failure_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class BrokenBody(FakeStreamResponse):
+        async def aiter_bytes(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.ReadError("body read failed")
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    clock[0] = 1300.0
+    fake.response = BrokenBody(200)
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["last_recovery_probe_status"] == "http_200"
+    assert state["next_recovery_probe_ts"] == 1900.0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_older_inflight_200_cannot_erase_newer_429(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingSuccess(FakeStreamResponse):
+        async def aiter_bytes(self):
+            started.set()
+            await release.wait()
+            yield b'data: {"choices":[{"delta":{"content":"ok"},'
+            yield b'"finish_reason":"stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    class ConcurrentClient:
+        def __init__(self) -> None:
+            self.mode = "limited"
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            if self.mode == "limited":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return BlockingSuccess(200)
+
+    fake = ConcurrentClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+
+    fake.mode = "success"
+    older = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    fake.mode = "limited"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    release.set()
+    assert (await older).status_code == 200
+
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 2
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_ordinary_200_does_not_swallow_concurrent_429(
+    tmp_path, monkeypatch,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Blocking429(FakeStreamResponse):
+        async def __aenter__(self):
+            started.set()
+            await release.wait()
+            return self
+
+    class ConcurrentClient:
+        def __init__(self) -> None:
+            self.mode = "delayed429"
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            if self.mode == "delayed429":
+                return Blocking429(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"},'
+                b'"finish_reason":"stop"}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    fake = ConcurrentClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    delayed = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    fake.mode = "success"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 200
+    release.set()
+    assert (await delayed).status_code == 429
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_older_inflight_429_cannot_undo_newer_recovery(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Blocking429(FakeStreamResponse):
+        async def __aenter__(self):
+            started.set()
+            await release.wait()
+            return self
+
+    class ConcurrentClient:
+        def __init__(self) -> None:
+            self.mode = "limited"
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            if self.mode == "stale429":
+                return Blocking429(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            if self.mode == "limited":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    fake = ConcurrentClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+
+    clock[0] = 1300.0
+    fake.mode = "stale429"
+    older = asyncio.create_task(finish_nim_forward(pool, body, base, 0))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    fake.mode = "recovered"
+    await pool.recover_due()
+    assert pool.snapshot()["models_state"][base]["accounts"]["account-1"][
+        "rate_limit_state"
+    ] == "available"
+
+    release.set()
+    assert (await older).status_code == 429
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "available"
+    assert state["consecutive_rate_limits"] == 0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_pinned_200_body_failure_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    class BrokenBody(FakeStreamResponse):
+        async def aiter_bytes(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.ReadError("body read failed")
+
+    class PinnedClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None):
+            return self.response
+
+    fake = PinnedClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    fake.response = BrokenBody(200)
+    with pytest.raises(httpx.ReadError):
+        await finish_nim_forward(pool, body, base, 0)
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_probe_transport_error_does_not_clear_cooldown(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    clock[0] = 1300.0
+    fake.response = httpx.ConnectError("offline")
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
+    assert state["last_recovery_probe_status"] == "transport_error"
+    assert state["next_recovery_probe_ts"] == 1900.0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_revalidates_pairs_after_earlier_probe(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+    started_count = 0
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingResponse(FakeStreamResponse):
+        async def __aenter__(self):
+            nonlocal started_count
+            started_count += 1
+            if started_count == 2:
+                both_started.set()
+            await release.wait()
+            return self
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.mode = "limited"
+            self.calls: list[str] = []
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            key = headers["authorization"]
+            self.calls.append(key)
+            if self.mode == "limited":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            if key in {"Bearer k1", "Bearer k2"}:
+                return BlockingResponse(200, (
+                    b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ))
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1", "k2", "k3"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, 0)).status_code == 429
+    assert (await finish_nim_forward(pool, body, base, 1)).status_code == 429
+    assert (await finish_nim_forward(pool, body, base, 2)).status_code == 429
+
+    clock[0] = 1300.0
+    fake.mode = "recover"
+    fake.calls.clear()
+    task = asyncio.create_task(pool.recover_due())
+    await asyncio.wait_for(both_started.wait(), timeout=1)
+    # Pinned traffic proves account-3 recovered while the first two probes wait.
+    assert (await finish_nim_forward(pool, body, base, 2)).status_code == 200
+    release.set()
+    await task
+
+    assert fake.calls.count("Bearer k3") == 1  # pinned request only, no stale probe
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_persistent_recovery_503_keeps_six_hour_cadence(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    clock[0] = 44200.0
+    fake.response = FakeStreamResponse(503, payload={"error": "offline"})
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "persistent"
+    assert state["consecutive_rate_limits"] == 1
+    assert state["last_recovery_probe_status"] == "http_503"
+    assert state["next_recovery_probe_ts"] == 65800.0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked_at,expected_state,expected_next", [
+    (1300.0, "cooling", 1900.0),
+    (1900.0, "cooling", 2800.0),
+    (2800.0, "cooling", 4600.0),
+    (4600.0, "cooling", 8200.0),
+    (8200.0, "cooling", 15400.0),
+    (15400.0, "cooling", 29800.0),
+    (29800.0, "cooling", 44200.0),
+    (44200.0, "persistent", 65800.0),
+])
+async def test_nim_recovery_probe_429_follows_checkpoint_schedule(
+    tmp_path, monkeypatch, checked_at, expected_state, expected_next,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class AlwaysLimitedClient:
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            return FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: AlwaysLimitedClient())
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    assert (await finish_nim_forward(pool, body, base, None)).status_code == 429
+
+    clock[0] = checked_at
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == expected_state
+    assert state["consecutive_rate_limits"] == 2
+    assert state["next_recovery_probe_ts"] == expected_next
+    assert state["requests_total"] == 1
+    assert state["errors_total"] == 1
+
+    if expected_state == "persistent":
+        clock[0] = expected_next
+        await pool.recover_due()
+        state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+        assert state["next_recovery_probe_ts"] == expected_next + 21600
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_rate_limit_state_survives_restart_without_keys(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+    state_file = tmp_path / "nim-rate-limit-state.json"
+    cfg = Config(nim_rate_limit_state_file=str(state_file))
+    err = FakeStreamResponse(
+        429, payload={"status": 429, "title": "Too Many Requests"},
+    )
+    fake = FakeClient({NIM_URL: err})
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+
+    first = NimKeyPool(cfg, ["secret-key"])
+    response = await first.forward(body, base, None)
+    assert response.status_code == 429
+    await first.close()
+    assert state_file.exists()
+    assert "secret-key" not in state_file.read_text()
+
+    restarted = NimKeyPool(cfg, ["secret-key"])
+    state = restarted.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["rate_limited_since_ts"] == 1000.0
+    assert state["next_recovery_probe_ts"] == 1300.0
+    clock[0] = 1300.0
+    await restarted.recover_due()
+    await restarted.close()
+
+    recovered_restart = NimKeyPool(cfg, ["secret-key"])
+    state = recovered_restart.snapshot()["models_state"][base]["accounts"][
+        "account-1"
+    ]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 2
+    assert state["next_recovery_probe_ts"] == 1900.0
+    await recovered_restart.close()
+
+
+def test_nim_corrupt_rate_limit_ledger_entries_are_ignored(tmp_path) -> None:
+    state_file = tmp_path / "nim-rate-limit-state.json"
+    state_file.write_text(json.dumps({
+        "version": 1,
+        "entries": [
+            "not-an-object",
+            {
+                "model": "nim/z-ai/glm-5.3-flash",
+                "account": "account-3",
+                "state": [],
+                "rate_limited_since_ts": 1000.0,
+                "next_recovery_probe_ts": 1300.0,
+            },
+            {
+                "model": "nim/z-ai/glm-5.3-flash",
+                "account": "account-1",
+                "state": "cooling",
+                "rate_limited_since_ts": 10**400,
+                "next_recovery_probe_ts": 1300.0,
+            },
+            {
+                "model": "nim/z-ai/glm-5.3-flash",
+                "account": "account-2",
+                "state": "persistent",
+                "rate_limited_since_ts": 1000.0,
+                "next_recovery_probe_ts": 1300.0,
+                "consecutive_rate_limits": float("inf"),
+            },
+            {
+                "model": "nim/z-ai/glm-5.3-flash",
+                "account": "account-3",
+                "state": "cooling",
+                "rate_limited_since_ts": 1000.0,
+                "next_recovery_probe_ts": 1300.0,
+            },
+        ],
+    }), encoding="utf-8")
+    pool = NimKeyPool(
+        Config(nim_rate_limit_state_file=str(state_file)), ["k1", "k2", "k3"],
+    )
+    accounts = pool.snapshot()["models_state"][
+        "nim/z-ai/glm-5.3-flash"
+    ]["accounts"]
+    assert accounts["account-1"]["rate_limit_state"] == "available"
+    assert accounts["account-2"]["rate_limit_state"] == "persistent"
+    assert accounts["account-2"]["consecutive_rate_limits"] == 0
+    assert accounts["account-3"]["rate_limit_state"] == "cooling"
+    assert accounts["account-3"]["next_recovery_probe_ts"] == 1300.0
+
+
+@pytest.mark.asyncio
+async def test_nim_non_stream_429_cools_account_and_preserves_headers(
+    tmp_path, monkeypatch,
+) -> None:
+    err = FakeHTTPResponse(
+        429,
+        {"error": {"message": "rate limited"}},
+        headers={"retry-after": "7", "authorization": "must-not-leak"},
+    )
+    backend, client, fake = make_router_app(
+        tmp_path, monkeypatch, {NIM_URL: err}, api_keys="k1",
+    )
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    response = await client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "7"
+    assert "authorization" not in response.headers
+    assert len(fake.post_calls) == 1 and not fake.stream_calls
+    state = backend.nim_pool.snapshot()["models_state"][
+        "nim/z-ai/glm-5.3-flash"
+    ]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "cooling"
+    assert state["consecutive_rate_limits"] == 1
     await client.aclose()
     await backend.close()
 
@@ -1099,6 +2006,182 @@ async def test_failed_and_stale_probes_hide_measurements(tmp_path, monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_probe_models_does_not_dispatch_recovered_nim_model(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1",
+    )
+    calls = []
+
+    async def fake_probe_model(provider, model):
+        calls.append((provider, model))
+
+    monkeypatch.setattr(backend, "_probe_model", fake_probe_model)
+    recovered = {"nim/z-ai/glm-5.3-flash"}
+    await backend.probe_models(skip_nim_models=recovered)
+    assert ("nim", "nim/z-ai/glm-5.3-flash") not in calls
+    assert ("nim", "nim/moonshotai/kimi-k3.1-pro") in calls
+    assert ("playground", "playground/moonshotai/kimi-k3.1-pro") in calls
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_drains_more_than_one_recovery_batch(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.mode = "limited"
+            self.calls: list[str] = []
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            key = headers["authorization"]
+            self.calls.append(key)
+            if self.mode == "limited":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1,k2,k3",
+    )
+    fake = RecoveryClient()
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    body["stream"] = True
+    for index in range(3):
+        response = await finish_nim_forward(
+            backend.nim_pool, body, base, index,
+        )
+        assert response.status_code == 429
+
+    clock[0] = 1300.0
+    fake.mode = "recover"
+    fake.calls.clear()
+
+    async def fake_probe_models(*, skip_nim_models=None):
+        assert base in skip_nim_models
+
+    monkeypatch.setattr(backend, "probe_models", fake_probe_models)
+    await backend._probe_cycle()
+    assert set(fake.calls) == {"Bearer k1", "Bearer k2", "Bearer k3"}
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_blocked_recovery_batch_does_not_stall_regular_probes(
+    tmp_path, monkeypatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class BlockingResponse(FakeStreamResponse):
+        async def aiter_bytes(self):
+            await asyncio.Future()
+            yield b""
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.mode = "limited"
+            self.calls: list[str] = []
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            key = headers["authorization"]
+            self.calls.append(key)
+            if self.mode == "limited":
+                return FakeStreamResponse(
+                    429, payload={"status": 429, "title": "Too Many Requests"},
+                )
+            if key in {"Bearer k1", "Bearer k2"}:
+                return BlockingResponse(200)
+            return FakeStreamResponse(200, (
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ))
+
+    backend, client, _ = make_router_app(
+        tmp_path, monkeypatch, {}, api_keys="k1,k2,k3",
+    )
+    backend.cfg.nim_probe_timeout_s = 0.02
+    fake = RecoveryClient()
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    body = {
+        "model": "nim/z-ai/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    base = "nim/z-ai/glm-5.3-flash"
+    body["stream"] = True
+    for index in range(3):
+        response = await finish_nim_forward(
+            backend.nim_pool, body, base, index,
+        )
+        assert response.status_code == 429
+
+    clock[0] = 1300.0
+    fake.mode = "recover"
+    fake.calls.clear()
+    probed = asyncio.Event()
+    calls_before_probe: list[str] = []
+
+    async def fake_probe_models(*, skip_nim_models=None):
+        calls_before_probe.extend(fake.calls)
+        probed.set()
+
+    monkeypatch.setattr(backend, "probe_models", fake_probe_models)
+    started = time.monotonic()
+    await backend._probe_cycle()
+    assert time.monotonic() - started < 0.5
+    assert probed.is_set()
+    assert calls_before_probe == []  # regular probes run before recovery
+    assert "Bearer k3" in fake.calls  # later batches drain without a 5m wait
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_skips_regular_probe_after_recovery(
+    tmp_path, monkeypatch,
+) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    recovered = {"nim/z-ai/glm-5.3-flash"}
+    seen = {}
+    due = iter([recovered, set()])
+
+    async def fake_recover_due():
+        return set()
+
+    async def fake_probe_models(*, skip_nim_models=None):
+        seen["skip"] = skip_nim_models
+
+    monkeypatch.setattr(
+        router.nim_pool, "due_recovery_models", lambda: next(due, set()),
+    )
+    monkeypatch.setattr(router.nim_pool, "recover_due", fake_recover_due)
+    monkeypatch.setattr(router, "probe_models", fake_probe_models)
+    await router._probe_cycle()
+    assert seen["skip"] == recovered
+    await router.close()
+
+
+@pytest.mark.asyncio
 async def test_router_startup_runs_probe_loop_and_close_cancels(tmp_path, monkeypatch) -> None:
     make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
     router = RouterBackend(Config(
@@ -1107,7 +2190,7 @@ async def test_router_startup_runs_probe_loop_and_close_cancels(tmp_path, monkey
     ))
     started = asyncio.Event()
 
-    async def fake_probe_models():
+    async def fake_probe_models(*, skip_nim_models=None):
         started.set()
 
     monkeypatch.setattr(router, "probe_models", fake_probe_models)
