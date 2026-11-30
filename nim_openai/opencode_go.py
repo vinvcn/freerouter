@@ -15,7 +15,8 @@ from typing import Any
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .errors import OpenAIError
+from .completion import SseCompletionAggregator
+from .errors import OpenAIError, upstream_timeout_error
 from .nim_pool import _Leaf
 from .opencode_go_settings import OpenCodeGoSettings, public_model
 from .probe import empty_measurement, measure_stream, upstream_error_text
@@ -135,11 +136,14 @@ class OpenCodeGoBackend:
     def _record_usage(self, base: str, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
-        leaf = self._leaves[base]
-        leaf.prompt += int(usage.get("prompt_tokens") or 0)
-        leaf.completion += int(usage.get("completion_tokens") or 0)
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
         details = usage.get("prompt_tokens_details") or {}
-        leaf.cached += int(details.get("cached_tokens") or 0)
+        cached = int(details.get("cached_tokens") or 0)
+        leaf = self._leaves[base]
+        leaf.prompt += prompt
+        leaf.completion += completion
+        leaf.cached += cached
 
     def _commit_usage(
         self, base: str, usage: Any, *, started: float,
@@ -197,7 +201,17 @@ class OpenCodeGoBackend:
         self, cm: Any, upstream: Any, base: str,
     ) -> JSONResponse:
         try:
-            data = await upstream.aread()
+            try:
+                data = await upstream.aread()
+            except httpx.TimeoutException as exc:
+                error = upstream_timeout_error(
+                    exc,
+                    read_timeout=self.cfg.read_timeout,
+                    connect_timeout=self.cfg.connect_timeout,
+                    stage="reading error response",
+                )
+                self._record_end(base, ok=False, error=str(error))
+                return JSONResponse(error.to_dict(), status_code=504)
             status = upstream.status_code
             try:
                 result: Any = json.loads(data)
@@ -241,6 +255,13 @@ class OpenCodeGoBackend:
         headers = self._headers(session_id(session, body))
         client = self._get_client()
 
+        aggregate = not payload.get("stream") and timeout is None
+        if aggregate:
+            payload["stream"] = True
+            stream_options = dict(payload.get("stream_options") or {})
+            stream_options["include_usage"] = True
+            payload["stream_options"] = stream_options
+
         if payload.get("stream"):
             try:
                 cm = client.stream(
@@ -249,12 +270,64 @@ class OpenCodeGoBackend:
                 upstream = await cm.__aenter__()
             except BaseException as exc:
                 self._release(base)
+                if isinstance(exc, httpx.TimeoutException):
+                    error = upstream_timeout_error(
+                        exc,
+                        read_timeout=self.cfg.read_timeout,
+                        connect_timeout=self.cfg.connect_timeout,
+                        stage="waiting for response headers",
+                    )
+                    self._record_end(base, ok=False, error=str(error))
+                    raise error from exc
                 self._record_end(
                     base, ok=False, error=f"{type(exc).__name__}: {exc}"[:300],
                 )
                 raise
             if upstream.status_code >= 400:
                 return await self._stream_error(cm, upstream, base)
+
+            if aggregate:
+                collector = SseCompletionAggregator(body, started=started)
+                event_status = "cancelled"
+                usage_attempted = False
+                try:
+                    result = await collector.collect(upstream)
+                    result = self._restore_model(result, public_model)
+                    response = JSONResponse(result)
+                    usage_attempted = True
+                    self._commit_usage(
+                        base, collector.usage, started=started,
+                        first_token_s=collector.first_token_s, stream=False,
+                        status="ok",
+                    )
+                    self._record_end(base, ok=True, error=None)
+                    event_status = "ok"
+                    return response
+                except Exception as exc:
+                    event_status = "error"
+                    if isinstance(exc, httpx.TimeoutException):
+                        error = upstream_timeout_error(
+                            exc,
+                            read_timeout=self.cfg.read_timeout,
+                            connect_timeout=self.cfg.connect_timeout,
+                            stage="non-streaming response",
+                        )
+                        self._record_end(base, ok=False, error=str(error))
+                        raise error from exc
+                    error_text = str(exc) if isinstance(exc, OpenAIError) else (
+                        f"{type(exc).__name__}: {exc}"[:300]
+                    )
+                    self._record_end(base, ok=False, error=error_text)
+                    raise
+                finally:
+                    await cm.__aexit__(None, None, None)
+                    self._release(base)
+                    if not usage_attempted:
+                        self._commit_usage(
+                            base, collector.usage, started=started,
+                            first_token_s=collector.first_token_s, stream=False,
+                            status=event_status,
+                        )
 
             async def stream():
                 first_token_s: float | None = None
@@ -354,6 +427,21 @@ class OpenCodeGoBackend:
                     if response.status_code >= 400 else {}
                 ),
             )
+        except httpx.TimeoutException as exc:
+            error = upstream_timeout_error(
+                exc,
+                read_timeout=(
+                    timeout if timeout is not None else self.cfg.read_timeout
+                ),
+                connect_timeout=self.cfg.connect_timeout,
+                stage="non-streaming response",
+            )
+            self._record_end(
+                base,
+                ok=False,
+                error="upstream transport failure" if redact_errors else str(error),
+            )
+            raise error from exc
         except Exception as exc:  # noqa: BLE001 - count then re-raise
             self._record_end(
                 base,

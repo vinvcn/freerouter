@@ -630,7 +630,13 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   the initial context) and identifies itself with
   `User-Agent: nim-openai-router/1.0`. There is no account pin or fallback.
   Go `401`/`403`/`429` and normal upstream errors are returned unchanged,
-  including `retry-after`, without trying NIM or Playground.
+  including `retry-after`, without trying NIM or Playground. For every router
+  provider, downstream non-streaming chat is sent upstream as SSE and aggregated
+  into one JSON completion, preserving reasoning, tool calls and final usage.
+  The default 300-second read timeout limits gaps between upstream reads rather
+  than total generation time; a timeout before the response returns `504` with
+  code `upstream_timeout`. There is no additional router retry or concurrency
+  increase for this aggregation.
   Configure the key, provider toggle and models at
   `http://127.0.0.1:8010/opencode-go-settings.html` (also linked from the
   permanent dashboard navigation and the Go provider card). The dashboard is

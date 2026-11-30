@@ -20,7 +20,8 @@ from typing import Any
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .errors import OpenAIError
+from .completion import SseCompletionAggregator
+from .errors import OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
@@ -309,7 +310,7 @@ class RouterBackend:
                 "messages": [{"role": "user", "content": "Reply with exactly OK."}],
                 "max_tokens": 32,
             }, public_id, timeout=20, redact_errors=True)
-        except (TimeoutError, httpx.TimeoutException) as exc:
+        except (TimeoutError, httpx.TimeoutException, UpstreamTimeout) as exc:
             raise OpenAIError(
                 "model connectivity test timed out after 20 seconds",
                 status_code=504,
@@ -1139,11 +1140,29 @@ class RouterBackend:
             self._inflight[name] = self._inflight.get(name, 0) + 1
         url = inst["url"] + "/v1/chat/completions"
         client = self._get_client()
+        aggregate = not payload.get("stream")
+        if aggregate:
+            payload["stream"] = True
+            stream_options = dict(payload.get("stream_options") or {})
+            stream_options["include_usage"] = True
+            payload["stream_options"] = stream_options
         if payload.get("stream"):
             try:
                 cm = client.stream("POST", url, json=payload)
                 upstream = await cm.__aenter__()
             except BaseException as exc:
+                if isinstance(exc, httpx.TimeoutException):
+                    error = upstream_timeout_error(
+                        exc,
+                        read_timeout=self.cfg.read_timeout,
+                        connect_timeout=self.cfg.connect_timeout,
+                        stage="waiting for response headers",
+                    )
+                    self._note_route_result(
+                        name, False, error=str(error), stage="stream_connect",
+                    )
+                    self._release(name)
+                    raise error from exc
                 if isinstance(exc, Exception):
                     self._note_route_result(
                         name, False, error=f"{type(exc).__name__}: {exc}",
@@ -1153,6 +1172,41 @@ class RouterBackend:
                 raise
             if upstream.status_code >= 400:
                 return await self._forward_error(cm, upstream, name)
+
+            if aggregate:
+                collector = SseCompletionAggregator(payload, started=started)
+                try:
+                    async for _ in collector.iter_chunks(upstream):
+                        pass
+                    result = collector.finish()
+                    if "@" in model and isinstance(result, dict):
+                        result = dict(result)
+                        result["model"] = model
+                    self._record_usage(result)
+                    self._note_route_result(name, True, stage="request")
+                    return JSONResponse(result)
+                except Exception as exc:
+                    if isinstance(exc, httpx.TimeoutException):
+                        error = upstream_timeout_error(
+                            exc,
+                            read_timeout=self.cfg.read_timeout,
+                            connect_timeout=self.cfg.connect_timeout,
+                            stage="non-streaming response",
+                        )
+                        self._note_route_result(
+                            name, False, error=str(error), stage="request",
+                        )
+                        raise error from exc
+                    error_text = str(exc) if isinstance(exc, OpenAIError) else (
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    self._note_route_result(
+                        name, False, error=error_text, stage="request",
+                    )
+                    raise
+                finally:
+                    await cm.__aexit__(None, None, None)
+                    self._release(name)
 
             async def stream():
                 error_text = None
@@ -1182,40 +1236,7 @@ class RouterBackend:
                         self._note_route_result(name, True, stage="stream")
 
             return StreamingResponse(stream(), media_type="text/event-stream")
-        try:
-            response = await client.post(url, json=payload)
-        except BaseException as exc:
-            if isinstance(exc, Exception):
-                self._note_route_result(
-                    name, False, error=f"{type(exc).__name__}: {exc}",
-                    stage="request",
-                )
-            self._release(name)
-            raise
-        try:
-            try:
-                result: Any = response.json()
-            except ValueError:
-                result = {"error": {"message": response.text[:400]}}
-            self._record_usage(result)
-            error_text = None
-            if response.status_code >= 400:
-                error_text = json.dumps(result, ensure_ascii=False)[:500]
-            elif isinstance(result, dict) and result.get("error"):
-                error_text = json.dumps(result, ensure_ascii=False)[:500]
-            self._note_route_result(
-                name,
-                error_text is None,
-                status_code=response.status_code,
-                error=error_text,
-                stage="request",
-            )
-            if "@" in model and isinstance(result, dict) and "model" in result:
-                result = dict(result)
-                result["model"] = model
-            return JSONResponse(result, status_code=response.status_code)
-        finally:
-            self._release(name)
+        raise AssertionError("non-streaming requests use the aggregation path")
 
     def _release_probe(self, name: str) -> None:
         self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)
@@ -1227,7 +1248,19 @@ class RouterBackend:
         self, cm: Any, upstream: Any, name: str,
     ) -> JSONResponse:
         try:
-            data = await upstream.aread()
+            try:
+                data = await upstream.aread()
+            except httpx.TimeoutException as exc:
+                error = upstream_timeout_error(
+                    exc,
+                    read_timeout=self.cfg.read_timeout,
+                    connect_timeout=self.cfg.connect_timeout,
+                    stage="reading error response",
+                )
+                self._note_route_result(
+                    name, False, error=str(error), stage="stream_request",
+                )
+                return JSONResponse(error.to_dict(), status_code=504)
             status = upstream.status_code
             text = data.decode(errors="replace")
             try:

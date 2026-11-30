@@ -865,17 +865,15 @@ async def test_models_hides_go_without_a_key(tmp_path, monkeypatch) -> None:
 async def test_non_stream_forwards_headers_and_restores_public_model(
     tmp_path, monkeypatch,
 ) -> None:
-    response = FakeHTTPResponse(200, {
-        "id": "go-1",
-        "object": "chat.completion",
-        "model": GO_UPSTREAM_MODEL,
-        "choices": [],
-        "usage": {
-            "prompt_tokens": 11,
-            "completion_tokens": 4,
-            "prompt_tokens_details": {"cached_tokens": 3},
-        },
-    })
+    response = FakeStreamResponse(200, (
+        b'data: {"id":"go-1","created":1,"model":"deepseek-v4.1-flash",'
+        b'"choices":[{"index":0,"delta":{"role":"assistant",'
+        b'"reasoning_content":"think","content":"answer"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":11,'
+        b'"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3}}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
     backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: response},
     )
@@ -905,7 +903,16 @@ async def test_non_stream_forwards_headers_and_restores_public_model(
     )
     assert result.status_code == 200
     assert result.json()["model"] == GO_MODEL
-    url, payload, headers = fake.post_calls[0]
+    choice = result.json()["choices"][0]
+    assert choice["message"] == {
+        "role": "assistant", "content": "answer", "reasoning_content": "think",
+    }
+    assert choice["finish_reason"] == "stop"
+    assert result.json()["usage"]["completion_tokens"] == 4
+    url, payload, headers = fake.stream_calls[0]
+    assert fake.post_calls == []
+    assert payload["stream"] is True
+    assert payload["stream_options"]["include_usage"] is True
     assert url == OPENCODE_GO_UPSTREAM
     assert payload["model"] == GO_UPSTREAM_MODEL
     assert payload["reasoning_effort"] == "high"
@@ -919,11 +926,12 @@ async def test_non_stream_forwards_headers_and_restores_public_model(
     assert "local-dummy" not in json.dumps(headers)
     leaf = backend.opencode_go._leaves[GO_MODEL]
     assert leaf.requests == 1 and leaf.errors == 0 and leaf.inflight == 0
+    assert leaf.ttft_samples == 0
     assert (leaf.prompt, leaf.completion, leaf.cached) == (11, 4, 3)
     assert "go-secret" not in (await client.get("/metrics")).text
     event = (await client.get("/usage-events")).json()["events"][0]
     assert event["stream"] is False
-    assert event["first_token_ts"] is None
+    assert event["first_token_ts"] is not None
     assert event["start_ts"] <= event["end_ts"]
     assert event["status"] == "ok"
     await client.aclose()
@@ -1065,10 +1073,8 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
 ) -> None:
     payload = {"error": {"message": message}}
     response: FakeHTTPResponse | FakeStreamResponse
-    response = (
-        FakeStreamResponse(status, payload=payload, headers={"retry-after": "7"})
-        if stream else
-        FakeHTTPResponse(status, payload, headers={"retry-after": "7"})
+    response = FakeStreamResponse(
+        status, payload=payload, headers={"retry-after": "7"},
     )
     backend, client, fake = await make_app(
         tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: response},
@@ -1081,14 +1087,10 @@ async def test_upstream_errors_are_forwarded_without_retry_or_failover(
     assert result.status_code == status
     assert result.json()["error"]["message"] == message
     assert result.headers["retry-after"] == "7"
-    calls = fake.stream_calls if stream else fake.post_calls
-    assert len(calls) == 1
+    assert len(fake.stream_calls) == 1
     leaf = backend.opencode_go._leaves[GO_MODEL]
     assert leaf.errors == 1 and leaf.inflight == 0
     assert leaf.last_error == message
-    if not stream:
-        # Business requests inherit the configured client timeout.
-        assert fake.post_timeout_supplied == [False]
     await client.aclose()
     await backend.close()
 
@@ -1161,3 +1163,243 @@ def test_go_catalog_contains_only_reviewed_chat_completions_models() -> None:
     assert "grok-4.7" not in OPENCODE_GO_MODEL_CATALOG
     assert not hasattr(opencode_go, "OPENCODE_GO_MODELS")
     assert not hasattr(opencode_go, "OPENCODE_GO_UPSTREAM_MODELS")
+
+
+@pytest.mark.asyncio
+async def test_chat_non_stream_read_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: TimeoutClient({}),
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 504
+    error = response.json()["error"]
+    assert error["code"] == "upstream_timeout"
+    assert error["type"] == "timeout_error"
+    assert "upstream read timeout after 300s" in error["message"]
+    assert "ReadTimeout('')" not in response.text
+    assert "go-secret" not in response.text
+    assert "go-secret" not in json.dumps(backend.opencode_go.snapshot())
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.inflight == 0 and leaf.errors == 1
+    assert leaf.last_error == (
+        "upstream read timeout after 300s (waiting for response headers)"
+    )
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_connect_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("go-secret must not escape")
+
+    backend, client, _ = await make_app(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(
+        backend.opencode_go, "_get_client", lambda: TimeoutClient({}),
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 504
+    error = response.json()["error"]
+    assert error["code"] == "upstream_timeout"
+    assert "waiting for response headers" in error["message"]
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.inflight == 0 and leaf.errors == 1
+    assert "ReadTimeout" not in (leaf.last_error or "")
+    assert "go-secret" not in response.text
+    assert "go-secret" not in json.dumps(backend.opencode_go.snapshot())
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_aggregates_tool_calls(tmp_path, monkeypatch) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"id":"go-tools","created":1,"model":"deepseek-v4.1-flash",'
+        b'"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":'
+        b'[{"index":0,"id":"call_1","type":"function","function":'
+        b'{"name":"lookup","arguments":"{\\"city\\":"}}]}}]}\n\n',
+        b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+        b'"function":{"arguments":"\\"Paris\\"}"}}]},'
+        b'"finish_reason":"tool_calls"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "weather"}],
+    })
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
+    call = choice["message"]["tool_calls"][0]
+    assert call["id"] == "call_1"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_slow_chunked_completion_has_no_total_deadline(
+    tmp_path, monkeypatch,
+) -> None:
+    class SlowStream(FakeStreamResponse):
+        async def aiter_bytes(self):
+            for index in range(4):
+                yield (
+                    f'data: {{"choices":[{{"index":0,"delta":'
+                    f'{{"content":"part-{index}"}}}}]}}\n\n'.encode()
+                )
+            yield b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: SlowStream(200)},
+    )
+    clock = [0.0]
+    monkeypatch.setattr(opencode_go.time, "perf_counter", lambda: clock[0])
+
+    async def advance_clock():
+        await asyncio.sleep(0)
+        for _ in range(5):
+            clock[0] += 100.0
+            await asyncio.sleep(0)
+
+    advance = asyncio.create_task(advance_clock())
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "long answer"}],
+    })
+    await advance
+    assert clock[0] > 300.0
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == (
+        "part-0part-1part-2part-3"
+    )
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events", [
+    (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',),
+    (b'data: {"error":{"message":"go-secret must not escape"}}\n\n',),
+    (b'data: {not-json}\n\n',),
+])
+async def test_non_stream_rejects_incomplete_or_invalid_upstream(
+    tmp_path, monkeypatch, events,
+) -> None:
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: FakeStreamResponse(200, events)},
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] in {
+        "upstream_protocol_error", "upstream_stream_error",
+    }
+    assert "partial" not in response.text
+    assert "go-secret" not in response.text
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.errors == 1 and leaf.inflight == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_malformed_usage_is_not_counted_as_success(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":"bad",'
+        b'"completion_tokens":1}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 500
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.errors == 1 and leaf.inflight == 0
+    assert leaf.prompt == 0 and leaf.completion == 0 and leaf.cached == 0
+    assert leaf.ttft_samples == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_non_object_usage_is_rejected(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b'data: {"choices":[],"usage":"bad"}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_protocol_error"
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.errors == 1 and leaf.inflight == 0
+    assert leaf.prompt == 0 and leaf.completion == 0 and leaf.cached == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_error_body_read_timeout_returns_504(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutBody(FakeStreamResponse):
+        async def aread(self) -> bytes:
+            raise httpx.ReadTimeout("go-secret must not escape")
+
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: TimeoutBody(500)},
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": GO_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 504
+    assert response.json()["error"]["code"] == "upstream_timeout"
+    assert "reading error response" in response.text
+    assert "go-secret must not escape" not in response.text
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.errors == 1 and leaf.inflight == 0
+    await client.aclose()
+    await backend.close()
