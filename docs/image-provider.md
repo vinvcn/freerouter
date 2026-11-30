@@ -173,9 +173,16 @@ The waiting queue is bounded at 16 in both single- and dual-worker modes, and
 the request deadline includes waiting time. A distributed client timeout returns
 504 without pretending that the worker stopped: its lock and running/active
 metrics remain until the forwarded request actually finishes. `client_timeouts_total`
-records this separately from the worker's final success/error outcome. Cancelling
-a caller does not record a success or service failure; an already-forwarded
-worker still records its eventual real outcome.
+records this separately from the worker's final success/error outcome. An HTTP
+disconnect cancels the caller and releases a queued slot; an already-forwarded
+worker still records its eventual real outcome. Caller cancellation does not
+record a success or service failure.
+
+A worker connection failure (`httpx.ConnectError`) releases that worker's lock
+and retries once on an untried healthy worker. The request is settled only once.
+Ambiguous response failures such as `httpx.ReadError` are not retried, to avoid
+duplicate generation. The watchdog marks failed workers and returns them to the
+candidate set after a successful state poll.
 
 `active_requests` is running plus waiting work. Use `running_requests` and
 `waiting_requests` to distinguish execution from the queue. `queued_total` is a
@@ -248,5 +255,5 @@ python3 -m pytest -q
 ruff check .
 ```
 
-Final full-suite result: **510 passed**; Ruff passed. Generated images and
+Final full-suite result: **551 passed**; Ruff passed. Generated images and
 runtime acceptance artifacts are intentionally excluded from this repository.

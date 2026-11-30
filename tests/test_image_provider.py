@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import struct
 import threading
@@ -103,6 +104,42 @@ def provider(tmp_path):
 
     service.adopt = no_adopt
     return service
+
+
+def start_asgi_request(app, payload: bytes, disconnect: asyncio.Event):
+    body_sent = False
+    messages = []
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/images/generations",
+        "raw_path": b"/v1/images/generations",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer secret"),
+            (b"host", b"test"),
+        ],
+        "client": ("test", 123),
+        "server": ("test", 80),
+    }
+    return asyncio.create_task(app(scope, receive, send)), messages
 
 
 def test_restart_restores_metrics_without_state_file(tmp_path):
@@ -633,6 +670,261 @@ def test_cancelling_admitted_local_before_operation_runs_is_neutral(
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+async def test_http_disconnect_cancels_running_local_request(tmp_path):
+    service = provider(tmp_path)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    disconnect = asyncio.Event()
+    body_sent = False
+
+    async def block(job, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    service.browser.run = block
+    app = create_image_app(service, chrome_profile="owned-chrome")
+    payload = json.dumps({
+        "model": IMAGE_MODELS[0].public_id,
+        "prompt": "disconnect acceptance",
+    }).encode()
+    messages = []
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/images/generations",
+        "raw_path": b"/v1/images/generations",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", b"Bearer secret"),
+            (b"host", b"test"),
+        ],
+        "client": ("test", 123),
+        "server": ("test", 80),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    disconnect.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+    assert cancelled.is_set()
+    metrics = service.metrics.snapshot()
+    assert metrics["active_requests"] == 0
+    assert metrics["running_requests"] == 0
+    assert metrics["errors_total"] == 0
+    assert not any(
+        message["type"] == "http.response.start" for message in messages
+    )
+
+
+def test_http_disconnect_releases_queued_distributed_slot(tmp_path):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return httpx.Response(200, json={"images": [{"id": "test-image"}]})
+
+    async def scenario():
+        client = Client()
+        service.configure_workers([("http://worker-1", client)])
+        active = asyncio.create_task(service.generate(
+            {"model": IMAGE_MODELS[0].public_id, "prompt": "active"},
+            editing=False,
+        ))
+        await asyncio.wait_for(client.started.wait(), timeout=1)
+        app = create_image_app(service, chrome_profile="owned-chrome")
+        disconnect = asyncio.Event()
+        payload = json.dumps({
+            "model": IMAGE_MODELS[0].public_id,
+            "prompt": "queued disconnect",
+        }).encode()
+        request, messages = start_asgi_request(app, payload, disconnect)
+        for _ in range(100):
+            if service.metrics.waiting:
+                break
+            await asyncio.sleep(0.01)
+        assert service.metrics.waiting == 1
+        disconnect.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=1)
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 1
+        assert metrics["running_requests"] == 1
+        assert metrics["waiting_requests"] == 0
+        assert metrics["errors_total"] == 0
+        assert client.calls == 1
+        assert not any(
+            message["type"] == "http.response.start" for message in messages
+        )
+        client.release.set()
+        await asyncio.wait_for(active, timeout=1)
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 0
+        assert metrics["successes_total"] == 1
+        assert metrics["errors_total"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_http_disconnect_keeps_forwarded_worker_settling(tmp_path):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return httpx.Response(200, json={"images": [{"id": "test-image"}]})
+
+    async def scenario():
+        client = Client()
+        service.configure_workers([("http://worker-1", client)])
+        app = create_image_app(service, chrome_profile="owned-chrome")
+        disconnect = asyncio.Event()
+        payload = json.dumps({
+            "model": IMAGE_MODELS[0].public_id,
+            "prompt": "forwarded disconnect",
+        }).encode()
+        request, messages = start_asgi_request(app, payload, disconnect)
+        await asyncio.wait_for(client.started.wait(), timeout=1)
+        disconnect.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=1)
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 1
+        assert metrics["running_requests"] == 1
+        assert metrics["errors_total"] == 0
+        assert client.calls == 1
+        assert not any(
+            message["type"] == "http.response.start" for message in messages
+        )
+        client.release.set()
+        for _ in range(100):
+            metrics = service.metrics.snapshot()
+            if metrics["active_requests"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+        assert metrics["successes_total"] == 1
+        assert metrics["errors_total"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_http_disconnect_observes_late_worker_failure(tmp_path, caplog):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def post(self, url, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            raise httpx.ReadError("response interrupted")
+
+    async def scenario():
+        client = Client()
+        service.configure_workers([("http://worker-1", client)])
+        app = create_image_app(service, chrome_profile="owned-chrome")
+        disconnect = asyncio.Event()
+        payload = json.dumps({
+            "model": IMAGE_MODELS[0].public_id,
+            "prompt": "late worker failure",
+        }).encode()
+        request, _ = start_asgi_request(app, payload, disconnect)
+        await asyncio.wait_for(client.started.wait(), timeout=1)
+        disconnect.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=1)
+        client.release.set()
+        for _ in range(100):
+            metrics = service.metrics.snapshot()
+            if metrics["active_requests"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert metrics["active_requests"] == 0
+        assert metrics["errors_total"] == 1
+        assert metrics["successes_total"] == 0
+        await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert "Task exception was never retrieved" not in caplog.text
+
+
+def test_cancellation_observes_wrapper_task_failure(tmp_path, monkeypatch, caplog):
+    from nim_openai.errors import OpenAIError
+
+    service = provider(tmp_path)
+    failed = asyncio.Event()
+
+    async def fail(job, **kwargs):
+        failed.set()
+        raise OpenAIError("operation failed", status_code=503, code="worker_error")
+
+    service.browser.run = fail
+
+    async def scenario():
+        async def cancel_after_operation_finishes(fs, **kwargs):
+            await failed.wait()
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(asyncio, "wait", cancel_after_operation_finishes)
+        with pytest.raises(asyncio.CancelledError):
+            await service.generate(
+                {"model": IMAGE_MODELS[0].public_id, "prompt": "cancel race"},
+                editing=False,
+            )
+        metrics = service.metrics.snapshot()
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+        assert metrics["errors_total"] == 0
+        await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert "Task exception was never retrieved" not in caplog.text
+
+
 def test_cancelling_running_local_request_is_neutral(tmp_path):
     service = provider(tmp_path)
 
@@ -835,6 +1127,133 @@ def test_local_queue_limit_and_timeout_cover_waiting_time(tmp_path):
         assert metrics["waiting_requests"] == 0
         assert metrics["requests_total"] == 2
         assert metrics["errors_total"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_distributed_connect_failure_fails_over_to_healthy_worker(tmp_path):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self, *, fail=False):
+            self.fail = fail
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(200, json={"images": [{"id": "test-image"}]})
+
+    async def scenario():
+        failed = Client(fail=True)
+        healthy = Client()
+        service.configure_workers([
+            ("http://worker-1", failed),
+            ("http://worker-2", healthy),
+        ])
+        result = await service.generate(
+            {"model": IMAGE_MODELS[0].public_id, "prompt": "failover fox"},
+            editing=False,
+        )
+        assert result["images"] == [{"id": "test-image"}]
+        assert failed.calls == 1
+        assert healthy.calls == 1
+        assert all(not worker.lock.locked() for worker in service.workers)
+        metrics = service.metrics.snapshot()
+        assert metrics["requests_total"] == 1
+        assert metrics["successes_total"] == 1
+        assert metrics["errors_total"] == 0
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+        assert service.state()["workers"][0]["error"] == "ConnectError"
+
+        await service.generate(
+            {"model": IMAGE_MODELS[0].public_id, "prompt": "failover rabbit"},
+            editing=False,
+        )
+        assert failed.calls == 1
+        assert healthy.calls == 2
+        metrics = service.metrics.snapshot()
+        assert metrics["requests_total"] == 2
+        assert metrics["successes_total"] == 2
+        assert metrics["errors_total"] == 0
+        assert metrics["active_requests"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_distributed_connect_failure_exhausts_workers_once(tmp_path):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            raise httpx.ConnectError("connection refused")
+
+    async def scenario():
+        clients = [Client(), Client()]
+        service.configure_workers([
+            ("http://worker-1", clients[0]),
+            ("http://worker-2", clients[1]),
+        ])
+        with pytest.raises(Exception) as caught:
+            await service.generate(
+                {"model": IMAGE_MODELS[0].public_id, "prompt": "failover exhausted"},
+                editing=False,
+            )
+        assert caught.value.code == "worker_unavailable"
+        assert [client.calls for client in clients] == [1, 1]
+        assert all(not worker.lock.locked() for worker in service.workers)
+        metrics = service.metrics.snapshot()
+        assert metrics["requests_total"] == 1
+        assert metrics["successes_total"] == 0
+        assert metrics["errors_total"] == 1
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_distributed_read_failure_does_not_retry_ambiguous_request(tmp_path):
+    service = provider(tmp_path)
+
+    class Client:
+        def __init__(self, *, fail=False):
+            self.fail = fail
+            self.calls = 0
+
+        async def post(self, url, **kwargs):
+            self.calls += 1
+            if self.fail:
+                raise httpx.ReadError("response interrupted")
+            return httpx.Response(200, json={"images": [{"id": "test-image"}]})
+
+    async def scenario():
+        failed = Client(fail=True)
+        healthy = Client()
+        service.configure_workers([
+            ("http://worker-1", failed),
+            ("http://worker-2", healthy),
+        ])
+        with pytest.raises(Exception) as caught:
+            await service.generate(
+                {"model": IMAGE_MODELS[0].public_id, "prompt": "ambiguous read"},
+                editing=False,
+            )
+        assert caught.value.code == "worker_unavailable"
+        assert failed.calls == 1
+        assert healthy.calls == 0
+        assert all(not worker.lock.locked() for worker in service.workers)
+        metrics = service.metrics.snapshot()
+        assert metrics["requests_total"] == 1
+        assert metrics["successes_total"] == 0
+        assert metrics["errors_total"] == 1
+        assert metrics["active_requests"] == 0
+        assert metrics["running_requests"] == 0
 
     asyncio.run(scenario())
 

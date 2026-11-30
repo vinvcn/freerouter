@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .errors import OpenAIError, UpstreamProtocolError
 from .image_api import ImageStore, decode_artifacts, validate_job
 from .image_browser import ImageBrowser, adopt_pages
@@ -188,7 +190,7 @@ class ImageProvider:
         self._dashboard_sessions: dict[str, float] = {}
         self.workers: list[ImageWorker] = []
         self._worker_http: Any = None
-        self._worker_tasks: set[asyncio.Task[None]] = set()
+        self._worker_tasks: set[asyncio.Task[dict[str, Any]]] = set()
         self._worker_pages: dict[str, list[dict[str, Any]]] = {}
         self._worker_errors: dict[str, str] = {}
         self._configure_workers(cfg.worker_urls)
@@ -389,6 +391,16 @@ class ImageProvider:
         if self._worker_http is not None:
             await self._worker_http.aclose()
             self._worker_http = None
+
+    def _worker_done(self, task: asyncio.Task[dict[str, Any]]) -> None:
+        self._worker_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    @staticmethod
+    def _operation_done(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
 
     async def _worker_watchdog(self) -> None:
         while True:
@@ -641,6 +653,7 @@ class ImageProvider:
             else self._generate_local(job, state)
         )
         operation_task = asyncio.create_task(operation)
+        operation_task.add_done_callback(self._operation_done)
         try:
             done, _ = await asyncio.wait(
                 {operation_task}, timeout=self.cfg.request_timeout_s
@@ -705,6 +718,12 @@ class ImageProvider:
         started: float,
     ) -> dict[str, Any]:
         worker = await self._acquire_worker()
+        if worker is None:
+            raise OpenAIError(
+                "image workers are unavailable",
+                status_code=503,
+                code="worker_unavailable",
+            )
         try:
             if state["was_queued"]:
                 self.metrics.start_running()
@@ -714,7 +733,7 @@ class ImageProvider:
                 self._worker_generate(worker, path, body, started, state)
             )
             self._worker_tasks.add(task)
-            task.add_done_callback(self._worker_tasks.discard)
+            task.add_done_callback(self._worker_done)
             state["forwarded"] = True
         except BaseException:
             if not state["forwarded"]:
@@ -727,34 +746,52 @@ class ImageProvider:
         state: dict[str, Any],
     ) -> dict[str, Any]:
         error: str | None = None
+        attempted: set[str] = set()
+        current: ImageWorker | None = worker
         try:
-            try:
-                response = await worker.client.post(
-                    worker.base_url + path,
-                    json=body,
-                    headers={"Authorization": f"Bearer {self.cfg.local_api_key}"},
-                )
-            except Exception as exc:
-                raise OpenAIError(
-                    f"image worker is unavailable: {type(exc).__name__}",
-                    status_code=503,
-                    code="worker_unavailable",
-                ) from exc
-            result = response.json()
-            if not isinstance(result, dict):
-                raise UpstreamProtocolError("image worker returned a non-object response")
-            if response.status_code != 200:
-                remote = result.get("error") or {}
-                if not isinstance(remote, dict):
-                    raise UpstreamProtocolError("image worker returned an invalid error")
-                raise OpenAIError(
-                    remote.get("message") or "image worker request failed",
-                    status_code=response.status_code,
-                    code=remote.get("code") or "worker_error",
-                )
-            if not isinstance(result.get("images"), list) or not result["images"]:
-                raise UpstreamProtocolError("image worker returned no image")
-            return result
+            while True:
+                assert current is not None
+                attempted.add(current.id)
+                try:
+                    response = await current.client.post(
+                        current.base_url + path,
+                        json=body,
+                        headers={"Authorization": f"Bearer {self.cfg.local_api_key}"},
+                    )
+                except httpx.ConnectError as exc:
+                    self._worker_errors[current.id] = type(exc).__name__
+                    current.lock.release()
+                    current = None
+                    replacement = await self._acquire_worker(exclude=attempted)
+                    if replacement is None:
+                        raise OpenAIError(
+                            f"image worker is unavailable: {type(exc).__name__}",
+                            status_code=503,
+                            code="worker_unavailable",
+                        ) from exc
+                    current = replacement
+                    continue
+                except Exception as exc:
+                    raise OpenAIError(
+                        f"image worker is unavailable: {type(exc).__name__}",
+                        status_code=503,
+                        code="worker_unavailable",
+                    ) from exc
+                result = response.json()
+                if not isinstance(result, dict):
+                    raise UpstreamProtocolError("image worker returned a non-object response")
+                if response.status_code != 200:
+                    remote = result.get("error") or {}
+                    if not isinstance(remote, dict):
+                        raise UpstreamProtocolError("image worker returned an invalid error")
+                    raise OpenAIError(
+                        remote.get("message") or "image worker request failed",
+                        status_code=response.status_code,
+                        code=remote.get("code") or "worker_error",
+                    )
+                if not isinstance(result.get("images"), list) or not result["images"]:
+                    raise UpstreamProtocolError("image worker returned no image")
+                return result
         except (OpenAIError, UpstreamProtocolError) as exc:
             error = str(exc)
             raise
@@ -768,7 +805,8 @@ class ImageProvider:
             error = f"unexpected worker error: {type(exc).__name__}"
             raise
         finally:
-            worker.lock.release()
+            if current is not None:
+                current.lock.release()
             self.metrics.finish(
                 str(body.get("model") or "unknown"),
                 time.monotonic() - started,
@@ -777,11 +815,26 @@ class ImageProvider:
             state["settled"] = True
             self._save_metrics()
 
-    async def _acquire_worker(self) -> ImageWorker:
+    async def _acquire_worker(
+        self, *, exclude: set[str] | None = None
+    ) -> ImageWorker | None:
+        excluded = exclude or set()
         while True:
-            for worker in self.workers:
+            candidates = [
+                worker
+                for worker in self.workers
+                if worker.id not in excluded and worker.id not in self._worker_errors
+            ]
+            if not candidates:
+                return None
+            for worker in candidates:
+                if worker.id in self._worker_errors:
+                    continue
                 if not worker.lock.locked():
                     await worker.lock.acquire()
+                    if worker.id in self._worker_errors:
+                        worker.lock.release()
+                        break
                     return worker
             await asyncio.sleep(0.02)
 
