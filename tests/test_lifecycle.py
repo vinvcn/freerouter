@@ -267,6 +267,66 @@ def test_four_nodes_required_before_first_online(tmp_path) -> None:
     assert manager._derive_phase(KIMI) == "ready"
 
 
+def test_one_recovered_node_clears_total_outage(tmp_path) -> None:
+    """A single ready node must serve traffic after every node was down."""
+    config = make_config(tmp_path)
+    manager = LifecycleManager(config, runtime=FakeRuntime(config))
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        state["desired"] = True
+        state["ever_ready"] = True
+        for node in config.nodes:
+            state["nodes"][node.id]["phase"] = "ready"
+    assert manager._derive_phase(KIMI) == "ready"
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        for node in config.nodes:
+            state["nodes"][node.id]["phase"] = "retry_wait"
+    assert manager._derive_phase(KIMI) == "unavailable"
+    # One node recovers; the others stay down (or may never come back).
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        state["nodes"]["thailand01"]["phase"] = "ready"
+    assert manager._derive_phase(KIMI) == "degraded"
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        state["nodes"]["thailand01"]["phase"] = "retry_wait"
+    assert manager._derive_phase(KIMI) == "unavailable"
+
+
+def test_health_miss_needs_two_consecutive_failures(tmp_path) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    manager = LifecycleManager(config, runtime=runtime)
+    spec = manager.models[KIMI]
+    node = manager.nodes["ph01"]
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        state["desired"] = True
+        state["ever_ready"] = True
+        state["nodes"]["ph01"]["phase"] = "ready"
+    runtime.wrappers.discard("kimi-k3.1-pro-ph01")
+    manager._check_ready_node(KIMI, spec, node)
+    # A single slow health call keeps the node in rotation.
+    assert manager._node_state(KIMI, "ph01")["phase"] == "ready"
+    assert manager._health_misses[(KIMI, "ph01")] == 1
+    # A healthy poll clears the streak.
+    runtime.wrappers.add("kimi-k3.1-pro-ph01")
+    manager._check_ready_node(KIMI, spec, node)
+    assert manager._node_state(KIMI, "ph01")["phase"] == "ready"
+    assert (KIMI, "ph01") not in manager._health_misses
+    # Two consecutive misses demote it.
+    runtime.wrappers.discard("kimi-k3.1-pro-ph01")
+    manager._check_ready_node(KIMI, spec, node)
+    manager._check_ready_node(KIMI, spec, node)
+    assert manager._node_state(KIMI, "ph01")["phase"] == "retry_wait"
+    # Recovery starts from a clean streak.
+    runtime.wrappers.add("kimi-k3.1-pro-ph01")
+    manager._repair_node(KIMI, spec, node)
+    assert manager._node_state(KIMI, "ph01")["phase"] == "ready"
+    assert (KIMI, "ph01") not in manager._health_misses
+
+
 def test_node_failure_degrades_and_recovers(tmp_path, monkeypatch) -> None:
     config = make_config(tmp_path)
     runtime = FakeRuntime(config)
