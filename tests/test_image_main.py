@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import stat
 from argparse import Namespace
 from pathlib import Path
 
@@ -61,6 +62,8 @@ def test_systemd_workers_do_not_share_desired_state_or_metrics(tmp_path: Path) -
             state_dir=state_dir / "worker-1",
         )
     )
+    assert stat.S_IMODE((state_dir / "frontend").stat().st_mode) == 0o700
+    assert stat.S_IMODE((state_dir / "worker-1").stat().st_mode) == 0o700
     assert frontend._state_path.parent != worker._state_path.parent
     assert frontend._metrics_path.parent != worker._metrics_path.parent
     assert worker._state_dir / "Hongkong-02-worker-1-pages.json" != (

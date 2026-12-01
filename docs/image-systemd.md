@@ -24,11 +24,11 @@ There are eight units, not eight independent production entry points:
 
 | Unit | Purpose | Direct lifecycle dependencies |
 | --- | --- | --- |
-| `nim-image-xvfb.service` | Private display `:13` and Xauthority | `PartOf` frontend |
-| `nim-image-mihomo@{1,2}.service` | Per-worker Hongkong 2 egress | `PartOf` frontend |
-| `nim-image-chrome@{1,2}.service` | Per-worker persistent Chrome and two FLUX contexts | `PartOf` frontend; `BindsTo` Xvfb and same-index mihomo |
+| `nim-image-xvfb.service` | Private display `:13` and Xauthority | `PartOf` frontend; start-post starts both Chromes |
+| `nim-image-mihomo@{1,2}.service` | Per-worker Hongkong 2 egress | `PartOf` frontend; start-post starts same-index Chrome |
+| `nim-image-chrome@{1,2}.service` | Per-worker persistent Chrome and two FLUX contexts | `PartOf` frontend; `BindsTo` Xvfb and same-index mihomo; start-post starts same-index worker |
 | `nim-image-worker@{1,2}.service` | Single-task browser API | `PartOf` frontend; `BindsTo` same-index Chrome |
-| `nim-image-frontend.service` | Bounded queue and two-worker dispatch | `Wants` and `Upholds` both workers; `After` both |
+| `nim-image-frontend.service` | Bounded queue and two-worker dispatch | `Wants` both workers; `After` both |
 
 Intended behavior, **to be proved by rehearsal rather than inferred from unit
 text**:
@@ -36,16 +36,22 @@ text**:
 - Stopping the frontend propagates a stop to all seven children, including
   Xvfb. Restarting it also propagates to all children; `Wants` alone must not
   be mistaken for restart propagation.
-- A mihomo or display loss stops the bound Chrome; Chrome loss stops its bound
-  worker. The proxy is mandatory, so this chain must not silently fall back to
-  a direct network connection.
+- A mihomo or display loss stops the bound Chrome through `BindsTo`;
+  Chrome loss stops its bound worker. The proxy is mandatory, so this chain
+  must not silently fall back to a direct network connection.
 - A worker failure does not bind or stop the frontend or the other worker. The
   existing frontend watchdog can exclude the failed worker; connection failure
   failover semantics remain as documented in `image-provider.md`.
-- `Upholds` on the active frontend is the convergence mechanism for a worker
-  stopped by its dependency chain. Its reverse dependency starts the worker
-  and transitively starts Chrome, egress, and Xvfb. Verify this actual
-  transaction, including preparation and page adoption, in rehearsal.
+- Recovery follows the forward start chain after the owning process is ready:
+  Xvfb `ExecStartPost` starts both Chromes; mihomo `ExecStartPost` starts its
+  Chrome; Chrome `ExecStartPost` prepares the
+  pages and then starts its worker. `Restart=on-failure` recovers an exited
+  mihomo or Chrome. This avoids the destructive transaction seen when
+  `Upholds` tried to start a worker while its bound mihomo still had a stop
+  job queued. `BindsTo` handles dependency loss; `Upholds` is not used.
+  Mihomo's clean SIGTERM is intentionally not restarted: `BindsTo` stops its
+  dependent branch. Rehearsal must verify both directions of every
+  failure/recovery transaction.
 - All services use `KillMode=control-group`, `TimeoutStopSec=30`, and
   `SendSIGKILL=yes`. Chrome deliberately has no asynchronous CDP `ExecStop`:
   systemd synchronously terminates the whole owned cgroup and escalates after
@@ -143,7 +149,11 @@ normally every five seconds. The resource endpoint is a passive, low-frequency
 process-tree sample. A successful probe is therefore a **cached topology and
 resource check**, not a live composer/CDP/egress transaction. Do not replace it
 with `/health`: that would violate the passive boundary. Functional readiness
-and real Hongkong egress require separately authorized rehearsal evidence.
+and real Hongkong egress require separately authorized rehearsal evidence. A
+stopped mihomo does not appear in the frontend or worker process-resource
+scope; cached page/worker state can therefore remain green after a clean proxy
+exit. Alerting must also inspect candidate unit state and owned listener/socket
+health. Do not present the passive probe as an egress-liveness check.
 
 Recommended host alert rules, **not installed by this change**:
 
@@ -202,7 +212,45 @@ remain outside Git. Images, screenshots, and acceptance reports must not be
 added to a PR. Store authorized rehearsal evidence in ignored local storage
 with access restricted to the operator.
 
-## Authorized rehearsal plan — not executed here
+## Isolated rehearsal result — 2026-12-01
+
+A zero-generation rehearsal was authorized and completed in this worktree using
+`21240–21269`, display `:13`, and the independent
+`.tmp/systemd-rehearsal/runtime`. Candidate unit files were installed only for
+the rehearsal and were removed afterward. Evidence is retained locally under
+`.tmp/systemd-rehearsal/evidence/`; it is not part of the PR.
+
+Passed current-candidate checks:
+
+- eight units started; two workers owned two distinct FLUX pages each;
+- repeated passive probes kept 4/4 pages frozen with zero active requests;
+- root restart replaced all seven children, and root stop left no owned
+  process, cgroup, listener, X socket, or lock;
+- mihomo stop/recovery and SIGKILL rebuilt only the affected worker branch;
+  frontend and peer-worker PIDs remained unchanged;
+- Chrome and worker SIGKILL recovered their own branches without restarting
+  the peer, proxy, or frontend;
+- Xvfb SIGKILL cleaned its refused socket/dead-PID lock, restarted the display,
+  and recovered both workers; frontend stayed active;
+- both loopback proxies completed a non-generating HTTPS public-egress check;
+- final rollback stopped and removed all candidate units, preserved runtime
+  evidence, and left the original `8010`/`21480`/`21481` PIDs unchanged;
+- generated image count remained **0** throughout.
+
+The rehearsal initially falsified two designs. `Upholds` attempted a destructive
+worker start while its bound mihomo had a stop job queued; replacing it with
+`Requires` alone did not fail closed when a proxy disappeared. The final graph
+uses `BindsTo` for dependency loss and forward `ExecStartPost` start chains for
+recovery. Xvfb stale-file cleanup and its forward Chrome start were also added
+only after the real failure exposed them. The final passing result does not
+erase these earlier failed iterations.
+
+Observed complete zero-generation samples ranged from **1012.66 to 1643.60 MiB
+PSS**, **873.50 to 1469.87 MiB USS**, and **4497.20 to 5484.91 MiB RSS**, with
+**36–39 processes**. These are isolated rehearsal samples, not production-load
+limits or a capacity approval.
+
+## Authorized rehearsal plan — completed as described above
 
 This is a checklist for a later, explicitly authorized **zero-generation**
 run, confined to `21240–21269`, display `:13`, and the independent runtime.
@@ -223,8 +271,8 @@ is allowed.
    process, cgroup, listener, X socket, or lock. Inspect actual cgroup and
    process identities, not merely `ActiveState`.
 4. Fail one worker's mihomo. Prove that its Chrome/worker stop without direct
-   egress, the peer continues its unchanged lifecycle, and restoration via
-   `Upholds` recreates and readopts only the affected branch. Repeat for a
+   egress, the peer continues its unchanged lifecycle, and the forward start
+   chain recreates and readopts only the affected branch. Repeat for a
    Chrome crash and worker exit. Record frontend error-to-recovery timing and
    never issue a generation request.
 5. Verify idle pages remain frozen during all probe/monitor polls. Capture

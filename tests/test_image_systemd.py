@@ -208,6 +208,11 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
             capture_output=True,
             text=True,
         )
+    xvfb = contents["nim-image-xvfb.service"]
+    assert (
+        "start --no-block nim-image-chrome@1.service nim-image-chrome@2.service"
+        in xvfb
+    )
     frontend = contents["nim-image-frontend.service"]
     assert "--port 21240" in frontend
     assert "http://127.0.0.1:21244" in frontend
@@ -216,20 +221,25 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
     assert "--state-dir" in frontend
     assert "--require-idle" not in frontend
     assert "--require-frozen" not in frontend
-    assert "Upholds=nim-image-worker@1.service nim-image-worker@2.service" in frontend
+    assert "Upholds=" not in frontend
     assert "BindsTo=" not in frontend
     for index in (1, 2):
         chrome = contents[f"nim-image-chrome@{index}.service"]
         assert "BindsTo=nim-image-xvfb.service nim-image-mihomo" in chrome
+        assert "Requires=" not in chrome
         assert "ExecStop=" not in chrome
         assert "prepare-chrome" in chrome
+        assert f"start --no-block nim-image-worker@{index}.service" in chrome
         assert "--runtime-dir" in chrome
         assert "Environment=DISPLAY=:13" in chrome
         worker = contents[f"nim-image-worker@{index}.service"]
         assert f"BindsTo=nim-image-chrome@{index}.service" in worker
+        assert "Requires=" not in worker
         assert f"--state-dir {runtime}/state/worker-{index}" in worker
         proxy = contents[f"nim-image-mihomo@{index}.service"]
         assert "check-private-file" in proxy
+        assert "SuccessExitStatus=" not in proxy
+        assert f"start --no-block nim-image-chrome@{index}.service" in proxy
     assert stat.S_IMODE((runtime / "image-api-key").stat().st_mode) == 0o600
     assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
     for index in (1, 2):

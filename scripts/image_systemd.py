@@ -57,11 +57,11 @@ After=basic.target
 Environment=NIM_XVFB_DIR={runtime}/xvfb
 ExecStartPre={root}/scripts/xvfb-prestart.sh
 ExecStart=/usr/bin/Xvfb {display} -screen 0 1440x1000x24 -nolisten tcp -auth {auth} -noreset
+ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-chrome@1.service nim-image-chrome@2.service
 """,
         "nim-image-frontend.service": f"""[Unit]
 Description=Isolated Images frontend with two browser workers
 Wants=nim-image-worker@1.service nim-image-worker@2.service
-Upholds=nim-image-worker@1.service nim-image-worker@2.service
 After=nim-image-worker@1.service nim-image-worker@2.service
 
 [Service]
@@ -87,6 +87,7 @@ Before=nim-image-chrome@{index}.service
 [Service]
 {common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {egress}/mihomo.yaml
 ExecStart=/usr/bin/verge-mihomo -d {egress} -f {egress}/mihomo.yaml
+ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-chrome@{index}.service
 """
         units[f"nim-image-chrome@{index}.service"] = f"""[Unit]
 Description=Isolated Images Chrome for worker {index}
@@ -101,6 +102,7 @@ Environment=XAUTHORITY={auth}
 ExecStartPre=/usr/bin/install -d -m 0700 {profile}
 ExecStart=/opt/google/chrome/chrome --user-data-dir={profile} --remote-debugging-port={worker['cdp']} --remote-debugging-address=127.0.0.1 --proxy-server=http://127.0.0.1:{worker['proxy']} --no-first-run --no-default-browser-check --disable-sync --disable-background-networking --disable-component-update --disable-default-apps --disable-extensions --password-store=basic --window-size=1440,1000 about:blank
 ExecStartPost={python} {root}/scripts/image_systemd.py prepare-chrome --cdp-port {worker['cdp']} --node-label {worker['node']} --runtime-dir {runtime} --output {runtime}/probe/{worker['id']}-pages.json
+ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-worker@{index}.service
 TimeoutStartSec=180
 """
         units[f"nim-image-worker@{index}.service"] = f"""[Unit]

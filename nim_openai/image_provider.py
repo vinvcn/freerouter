@@ -183,6 +183,8 @@ class ImageProvider:
         self._state_dir = cfg.state_dir or cfg.output_dir.parent
         state_dir = self._state_dir
         state_dir.mkdir(parents=True, exist_ok=True)
+        if cfg.state_dir is not None:
+            state_dir.chmod(0o700)
         self._state_path = state_dir / "provider-state.json"
         self._metrics_path = state_dir / (
             "provider-metrics.json"
