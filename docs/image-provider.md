@@ -20,6 +20,14 @@ The main management UI shows only the two verified FLUX models and creates no
 Qwen diagnostic pages. The provider does not substitute another model or reuse
 the stale FLUX-shaped Qwen spec.
 
+## systemd production-readiness design
+
+The [systemd production-readiness runbook](image-systemd.md) documents the
+render-only eight-unit design, independent key/state/runtime ownership,
+passive monitoring, retention policy, rehearsal gates, and rollback. It does
+not install or start production units. Use the existing isolated launcher below
+unless a separate installation and rehearsal has been explicitly authorized.
+
 ## Run the isolated node
 
 From an Images worktree, assign a port base within that worktree's claimed
@@ -118,8 +126,13 @@ examples use `NIM_IMAGE_API_KEY`; global proxy examples rely on server-side
 authentication and never embed the key in the page.
 
 The default stack generates a local bearer key in `.tmp/image-api-key` (mode
-`0600`). The key is passed to provider processes via the environment and is not
-printed in process arguments or status output.
+`0600`). The legacy launcher passes the key to provider processes via the
+environment; it is not printed in process arguments or status output. Direct
+launches and the systemd design may instead use `--local-api-key-file PATH` or
+`NIM_IMAGE_API_KEY_FILE=PATH`, keeping the key itself out of process arguments
+and unit environment assignments. Empty/unreadable files and simultaneous key
+sources fail closed. The [systemd runbook](image-systemd.md) covers ownership,
+permissions, and independent per-worker state directories.
 
 ```bash
 NIM_IMAGE_API_KEY="$(cat .tmp/image-api-key)"

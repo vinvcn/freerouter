@@ -8,6 +8,7 @@ egress, and a restricted global-dashboard integration. It is not connected to
 the production text router.
 
 - [Image provider usage and capabilities](docs/image-provider.md)
+- [Images systemd production-readiness runbook](docs/image-systemd.md) (render-only design; not deployed)
 
 Start only from an Images worktree after assigning non-conflicting isolated
 ports: `python3 scripts/image_node.py start`. See `docs/image-provider.md`.

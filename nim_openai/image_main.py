@@ -15,6 +15,20 @@ from .image_provider import ImageConfig, ImageProvider
 from .image_server import create_image_app
 
 
+def resolve_local_api_key(args: argparse.Namespace) -> str | None:
+    if args.local_api_key_file is None:
+        return args.local_api_key
+    if args.local_api_key:
+        raise ValueError("choose only one local API key source")
+    try:
+        key = args.local_api_key_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read local API key file: {exc}") from exc
+    if not key:
+        raise ValueError("local API key file is empty")
+    return key
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m nim_openai.image_main")
     parser.add_argument("--host", default="127.0.0.1")
@@ -37,6 +51,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--chrome-profile", default=os.environ.get("NIM_IMAGE_CHROME_PROFILE", "")
     )
     parser.add_argument("--local-api-key", default=os.environ.get("NIM_IMAGE_API_KEY"))
+    parser.add_argument(
+        "--local-api-key-file",
+        type=Path,
+        default=os.environ.get("NIM_IMAGE_API_KEY_FILE"),
+    )
+    parser.add_argument(
+        "--state-dir", type=Path, default=os.environ.get("NIM_IMAGE_STATE_DIR")
+    )
     parser.add_argument("--request-timeout-s", type=float, default=300.0)
     parser.add_argument("--idle-freeze-after-s", type=float, default=120.0)
     parser.add_argument("--node-label", default="Hongkong-02")
@@ -48,6 +70,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    try:
+        args.local_api_key = resolve_local_api_key(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper()),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -73,6 +99,7 @@ def main() -> None:
         idle_freeze_after_s=args.idle_freeze_after_s,
         worker_urls=tuple(args.worker_url),
         inherit_legacy_metrics=args.inherit_legacy_metrics,
+        state_dir=args.state_dir,
     )
     # CDPClient re-resolves the browser UUID from /json/version after restarts.
     provider = ImageProvider(cfg)
