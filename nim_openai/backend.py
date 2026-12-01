@@ -121,7 +121,18 @@ class PlaygroundBackend:
         self.cfg = cfg
         self.broker = broker
         self.upstream = upstream
-        self._semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        self._limit = max(1, cfg.max_concurrency)
+        self._semaphore = asyncio.Semaphore(self._limit)
+        # Explicit slot accounting for /health and /metrics. Reading
+        # ``Semaphore._value`` would couple the wrapper to a private field.
+        self._slots_in_use = 0
+        self._queued = 0
+        # Track semaphore handoffs separately from streams: release() wakes
+        # the next waiter before that coroutine resumes and owns a slot.
+        self._slot_waiters = 0
+        self._queue_waits_total = 0
+        self._queue_wait_samples_total = 0
+        self._queue_wait_ms_total = 0.0
         self._freezer: IdleFreezer | None = None
         if cfg.freeze_idle:
             self._freezer = IdleFreezer(
@@ -131,6 +142,64 @@ class PlaygroundBackend:
                 model=cfg.public_model,
                 keeper_dir=cfg.idle_keeper_dir,
             )
+
+    async def _acquire_slot(self) -> float:
+        """Take one local in-flight slot; return the queue wait in ms.
+
+        A request counts as queued only when every slot was already in use.
+        The counter is incremented before awaiting so a poller sees the wait
+        even while the semaphore has the task suspended.
+        """
+        started = time.perf_counter()
+        # A semaphore wake-up can already reserve the next waiter before the
+        # releasing stream's counter decrement, so use actual waiter state.
+        waiting = self._slot_waiters > 0 or self._semaphore.locked()
+        if waiting:
+            self._queued += 1
+            self._queue_waits_total += 1
+        self._slot_waiters += 1
+        try:
+            await self._semaphore.acquire()
+        except BaseException:
+            if waiting:
+                self._queued = max(0, self._queued - 1)
+                self._queue_wait_ms_total += (
+                    time.perf_counter() - started
+                ) * 1000
+                self._queue_wait_samples_total += 1
+            raise
+        finally:
+            self._slot_waiters = max(0, self._slot_waiters - 1)
+        self._slots_in_use += 1
+        waited_ms = (time.perf_counter() - started) * 1000
+        if waiting:
+            self._queued = max(0, self._queued - 1)
+            self._queue_wait_ms_total += waited_ms
+            self._queue_wait_samples_total += 1
+        return waited_ms
+
+    def _release_slot(self) -> None:
+        """Return one local in-flight slot to the semaphore."""
+        self._slots_in_use = max(0, self._slots_in_use - 1)
+        self._semaphore.release()
+
+    def queue_snapshot(self) -> dict[str, Any]:
+        """Expose local admission state without leaking semaphore internals."""
+        return {
+            "max_concurrency": self._limit,
+            "in_use": self._slots_in_use,
+            "free": max(0, self._limit - self._slots_in_use),
+            "queued": self._queued,
+            "queue_waits_total": self._queue_waits_total,
+            "queue_wait_samples_total": self._queue_wait_samples_total,
+            "queue_wait_ms_avg": (
+                round(
+                    self._queue_wait_ms_total / self._queue_wait_samples_total,
+                    1,
+                )
+                if self._queue_wait_samples_total else 0.0
+            ),
+        }
 
     async def models(self) -> list[dict[str, Any]]:
         return [
@@ -150,6 +219,7 @@ class PlaygroundBackend:
                 "backend": "playground",
                 "model": self.cfg.model,
                 "aliases": list(self.cfg.model_aliases),
+                "queue": self.queue_snapshot(),
             }
         )
         return result
@@ -167,7 +237,7 @@ class PlaygroundBackend:
         payload = build_upstream_payload(req, self.cfg)
         include_usage = wants_usage(req)
 
-        await self._semaphore.acquire()
+        await self._acquire_slot()
         acquired_slot = time.perf_counter()
         stage_timings["queue_ms"] = round(
             (acquired_slot - woke) * 1000, 1
@@ -215,7 +285,7 @@ class PlaygroundBackend:
                         include_usage=include_usage,
                         expose_reasoning=self.cfg.expose_reasoning,
                         model=req.model,
-                        release=self._semaphore.release,
+                        release=self._release_slot,
                         timings={
                             key: value for key, value in stage_timings.items()
                             if isinstance(value, (int, float))
@@ -228,7 +298,7 @@ class PlaygroundBackend:
                 raise last_error
             raise RuntimeError("unreachable")
         except BaseException:
-            self._semaphore.release()
+            self._release_slot()
             raise
         finally:
             if self._freezer is not None and handle is None:

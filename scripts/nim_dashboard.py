@@ -1881,6 +1881,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     }
     for inst in instances:
         m = inst["metrics"] or {}
+        health = inst["health"] or {}
+        # Local admission state published by the wrapper (slots + waiters).
+        queue = health.get("queue") or {}
         model = inst["config"].get("model", DEFAULT_MODEL)
         scope = f"playground|{model}|{inst['name']}"
         pg_scopes.append(scope)
@@ -1898,12 +1901,13 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                     inst["config"].get("freeze_enabled", False)
                 ),
             },
-            "idle_freezer": (inst["health"] or {}).get("idle_freezer"),
+            "idle_freezer": health.get("idle_freezer"),
             "nebula": dict(nebula_state.get((inst["name"], model)) or {
                 "status": "unverified", "reason": "等待首轮只读检测",
             }),
             "windows": m.get("windows") or {},
-            "active_cap": 2,
+            "active_cap": int(queue.get("max_concurrency") or 2),
+            "queue": queue or None,
             "history": inst["history"],
             **payload([scope]),
             "last_error": m.get("last_error"),
@@ -2932,13 +2936,15 @@ function nimCells(m, level, providerLabel = "NIM API") {
 }
 function pgCells(m, level) {
   const who = level === "model" ? "模型" : "提供者";
+  const queued = (DATA.router || {}).queued_now || 0;
   return [
     {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
      points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
-    {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
+    {label: "正在处理 · 实时", value: fmtInt(m.inflight),
+     sub: queued > 0 ? `条请求 · router 全局排队 ${queued}` : "条请求 · 全满时在 router 排队",
      points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
      points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
@@ -3341,7 +3347,9 @@ function renderAggregate(data) {
      ]),
      chartType: "ttftCombo", ttftPoints,
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
-    {label: "正在处理", value: cellHeadline("active", g, providers), sub: providerPath,
+    {label: "正在处理", value: cellHeadline("active", g, providers),
+     sub: providerPath + (((data.router || {}).queued_now || 0) > 0
+       ? ` · router 排队 ${data.router.queued_now}` : ""),
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: cellHeadline("cache", g, providers), sub: "全局按缓存输入量加权",
@@ -3434,11 +3442,18 @@ function nodeIdlePresentation(leaf) {
   }
   return {kind: "unknown", label: "状态未知", title: `无法识别的冻结状态${suffix}`};
 }
+function queueOf(leaf) { return leaf.queue || {}; }
+function queueBadge(leaf) {
+  const queued = queueOf(leaf).queued || 0;
+  return queued > 0 ? ` · 排队 ${queued}` : "";
+}
 function nodeStatusHTML(leaf) {
   const inflight = (leaf.metrics || {}).inflight;
   const idle = nodeIdlePresentation(leaf);
+  const cap = leaf.active_cap || 2;
+  const load = (inflight || 0) >= cap ? "已满" : "可接收";
   return `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
-    <span class="sub">${(inflight || 0) >= (leaf.active_cap || 2) ? "已满" : "可接收"} ·
+    <span class="sub">${load}${queueBadge(leaf)} ·
     <span class="idle-state ${idle.kind}" title="${esc(idle.title)}">${esc(idle.label)}</span></span>`;
 }
 const NEBULA_LABELS = {
@@ -3499,7 +3514,7 @@ function updateRowCells(tr, leaf, isNode) {
     errText = st.last_error || "";
   }
   const values = [nameCell, statusCell,
-    `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}`,
+    `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}` : " 条"}`,
     fmt(live.tps_window), fmt(live.tps_window), fmtTtftMs(live.ttft_ms)];
   const metrics = rowMetricsHTML(live);
   values.push(metrics.requests, metrics.errors, metrics.tokens, null, errText || "–");
@@ -3542,7 +3557,7 @@ function rowCellsHTML(leaf, isNode) {
   const t = live.tokens_window || {input: 0, output: 0};
   return `<td>${nameCell}</td>
     <td>${statusCell}</td>
-    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条` : " 条"}</td>
+    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}` : " 条"}</td>
     <td class="tps">${fmt(live.tps_window)}</td>
     <td class="probe-tps">${fmt(live.tps_window)}</td>
     <td class="probe-ttft">${fmtTtftMs(live.ttft_ms)}</td>
@@ -4046,6 +4061,7 @@ async function tick() {
   const w = m.windows || {};
   const h = inst.health || {};
   const pg = h.page || {};
+  const q = h.queue || {};
   document.title = NAME + " · NIM instance detail";
   document.getElementById("title").textContent = NAME;
   const age = inst.age_s == null ? "" : " · polled " + fmt(inst.age_s, 0) + "s ago";
@@ -4066,6 +4082,8 @@ async function tick() {
   document.getElementById("cards").innerHTML =
     cardHTML(inst.up ? "blue" : "", "Status", inst.up ? "up" : "down") +
     cardHTML("amber", "Active streams", fmt(m.active_streams, 0)) +
+    (q.max_concurrency == null ? "" :
+      cardHTML("amber", "排队", fmt(q.queued, 0))) +
     cardHTML("blue", "TPS 1s", fmt(w.tps_1s, 2)) +
     cardHTML("blue", "TPS 10s", fmt(w.tps_10s, 2)) +
     cardHTML("blue", "TPS 60s", fmt(w.tps_60s, 2));
@@ -4080,7 +4098,15 @@ async function tick() {
     row("Last poll",
         inst.age_s == null ? "–" : fmt(inst.age_s, 0) + "s ago") +
     row("Last success",
-        inst.last_success_age_s == null ? "never" : fmt(inst.last_success_age_s, 0) + "s ago");
+        inst.last_success_age_s == null ? "never" : fmt(inst.last_success_age_s, 0) + "s ago") +
+    (q.max_concurrency == null ? "" :
+      row("Concurrency",
+          fmt(q.in_use, 0) + " 在用 · " + fmt(q.free, 0) + " 空闲 · " +
+          fmt(q.max_concurrency, 0) + " 上限")) +
+    (q.max_concurrency == null ? "" :
+      row("Queue waits",
+          fmt(q.queue_waits_total, 0) + " 次 · 平均 " +
+          fmt(q.queue_wait_ms_avg, 0) + "ms"));
 
   const publicModel = (cfg.model || DEFAULT_MODEL) + "@" +
     (NAME.includes("__") ? NAME.split("__")[0] : NAME.split("-").pop());

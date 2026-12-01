@@ -147,3 +147,132 @@ async def test_token_error_still_retries_once(monkeypatch) -> None:
     await handle.close()
     assert len(upstream.tokens) == 2
     assert len(set(upstream.tokens)) == 2
+
+
+class HealthBroker(FakeBroker):
+    async def health(self) -> dict:
+        return {"ok": True}
+
+
+def make_limited_backend(limit: int):
+    upstream = FakeUpstream([None] * 8)
+    return PlaygroundBackend(
+        Config(max_concurrency=limit),
+        broker=HealthBroker(),
+        upstream=upstream,
+    )
+
+
+async def wait_for_queued(backend: PlaygroundBackend, count: int) -> None:
+    for _ in range(200):
+        if backend.queue_snapshot()["queued"] == count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"queued={backend.queue_snapshot()['queued']}, want {count}")
+
+
+@pytest.mark.asyncio
+async def test_queue_snapshot_tracks_waiting_and_released_slot() -> None:
+    backend = make_limited_backend(1)
+    first = await backend.open_stream(request())
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 1 and snapshot["queued"] == 0
+    assert snapshot["free"] == 0 and snapshot["max_concurrency"] == 1
+
+    second_task = asyncio.create_task(backend.open_stream(request()))
+    await wait_for_queued(backend, 1)
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 1 and snapshot["queue_waits_total"] == 1
+    assert snapshot["queue_wait_samples_total"] == 0
+    assert snapshot["queue_wait_ms_avg"] == 0.0  # no completed wait sample yet
+
+    await first.close()
+    second = await asyncio.wait_for(second_task, timeout=1)
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 1 and snapshot["queued"] == 0
+    assert snapshot["queue_wait_ms_avg"] >= 0
+
+    await second.close()
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0 and snapshot["free"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_leaves_no_queue_or_slot_behind() -> None:
+    backend = make_limited_backend(1)
+    first = await backend.open_stream(request())
+    waiter = asyncio.create_task(backend.open_stream(request()))
+    await wait_for_queued(backend, 1)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    snapshot = backend.queue_snapshot()
+    assert snapshot["queued"] == 0 and snapshot["in_use"] == 1
+    assert snapshot["queue_wait_samples_total"] == 1
+    assert snapshot["queue_waits_total"] == 1
+    await first.close()
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0 and snapshot["free"] == 1
+
+
+@pytest.mark.asyncio
+async def test_new_waiter_during_release_handoff_is_counted() -> None:
+    backend = make_limited_backend(1)
+    first = await backend.open_stream(request())
+    second = asyncio.create_task(backend.open_stream(request()))
+    await wait_for_queued(backend, 1)
+    await first.close()
+    third = asyncio.create_task(backend.open_stream(request()))
+    for _ in range(100):
+        if backend.queue_snapshot()["queue_waits_total"] == 2:
+            break
+        await asyncio.sleep(0)
+    else:
+        raise AssertionError("third request was not recorded as queued")
+    snapshot = backend.queue_snapshot()
+    assert snapshot["queued"] == 1  # second resumed; third is still waiting
+    assert snapshot["queue_waits_total"] == 2
+    second_handle = await asyncio.wait_for(second, 1)
+    await second_handle.close()
+    third_handle = await asyncio.wait_for(third, 1)
+    await third_handle.close()
+    assert backend.queue_snapshot()["in_use"] == 0
+
+
+@pytest.mark.asyncio
+async def test_health_reports_queue_snapshot() -> None:
+    backend = make_limited_backend(2)
+    health = await backend.health()
+    assert health["queue"] == {
+        "max_concurrency": 2,
+        "in_use": 0,
+        "free": 2,
+        "queued": 0,
+        "queue_waits_total": 0,
+        "queue_wait_samples_total": 0,
+        "queue_wait_ms_avg": 0.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cancellation_before_semaphore_acquire_records_finished_wait() -> None:
+    backend = make_limited_backend(1)
+    await backend.open_stream(request())
+    async def cancelled_acquire():
+        raise asyncio.CancelledError
+    backend._semaphore.acquire = cancelled_acquire
+    with pytest.raises(asyncio.CancelledError):
+        await backend._acquire_slot()
+    snapshot = backend.queue_snapshot()
+    assert snapshot["queued"] == 0
+    assert snapshot["in_use"] == 1  # first stream still owns its slot
+    assert snapshot["queue_wait_samples_total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_open_releases_the_slot(monkeypatch) -> None:
+    backend, _ = make_backend([UpstreamHTTPError(400, "bad request")])
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(UpstreamHTTPError):
+        await backend.open_stream(request())
+    assert backend.queue_snapshot()["in_use"] == 0

@@ -157,6 +157,16 @@ class RouterBackend:
         self._probe_inflight: dict[str, int] = {}
         self._affinity: dict[tuple[str, str], tuple[str, float]] = {}
         self._inflight: dict[str, int] = {}
+        # Each model has its own FIFO. Only its head may reserve a freed slot;
+        # one model's waiters must not block another model's traffic.
+        self._waiters: dict[str, deque[asyncio.Future[None]]] = {}
+        self._queued_now = 0
+        self._queue_waits_total = 0
+        self._queue_wait_samples_total = 0
+        self._queue_wait_ms_total = 0.0
+        self._queue_timeouts_total = 0
+        # Bounded recheck while queued; see _select().
+        self._queue_recheck_s = 5.0
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
@@ -383,6 +393,8 @@ class RouterBackend:
                     # A validated/recovered node starts with a clean streak.
                     self._failure_state.pop(instance, None)
         self._lifecycle = clean
+        # Enabled/ready nodes are new candidates; re-check queued requests.
+        self._wake_waiter()
 
     def lifecycle_snapshot(self) -> dict[str, Any]:
         return json.loads(json.dumps(self._lifecycle))
@@ -586,10 +598,84 @@ class RouterBackend:
     def _least_loaded(self, names: list[str]) -> str:
         return min(names, key=lambda name: (self._load(name), name))
 
+    def _capacity(self, name: str) -> int:
+        """Local wrapper cap; older wrappers retain the historical default 2."""
+        queue = self._instance_states.get(name, {}).get("queue")
+        if isinstance(queue, dict):
+            try:
+                return max(1, int(queue["max_concurrency"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return 2
+
+    def _choose_free(
+        self,
+        candidates: list[str],
+        key: tuple[str, str],
+        now: float,
+    ) -> str | None:
+        """Reserve one business slot; None means every candidate is full."""
+        sticky = self._affinity.get(key, (None, 0.0))[0]
+        free = [
+            name for name in candidates
+            if self._inflight.get(name, 0) < self._capacity(name)
+        ]
+        if not free:
+            return None
+        active_free = [name for name in free if self._is_active(name)]
+        if sticky in free and (sticky in active_free or not active_free):
+            chosen = sticky
+            self._sticky_routes += 1
+        else:
+            # Select within the active pool. Sorting all candidates first
+            # would let the name tie-breaker pick a frozen node again.
+            chosen = min(
+                active_free or free,
+                key=lambda n: (self._inflight.get(n, 0), n),
+            )
+            if (
+                sticky in candidates
+                and self._inflight.get(sticky, 0) >= self._capacity(sticky)
+            ):
+                self._overflow_routes += 1
+        self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
+        self._affinity[key] = (chosen, now)
+        self._routes_total += 1
+        return chosen
+
+    def _wake_waiter(self, model: str | None = None) -> None:
+        """Wake the oldest waiter for a model whose capacity may have changed."""
+        if model is None:
+            for queued_model in self._waiters:
+                self._wake_waiter(queued_model)
+            return
+        # A release changes only this model. A discovery/lifecycle change uses
+        # model=None and wakes every queue head, without bypassing FIFO order.
+        queue = self._waiters.get(model)
+        if queue:
+            waiter = queue[0]
+            if not waiter.done():
+                waiter.set_result(None)
+
+    def _queue_timeout_error(self) -> OpenAIError:
+        return OpenAIError(
+            "No local instance freed a slot within "
+            f"{self.cfg.router_queue_timeout_s:g}s; retry later.",
+            status_code=503,
+            error_type="server_error",
+            code="queue_timeout",
+        )
+
     async def _select(
         self, body: dict[str, Any], *, monitor_probe: bool = False
     ) -> tuple[str, dict[str, str]]:
-        """Auto-route business traffic or a fresh, unrecorded probe session."""
+        """Auto-route business traffic or a fresh, unrecorded probe session.
+
+        Business requests reserve a wrapper slot before they are forwarded.
+        When every candidate is full they wait here, not inside one wrapper,
+        so the next freed slot can serve any waiting request. Pinned targets
+        and monitor probes keep their existing non-waiting behavior.
+        """
         await self.refresh()
         model = str(body.get("model") or "")
         self._assert_model_available(model)
@@ -599,82 +685,179 @@ class RouterBackend:
             return pinned
         if "@" in model:
             raise _not_found(model)
-        async with self._route_lock:
-            now = time.monotonic()
-            self._affinity = {
-                key: (name, seen)
-                for key, (name, seen) in self._affinity.items()
-                if name in self.instances and now - seen < self.cfg.router_affinity_ttl_s
-            }
-            registered = sorted(
-                name for name, entry in self.instances.items()
-                if entry["model"] == model and self._route_allowed(model, name)
-            )
-            if not registered:
-                if self._lifecycle_state(model) is not None:
-                    raise OpenAIError(
-                        f"No healthy local instances are available for `{model}`.",
-                        status_code=503,
-                        error_type="server_error",
-                        code="no_healthy_instances",
+
+        key = (model, session_key(body))
+        queued_at: float | None = None
+        waiter: asyncio.Future[None] | None = None
+        deadline: float | None = None
+        try:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._queue_timeouts_total += 1
+                    raise self._queue_timeout_error()
+                # Self-throttled to one discovery scan per 15 s; also lets a
+                # waiting request notice a newly added instance.
+                await self.refresh()
+                async with self._route_lock:
+                    now = time.monotonic()
+                    self._affinity = {
+                        affinity_key: (name, seen)
+                        for affinity_key, (name, seen) in self._affinity.items()
+                        if name in self.instances
+                        and now - seen < self.cfg.router_affinity_ttl_s
+                    }
+                    registered = sorted(
+                        name for name, entry in self.instances.items()
+                        if entry["model"] == model
+                        and self._route_allowed(model, name)
                     )
-                if model_by_public_id(model) is not None:
-                    raise OpenAIError(
-                        f"No local instances are available for `{model}`.",
-                        status_code=503,
-                        error_type="server_error",
-                        code="no_instances",
+                    if not registered:
+                        if self._lifecycle_state(model) is not None:
+                            raise OpenAIError(
+                                "No healthy local instances are available for "
+                                f"`{model}`.",
+                                status_code=503,
+                                error_type="server_error",
+                                code="no_healthy_instances",
+                            )
+                        if model_by_public_id(model) is not None:
+                            raise OpenAIError(
+                                f"No local instances are available for `{model}`.",
+                                status_code=503,
+                                error_type="server_error",
+                                code="no_instances",
+                            )
+                        raise _not_found(model)
+                healthy = await self._healthy_instances(registered)
+                async with self._route_lock:
+                    now = time.monotonic()
+                    candidates = [name for name in registered if name in healthy]
+                    if not candidates:
+                        raise OpenAIError(
+                            "No healthy local instances are available for "
+                            f"`{model}`.",
+                            status_code=503,
+                            error_type="server_error",
+                            code="no_healthy_instances",
+                        )
+                    if monitor_probe:
+                        # Probe load counts toward spare capacity, but never
+                        # toward business concurrency, affinity or counters.
+                        free = [
+                            name for name in candidates
+                            if self._load(name) < self._capacity(name)
+                        ]
+                        active_free = [
+                            name for name in free if self._is_active(name)
+                        ]
+                        chosen = self._least_loaded(
+                            active_free or free or candidates
+                        )
+                        self._probe_inflight[chosen] = (
+                            self._probe_inflight.get(chosen, 0) + 1
+                        )
+                        log.info(
+                            "monitor probe route model=%s instance=%s",
+                            model, chosen,
+                        )
+                        return chosen, self.instances[chosen]
+                    queue = self._waiters.get(model)
+                    if queue and (queued_at is None or queue[0] is not waiter):
+                        # Only the head may reserve capacity. A later waiter
+                        # must not win while the head is checking health.
+                        self._wake_waiter(model)
+                    else:
+                        chosen = self._choose_free(candidates, key, now)
+                        if chosen is not None:
+                            waited_ms = (
+                                round((time.monotonic() - queued_at) * 1000, 1)
+                                if queued_at is not None else 0.0
+                            )
+                            log.info(
+                                "route model=%s instance=%s inflight=%d "
+                                "queue_ms=%s",
+                                model, chosen, self._inflight[chosen], waited_ms,
+                            )
+                            # Release this waiter before waking the next one;
+                            # a second free slot must not go to a new request.
+                            if waiter is not None:
+                                assert queue is not None
+                                queue.remove(waiter)
+                                if not queue:
+                                    self._waiters.pop(model, None)
+                                self._wake_waiter(model)
+                            return chosen, self.instances[chosen]
+                    if queued_at is None:
+                        limit = self.cfg.router_queue_max
+                        if limit > 0 and self._queued_now >= limit:
+                            raise OpenAIError(
+                                "The local router admission queue is full; "
+                                "retry later.",
+                                status_code=503,
+                                error_type="server_error",
+                                code="router_busy",
+                            )
+                        self._queued_now += 1
+                        self._queue_waits_total += 1
+                        queued_at = time.monotonic()
+                        if self.cfg.router_queue_timeout_s > 0:
+                            deadline = (
+                                queued_at + self.cfg.router_queue_timeout_s
+                            )
+                        waiter = asyncio.get_running_loop().create_future()
+                        self._waiters.setdefault(model, deque()).append(waiter)
+                        log.info(
+                            "route queued model=%s candidates=%d queue=%d",
+                            model, len(candidates), self._queued_now,
+                        )
+                # Wake on a release, but recheck at least every few seconds so
+                # capacity that appears without one is not missed: a newly
+                # discovered node, a recovered health probe or a lifecycle
+                # transition back to ready.
+                wait_s = self._queue_recheck_s
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._queue_timeouts_total += 1
+                        raise self._queue_timeout_error()
+                    if remaining < wait_s:
+                        wait_s = remaining
+                try:
+                    # Keep the future in the FIFO even when woken: its task
+                    # still owns queue membership until reservation or exit.
+                    await asyncio.wait_for(
+                        asyncio.shield(waiter), wait_s,
                     )
-                raise _not_found(model)
-        healthy = await self._healthy_instances(registered)
-        async with self._route_lock:
-            now = time.monotonic()
-            candidates = [name for name in registered if name in healthy]
-            if not candidates:
-                raise OpenAIError(
-                    f"No healthy local instances are available for `{model}`.",
-                    status_code=503,
-                    error_type="server_error",
-                    code="no_healthy_instances",
-                )
-            if monitor_probe:
-                # Probe load counts toward spare capacity, but never toward
-                # business concurrency, affinity or request counters.
-                free = [name for name in candidates if self._load(name) < 2]
-                active_free = [name for name in free if self._is_active(name)]
-                chosen = self._least_loaded(active_free or free or candidates)
-                self._probe_inflight[chosen] = self._probe_inflight.get(chosen, 0) + 1
-                log.info("monitor probe route model=%s instance=%s", model, chosen)
-                return chosen, self.instances[chosen]
-            key = (model, session_key(body))
-            sticky = self._affinity.get(key, (None, 0.0))[0]
-            free = [
-                name for name in candidates if self._inflight.get(name, 0) < 2
-            ]
-            active_free = [name for name in free if self._is_active(name)]
-            if (
-                sticky in candidates and self._inflight.get(sticky, 0) < 2
-                and (sticky in active_free or not active_free)
-            ):
-                chosen = sticky
-                self._sticky_routes += 1
-            else:
-                # Select within the active pool. Sorting all candidates first
-                # would let the name tie-breaker pick a frozen node again.
-                chosen = min(
-                    active_free or free or candidates,
-                    key=lambda n: (self._inflight.get(n, 0), n),
-                )
-                if sticky in candidates and self._inflight.get(sticky, 0) >= 2:
-                    self._overflow_routes += 1
-            self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
-            self._affinity[key] = (chosen, now)
-            self._routes_total += 1
-            log.info(
-                "route model=%s instance=%s inflight=%d",
-                model, chosen, self._inflight[chosen],
-            )
-            return chosen, self.instances[chosen]
+                except TimeoutError:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self._queue_timeouts_total += 1
+                        raise self._queue_timeout_error() from None
+                # A wake can be unsuccessful (a probe/pin still owns the
+                # slot, or another model was woken). Rearm before waiting
+                # again so a completed future never causes a busy loop.
+                queue = self._waiters.get(model)
+                if queue and queue[0] is waiter:
+                    replacement = asyncio.get_running_loop().create_future()
+                    queue[0] = replacement
+                    waiter = replacement
+        finally:
+            if queued_at is not None:
+                self._queued_now = max(0, self._queued_now - 1)
+                self._queue_wait_ms_total += (
+                    time.monotonic() - queued_at
+                ) * 1000
+                self._queue_wait_samples_total += 1
+            if waiter is not None:
+                queue = self._waiters.get(model)
+                if queue and waiter in queue:
+                    queue.remove(waiter)
+                    if not queue:
+                        self._waiters.pop(model, None)
+                # If a different waiter finished, the released slot may still
+                # be free; wake the next oldest without yielding the lock.
+                if not waiter.done():
+                    waiter.cancel()
+                self._wake_waiter(model)
 
     def _probe_targets(self) -> list[tuple[str, str]]:
         """One unified probe per enabled model, never per physical endpoint."""
@@ -1009,6 +1192,17 @@ class RouterBackend:
             "routes_total": self._routes_total,
             "sticky_routes": self._sticky_routes,
             "overflow_routes": self._overflow_routes,
+            "queued_now": self._queued_now,
+            "queue_waits_total": self._queue_waits_total,
+            "queue_wait_samples_total": self._queue_wait_samples_total,
+            "queue_wait_ms_avg": (
+                round(
+                    self._queue_wait_ms_total / self._queue_wait_samples_total,
+                    1,
+                )
+                if self._queue_wait_samples_total else 0.0
+            ),
+            "queue_timeouts_total": self._queue_timeouts_total,
             "prompt_tokens_total": self._prompt_tokens_total,
             "completion_tokens_total": self._completion_tokens_total,
             "cached_tokens_total": self._cached_tokens_total,
@@ -1114,6 +1308,8 @@ class RouterBackend:
                 self._inflight.setdefault(name, 0)
                 self._probe_inflight.setdefault(name, 0)
             self._last_scan = time.time()
+            # Discovery may have added candidate capacity; let waiters retry.
+            self._wake_waiter()
 
     async def proxy_chat(
         self,
@@ -1240,9 +1436,17 @@ class RouterBackend:
 
     def _release_probe(self, name: str) -> None:
         self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)
+        # Probes share wrapper capacity even though they have separate counts.
+        model = self.instances.get(name, {}).get("model")
+        if model:
+            self._wake_waiter(model)
 
     def _release(self, name: str) -> None:
         self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+        # Only the oldest waiter for this model may take the freed slot.
+        model = self.instances.get(name, {}).get("model")
+        if model:
+            self._wake_waiter(model)
 
     async def _forward_error(
         self, cm: Any, upstream: Any, name: str,

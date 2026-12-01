@@ -70,6 +70,15 @@ class Config:
     router_affinity_ttl_s: float = float(
         os.environ.get("NIM_ROUTER_AFFINITY_TTL_S", "300")
     )
+    # Automatic traffic waits at the router when every candidate wrapper is
+    # already at its local in-flight limit. The wait is bounded so a request
+    # never sits behind a queue for the client's whole header timeout.
+    router_queue_timeout_s: float = float(
+        os.environ.get("NIM_ROUTER_QUEUE_TIMEOUT_S", "300")
+    )
+    router_queue_max: int = int(
+        os.environ.get("NIM_ROUTER_QUEUE_MAX", "64")
+    )
     # File holding NIM_API_KEYS (comma separated). Empty means "./.env".
     router_api_keys_file: str = os.environ.get("NIM_ROUTER_API_KEYS_FILE", "")
     # Last controller-published model/node state, loaded after router restart.

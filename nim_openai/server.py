@@ -486,6 +486,10 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
+    # Local wrapper admission state: slots in use and requests waiting for one.
+    queue_snapshot = getattr(backend, "queue_snapshot", None)
+    if callable(queue_snapshot):
+        payload["queue"] = queue_snapshot()
     # In-flight monitor-probe stages. This lets the router report CAPTCHA
     # timing even when the upstream never returns response headers.
     stages = []
