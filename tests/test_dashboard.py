@@ -84,6 +84,14 @@ def fake_entry(name: str = "alpha", *, up: bool = True) -> dict:
                 "takeovers": 1,
                 "last_transition_age_s": 14.0,
             },
+            "queue": {
+                "max_concurrency": 3,
+                "in_use": 3,
+                "free": 0,
+                "queued": 2,
+                "queue_waits_total": 5,
+                "queue_wait_ms_avg": 8400.0,
+            },
         },
         "history": [[now, 2.0, 2.5, 2.4, 1], [now + 1, 3.0, 2.6, 2.4, 0]],
         "up": up,
@@ -223,10 +231,24 @@ def test_compact_stats_preserves_all_ui_metrics_without_duplicate_payload(dash) 
     assert leaf["up"] is True and leaf["config"]["port"] == "8000"
     assert leaf["idle_freezer"]["state"] == "frozen"
     assert leaf["last_error"] == "boom"
+    # Wrapper admission state drives the cap and the queue badge.
+    assert leaf["active_cap"] == 3
+    assert leaf["queue"]["queued"] == 2
+    assert leaf["queue"]["queue_wait_ms_avg"] == 8400.0
     # The compatibility API still returns its original payload and references.
     assert full["providers"][0]["models"][0]["series"]
     assert full["router"]["probe_history"]
     assert full["instances"][0]["history"]
+
+
+def test_leaf_without_queue_metadata_keeps_legacy_cap(dash) -> None:
+    entry = fake_entry("beta")
+    entry["health"].pop("queue")
+    dash.state["beta"] = entry
+    stats = dash.api_stats()
+    leaf = stats["providers"][0]["models"][0]["leaves"][0]
+    assert leaf["active_cap"] == 2
+    assert leaf["queue"] is None
 
 
 def test_stats_json_caches_compact_serialization(dash, monkeypatch) -> None:
@@ -1665,6 +1687,8 @@ def test_http_routes(dash) -> None:
             assert "自动路由" in html
             assert "probeRowHTML" in html and "updateProbeRow" in html
             assert "nodeIdlePresentation" in html and "nodeStatusHTML" in html
+            assert "queueOf" in html and "queueBadge" in html
+            assert "全满时在 router 排队" in html
             assert "已冻结" in html and "冻结未启用" in html
             assert "冻结功能已停用" in html and "状态未上报" in html
             assert 'class="idle-state ${idle.kind}"' in html
@@ -1842,6 +1866,28 @@ for (const [leaf, kind, label] of cases) {
     throw new Error(`${JSON.stringify(leaf)}: ${JSON.stringify(actual)}`);
   }
 }
+"""
+    subprocess.run(["node", "-e", script], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_node_status_shows_wrapper_queue(dash) -> None:
+    page = dash.PAGE
+    begin = page.index("function queueOf(")
+    end = page.index("const NEBULA_LABELS", begin)
+    script = page[begin:end] + r"""
+function esc(s) { return String(s); }
+function nodeIdlePresentation() { return {kind: "active", label: "活动", title: ""}; }
+const full = nodeStatusHTML({
+  up: true, active_cap: 2, metrics: {inflight: 2}, queue: {queued: 2},
+});
+if (!full.includes("已满") || !full.includes("排队 2")) throw new Error(full);
+const idle = nodeStatusHTML({
+  up: true, active_cap: 3, metrics: {inflight: 1}, queue: {queued: 0},
+});
+if (!idle.includes("可接收") || idle.includes("排队")) throw new Error(idle);
+const legacy = nodeStatusHTML({up: true, metrics: {inflight: 2}});
+if (!legacy.includes("已满") || legacy.includes("排队")) throw new Error(legacy);
 """
     subprocess.run(["node", "-e", script], check=True)
 

@@ -48,6 +48,7 @@ NIM_MODELS: tuple[str, ...] = (
     "nim/google/gemma-4-31b-it",
     "nim/minimaxai/minimax-m3.1-flash",
     "nim/mistralai/mistral-large-4-1t-a52b",
+    "nim/stepfun-ai/step-5-preview",
 )
 NIM_UPSTREAM_MODELS: dict[str, str] = {
     model: model.removeprefix("nim/") for model in NIM_MODELS
@@ -62,6 +63,7 @@ NIM_MODEL_LABELS: dict[str, str] = {
     "nim/google/gemma-4-31b-it": "Gemma 4 31B IT",
     "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
+    "nim/stepfun-ai/step-5-preview": "Step 5 Preview · NIM",
 }
 _ACCOUNT_RE = re.compile(r"account-(\d+)")
 _RECOVERY_CHECKPOINTS_S = (300, 900, 1800, 3600, 7200, 14400, 28800, 43200)

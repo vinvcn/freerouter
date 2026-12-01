@@ -119,15 +119,30 @@ async def test_full_model_group_round_robins_and_releases(tmp_path) -> None:
         "messages": [{"role": "user", "content": "one"}],
     }
     chosen = []
-    for _ in range(5):
+    for _ in range(4):
         name, _ = await router._select(body)
         chosen.append(name)
         router._affinity.clear()
-    assert chosen[-1] in chosen[:2]
-    assert sum(router._inflight.values()) == 5
-    for name in set(chosen):
-        while router._inflight[name]:
-            router._release(name)
+    # Four slots across two wrappers fill before anything queues.
+    assert sorted(chosen) == [
+        "ph01__step-5-preview", "ph01__step-5-preview",
+        "vietnam01__step-5-preview", "vietnam01__step-5-preview",
+    ]
+    assert sum(router._inflight.values()) == 4
+    # The fifth request waits at the router, not inside a wrapper semaphore.
+    task = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "five"}],
+    }))
+    await _wait_until_queued(router, 1)
+    assert not task.done()
+    router._release(chosen[0])
+    name, _ = await asyncio.wait_for(task, timeout=1)
+    assert name == chosen[0]
+    assert router._queued_now == 0
+    assert sum(router._inflight.values()) == 4
+    for instance in set(chosen):
+        while router._inflight[instance]:
+            router._release(instance)
     assert sum(router._inflight.values()) == 0
 
 
@@ -1691,12 +1706,314 @@ async def test_active_nodes_are_preferred_until_they_are_full(tmp_path, monkeypa
     })
     assert awakened == "kimi-k3.1-pro-ph01"
     router._inflight[awakened] = 2
-    # All-full preserves the existing overload semantics; it never starts a
-    # second wake-up or rotates just to distribute requests.
-    overloaded, _ = await router._select({
+    # All-full now waits at the router instead of queueing in a wrapper. The
+    # first freed slot serves the waiter, whichever node it belongs to.
+    waiting = asyncio.create_task(router._select({
         **body, "messages": [{"role": "user", "content": "third"}],
+    }))
+    await _wait_until_queued(router, 1)
+    assert not waiting.done()
+    router._release("kimi-k3.1-pro-vietnam01")
+    overloaded, _ = await asyncio.wait_for(waiting, timeout=1)
+    assert overloaded == "kimi-k3.1-pro-vietnam01"
+    assert router._queued_now == 0
+
+
+def _full_router(tmp_path, monkeypatch) -> RouterBackend:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
     })
-    assert overloaded == "kimi-k3.1-pro-ph01"
+    router._health_cache = {
+        name: (True, time.monotonic()) for name in router.instances
+    }
+    for name in router.instances:
+        router._inflight[name] = 2
+    return router
+
+
+async def _wait_until_queued(router: RouterBackend, count: int) -> None:
+    deadline = time.monotonic() + 1.0
+    while router._queued_now != count:
+        assert time.monotonic() < deadline, (
+            f"queued_now={router._queued_now}, want {count}"
+        )
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_admission_queue_timeout_releases_waiter(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 0.05
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "timeout"}],
+        })
+    assert exc.value.code == "queue_timeout"
+    assert exc.value.status_code == 503
+    assert router._queued_now == 0
+    assert router._queue_timeouts_total == 1
+    metrics = router.routing_metrics()
+    assert metrics["queue_timeouts_total"] == 1
+    assert metrics["queue_waits_total"] == 1
+    assert metrics["queue_wait_samples_total"] == 1
+    assert metrics["queued_now"] == 0
+    assert not router._waiters
+
+
+@pytest.mark.asyncio
+async def test_admission_queue_max_rejects_and_cancel_cleans_up(
+    tmp_path, monkeypatch,
+) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_max = 1
+    router.cfg.router_queue_timeout_s = 30
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "first"}],
+    }
+    waiting = asyncio.create_task(router._select(body))
+    await _wait_until_queued(router, 1)
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            **body, "messages": [{"role": "user", "content": "second"}],
+        })
+    assert exc.value.code == "router_busy"
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert router._queued_now == 0
+    assert router._queue_waits_total == 1
+    assert not router._waiters
+
+
+@pytest.mark.asyncio
+async def test_newcomer_cannot_steal_a_released_slot(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 30
+    waiting = asyncio.create_task(router._select({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "old"}],
+    }))
+    await _wait_until_queued(router, 1)
+    router._release("kimi-k3.1-pro-ph01")
+    # No yield before the newcomer: this was the original race reproduction.
+    newcomer = asyncio.create_task(router._select({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "new"}],
+    }))
+    chosen, _ = await asyncio.wait_for(waiting, 1)
+    assert chosen == "kimi-k3.1-pro-ph01"
+    await _wait_until_queued(router, 1)
+    assert not newcomer.done()
+    newcomer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await newcomer
+    assert router._queued_now == 0
+
+
+@pytest.mark.asyncio
+async def test_later_waiter_cannot_reserve_while_head_checks_health(
+    tmp_path, monkeypatch,
+) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 30
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    first = asyncio.create_task(router._select(body))
+    second = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "two"}],
+    }))
+    await _wait_until_queued(router, 2)
+    original_health = router._healthy_instances
+    health_calls = 0
+    first_health_started = asyncio.Event()
+    release_first_health = asyncio.Event()
+
+    async def delayed_health(names):
+        nonlocal health_calls
+        health_calls += 1
+        if health_calls == 1:
+            first_health_started.set()
+            await release_first_health.wait()
+        return await original_health(names)
+
+    monkeypatch.setattr(router, "_healthy_instances", delayed_health)
+    router._wake_waiter("playground/moonshotai/kimi-k3.1-pro")
+    await asyncio.wait_for(first_health_started.wait(), 1)
+    router._release("kimi-k3.1-pro-ph01")
+    await asyncio.sleep(0)
+    assert not second.done()  # the second cannot bypass the blocked head
+    release_first_health.set()
+    chosen, _ = await asyncio.wait_for(first, 1)
+    assert not second.done()
+    assert chosen == "kimi-k3.1-pro-ph01"
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+
+
+@pytest.mark.asyncio
+async def test_slow_health_does_not_consume_queue_timeout(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 0.05
+    async def slow_health(names):
+        await asyncio.sleep(0.08)
+        return set(names)
+    monkeypatch.setattr(router, "_healthy_instances", slow_health)
+    started = time.monotonic()
+    with pytest.raises(OpenAIError) as exc:
+        await router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "timeout"}],
+        })
+    assert exc.value.code == "queue_timeout"
+    # 80 ms pre-admission health work must be followed by ~50 ms queue wait.
+    assert time.monotonic() - started >= 0.12
+    assert router._queue_waits_total == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_head_wakes_next_waiter_for_free_slot(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 30
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    first = asyncio.create_task(router._select(body))
+    second = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "two"}],
+    }))
+    await _wait_until_queued(router, 2)
+    router._release("kimi-k3.1-pro-ph01")
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second_name, _ = await asyncio.wait_for(second, 1)
+    assert second_name == "kimi-k3.1-pro-ph01"
+    assert router._inflight["kimi-k3.1-pro-ph01"] == 2
+    assert not router._waiters
+
+
+@pytest.mark.asyncio
+async def test_unsuccessful_wake_rearms_instead_of_busy_loop(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router.cfg.router_queue_timeout_s = 30
+    waiting = asyncio.create_task(router._select({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }))
+    await _wait_until_queued(router, 1)
+    calls = 0
+    async def cached_health(names):
+        nonlocal calls
+        calls += 1
+        return set(names)
+    monkeypatch.setattr(router, "_healthy_instances", cached_health)
+    for _ in range(5):
+        router._wake_waiter("playground/moonshotai/kimi-k3.1-pro")
+    await asyncio.sleep(0.02)
+    assert not waiting.done()
+    assert calls <= 2
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
+@pytest.mark.asyncio
+async def test_two_waiters_take_distinct_freed_slots(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    first = asyncio.create_task(router._select(body))
+    second = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "two"}],
+    }))
+    await _wait_until_queued(router, 2)
+    router._release("kimi-k3.1-pro-ph01")
+    router._release("kimi-k3.1-pro-vietnam01")
+    chosen = await asyncio.wait_for(
+        asyncio.gather(first, second), timeout=1
+    )
+    names = sorted(name for name, _ in chosen)
+    assert names == ["kimi-k3.1-pro-ph01", "kimi-k3.1-pro-vietnam01"]
+    assert router._queued_now == 0
+    assert all(value <= 2 for value in router._inflight.values())
+
+
+@pytest.mark.asyncio
+async def test_queue_recheck_notices_capacity_without_release(
+    tmp_path, monkeypatch,
+) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    router._queue_recheck_s = 0.05
+    router.cfg.router_queue_timeout_s = 5
+    waiting = asyncio.create_task(router._select({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "recheck"}],
+    }))
+    await _wait_until_queued(router, 1)
+    # Capacity can appear without a business release: a newly discovered node,
+    # a recovered health probe or a lifecycle transition. The bounded recheck
+    # must pick it up without an explicit wake.
+    router._inflight["kimi-k3.1-pro-ph01"] = 1
+    name, _ = await asyncio.wait_for(waiting, timeout=1)
+    assert name == "kimi-k3.1-pro-ph01"
+    assert router._queued_now == 0
+
+
+@pytest.mark.asyncio
+async def test_pinned_and_probe_never_wait_for_a_slot(tmp_path, monkeypatch) -> None:
+    router = _full_router(tmp_path, monkeypatch)
+    pinned, _ = await asyncio.wait_for(
+        router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro@ph01",
+            "messages": [{"role": "user", "content": "pinned"}],
+        }),
+        timeout=0.5,
+    )
+    assert pinned == "kimi-k3.1-pro-ph01"
+    probe, _ = await asyncio.wait_for(
+        router._select({
+            "model": "playground/moonshotai/kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "probe"}],
+        }, monitor_probe=True),
+        timeout=0.5,
+    )
+    assert probe in router.instances
+    assert router._queued_now == 0
+    router._release_probe(probe)
+
+
+@pytest.mark.asyncio
+async def test_probe_release_wakes_waiting_business_request(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    for name in router.instances:
+        router._inflight[name] = 2
+    probe, _ = await router._select({
+        "model": model, "messages": [{"role": "user", "content": "probe"}],
+    }, monitor_probe=True)
+    waiting = asyncio.create_task(router._select({
+        "model": model, "messages": [{"role": "user", "content": "business"}],
+    }))
+    await _wait_until_queued(router, 1)
+    # Probe accounting does not alter business admission. Its completion still
+    # wakes waiters so they can re-check newly released business capacity.
+    router._release(probe)
+    router._release_probe(probe)
+    chosen, _ = await asyncio.wait_for(waiting, 0.5)
+    assert chosen == probe
+    assert router._probe_inflight[probe] == 0
 
 
 @pytest.mark.asyncio
@@ -1733,6 +2050,68 @@ async def test_auto_route_skips_unhealthy_instances_and_stale_affinity(tmp_path,
     })
     assert chosen == "kimi-k3.1-pro-vietnam01"
     assert router._inflight == {"kimi-k3.1-pro-ph01": 0, "kimi-k3.1-pro-vietnam01": 1}
+
+
+@pytest.mark.asyncio
+async def test_probe_uses_wrapper_reported_capacity(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {
+            "ok": True, "queue": {"max_concurrency": 1},
+        }),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
+            "ok": True, "queue": {"max_concurrency": 3},
+        }),
+    })
+    body = {"model": model, "messages": [{"role": "user", "content": "one"}]}
+    first, _ = await router._select(body)
+    assert first == "kimi-k3.1-pro-ph01"
+    probe, _ = await router._select(body, monitor_probe=True)
+    assert probe == "kimi-k3.1-pro-vietnam01"
+    assert router._load("kimi-k3.1-pro-ph01") == 1
+
+
+@pytest.mark.asyncio
+async def test_admission_uses_wrapper_reported_capacity(tmp_path, monkeypatch) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {
+            "ok": True, "queue": {"max_concurrency": 1},
+        }),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
+            "ok": True, "queue": {"max_concurrency": 3},
+        }),
+    })
+    body = {"model": model, "messages": [{"role": "user", "content": "one"}]}
+    first, _ = await router._select(body)
+    assert first == "kimi-k3.1-pro-ph01"
+    second, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "two"}],
+    })
+    assert second == "kimi-k3.1-pro-vietnam01"
+    third, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "three"}],
+    })
+    assert third == "kimi-k3.1-pro-vietnam01"
+    # Raising the cap published by a running wrapper frees router capacity.
+    router._instance_states["kimi-k3.1-pro-ph01"] = {
+        "queue": {"max_concurrency": 2},
+    }
+    fourth, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "four"}],
+    })
+    assert fourth == "kimi-k3.1-pro-ph01"
+    fifth, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "five"}],
+    })
+    assert fifth == "kimi-k3.1-pro-vietnam01"
+    waiting = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "six"}],
+    }))
+    await _wait_until_queued(router, 1)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
 
 
 @pytest.mark.asyncio

@@ -256,6 +256,35 @@ async def test_metrics_exposes_inflight_probe_stage_timings() -> None:
     assert "upstream_wait_started_ts" not in stages[0]
 
 
+class QueueBackend(FakeBackend):
+    def queue_snapshot(self) -> dict[str, Any]:
+        return {
+            "max_concurrency": 2,
+            "in_use": 1,
+            "free": 1,
+            "queued": 3,
+            "queue_waits_total": 4,
+            "queue_wait_ms_avg": 120.0,
+        }
+
+
+@pytest.mark.asyncio
+async def test_metrics_exposes_wrapper_queue_snapshot() -> None:
+    client, _ = make_client(backend=QueueBackend())
+    async with client:
+        body = (await client.get("/metrics")).json()
+    assert body["queue"]["queued"] == 3
+    assert body["queue"]["max_concurrency"] == 2
+
+
+@pytest.mark.asyncio
+async def test_metrics_omits_queue_for_backends_without_it() -> None:
+    client, _ = make_client()
+    async with client:
+        body = (await client.get("/metrics")).json()
+    assert "queue" not in body
+
+
 @pytest.mark.asyncio
 async def test_metrics_records_non_stream() -> None:
     client, _ = make_client()

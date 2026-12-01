@@ -320,6 +320,8 @@ directly.
 | NIM pool 429 | 429 | upstream body / `account_pool_exhausted` | no inline retry; cool `(model, account)` and recover by timed probe |
 | Upstream capacity 500/502/503/504 | 503 after three attempts | `server_error` / `upstream_capacity` | two retries, full jitter up to 2s/6s/15s |
 | Upstream timeout | 504 | `timeout_error` | maybe |
+| Router queue wait expired | 503 | `server_error` / `queue_timeout` | yes, after capacity frees |
+| Router queue at `NIM_ROUTER_QUEUE_MAX` | 503 | `server_error` / `router_busy` | yes, later |
 | Unsupported field | 400 | `invalid_request_error` | no |
 | Client disconnect | — | — | cancel upstream |
 
@@ -340,6 +342,11 @@ directly.
    recovery probes clear the cooldown only on a complete HTTP 200 completion;
    transport/5xx does not alter quota evidence. The durable ledger never
    contains API keys.
+9. Automatic router traffic reserves a slot before dispatch. When every
+   candidate wrapper is at its local limit the request waits in the router, so
+   the first freed slot is assigned to the oldest waiter regardless of node.
+   Pinned `@node` traffic and monitor probes never wait: they keep their
+   existing dispatch semantics and may still queue inside one wrapper.
 
 ## 11. Implementation notes
 

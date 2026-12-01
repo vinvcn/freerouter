@@ -391,6 +391,7 @@ legacy model aliases or cross-model/provider failover are retained.
 | `nim/google/gemma-4-31b-it` | official NIM API pool | router only |
 | `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
 | `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
+| `nim/stepfun-ai/step-5-preview` | official NIM API pool | router only |
 | `opencode-go/<upstream-model-id>` | dashboard-selected official Chat Completions models | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
@@ -750,6 +751,27 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `NIM_ROUTER_AFFINITY_TTL_S` changes the
   affinity expiry (default 300 s, aligned with idle page freezing).
   Explicit `@node` requests never fail over to another country.
+  When every candidate is already at its local in-flight limit, the router
+  keeps the request in its own admission queue instead of forwarding it to a
+  wrapper semaphore. A slot released by any candidate wakes one waiter, which
+  re-selects under the same lock, so the first freed slot serves the oldest
+  waiting request whichever country frees it. The wait is bounded by
+  `NIM_ROUTER_QUEUE_TIMEOUT_S` (default 300 s, `0` disables the timeout) and
+  returns `503 queue_timeout` when it expires. At most `NIM_ROUTER_QUEUE_MAX`
+  requests may wait at once (default 64, `0` = unlimited); the next one gets
+  `503 router_busy`. Pinned `@node` requests and monitor probes never wait
+  here: pins stay on their node and probes keep their existing behavior.
+  Each wrapper publishes a `queue` block in `/health` and `/metrics`
+  (`max_concurrency`, `in_use`, `free`, `queued`, `queue_waits_total`,
+  `queue_wait_samples_total`, `queue_wait_ms_avg`). The router reads
+  `max_concurrency` for admission (older wrappers default to 2), and reserves
+  its own `_inflight` slots; direct wrapper clients still use the local
+  semaphore, so cross-process admission is not a hard guarantee. Waiting
+  averages count only completed or cancelled waits. The dashboard shows
+  `排队 N` beside a full node and a queue card on the instance detail page.
+  `active_streams` still counts
+  accepted requests, so `3 / 2` means one request is waiting inside that
+  wrapper (typically a pinned or direct client).
 - **Model probes.** Every enabled unified model (not every fixed
   `@node`/`@account`) is probed through automatic routing every 300 s.
   This includes configured NIM and OpenCode Go models. Go probes use a
@@ -814,6 +836,12 @@ arrive, so TPS is live during generation, not only after a request
 finishes. Request totals count each accepted request once when it arrives;
 completion only updates its success/error status. In-flight requests remain
 included in request totals and are also shown separately as active streams.
+The `queue` block reports local admission: `max_concurrency`, `in_use`,
+`free`, `queued`, `queue_waits_total`, `queue_wait_samples_total` and
+`queue_wait_ms_avg`. Only completed or cancelled waits contribute to the
+average. `queued` counts requests that have not reached upstream because every
+local slot was busy; automatic router traffic normally waits in the router
+instead, so this is mostly pinned or direct clients.
 One aggregator serves a realtime panel for every instance:
 
 TTFT is measured from request entry to the first token-bearing delta
@@ -874,6 +902,10 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   only output generated during that window, not the whole final response.
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
+  The active column reads `<in-flight> / <local cap> 条`; when the wrapper
+  reports waiters it appends ` · 排队 N`, and the status line shows the same
+  badge beside **已满**. A node without a `queue` block (older wrapper)
+  keeps the historical cap of 2.
 - Provider hierarchy includes **OpenCode Go** as a separate single-credential
   provider whenever it has an active dashboard key and at least one enabled
   model. Its cards, probe,
@@ -913,6 +945,8 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   `/health`, `/metrics` and `/docs`. Served from the same cached data
   (no extra wrapper traffic); the HTML shell loads for any name and
   shows "unknown instance" client-side when the API 404s.
+  When the wrapper publishes `health.queue`, the page adds a
+  **排队** card and Concurrency / Queue waits rows.
 - **Connection info**: the overview has a unified-entry block
   (Base URL `http://127.0.0.1:8011/v1/chat/completions`, a
   `/v1/models` link, the default model → instance mapping, unknown →
