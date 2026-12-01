@@ -213,6 +213,7 @@ NIM_MODEL_LABELS = {
     "nim/google/gemma-4-31b-it": "Gemma 4 31B IT",
     "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
+    "nim/stepfun-ai/step-5-preview": "Step 5 Preview · NIM",
 }
 PLAYGROUND_MODEL_LABELS = {
     "playground/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",

@@ -391,6 +391,7 @@ legacy model aliases or cross-model/provider failover are retained.
 | `nim/google/gemma-4-31b-it` | official NIM API pool | router only |
 | `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
 | `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
+| `nim/stepfun-ai/step-5-preview` | official NIM API pool | router only |
 | `opencode-go/<upstream-model-id>` | dashboard-selected official Chat Completions models | router only |
 
 The Step and GLM endpoints and function ids come from each page's public
