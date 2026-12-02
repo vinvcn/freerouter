@@ -183,8 +183,29 @@ measured **1457.41 MiB PSS / 1252.82 MiB USS / 5356.05 MiB RSS across 39
 processes**. This is not a current systemd capacity measurement and must not be
 used as a host limit without a new rehearsal and an agreed headroom reserve.
 
-No alert daemon or timer is installed here. Until an operator configures and
-tests the above policy, alerting remains a production gate.
+`scripts/image_monitor.py` implements the passive stack checks, including all
+candidate units and the frontend/mihomo/worker API loopback listeners. With a
+`--state-file`, three identical consecutive non-healthy observations produce a
+journal-only `alert` event; a recovery after an alert produces one `recovered`
+event. The default manual invocation has no state file and performs one check.
+No observation restarts a service, kills a process, wakes a page, or sends an
+external notification.
+
+`bash scripts/image-operations.sh --render-only` renders monitor and retention
+service/timer files into a staging directory. The monitor timer runs every 30
+seconds after a 60-second boot delay. The retention timer runs daily and is
+**dry-run by default**. `NIM_IMAGE_RETENTION_EXECUTE=1` at render time is the
+explicit opt-in that adds `--execute` to the rendered retention service; review
+that change separately before any installation. The renderer refuses the real
+user unit directory and requires the existing private key; it never starts,
+enables, or reloads anything. An isolated fixture render and retention dry-run
+on 2026-12-02 found one expired fixture and deleted zero files; this is not a
+production-output or timer-installation rehearsal.
+
+Installation of either timer and a dry-run against the real candidate output
+require separate authorization. Journal output is not active notification:
+until an operator configures and tests a notification channel, nobody is
+paged. External notifications and production alerting remain production gates.
 
 ## Logs, sensitive data, and retention
 
@@ -205,14 +226,16 @@ so inspect it locally before export.
 **Image retention policy:** generated images are private user output. Unless a
 different written requirement applies, retain them for **24 hours**, then
 remove them; do not keep images indefinitely as acceptance evidence. This is a
-production-run policy, **not an automatic cleanup implementation in this
-change**. Before production, the operator must implement a timer or external
-retention job restricted to the exact generated-output directory, prove that it
-cannot traverse symlinks or delete arbitrary paths, and record its first dry
-run. Never clean while a write is in progress; only complete `.jpg`/`.png`
-files older than the retention cutoff are eligible. Temporary `*.tmp` files are
-not served and need a separately tested stale-write cleanup rule. Rollback
-does not delete images or keys implicitly.
+production-run policy. `scripts/image_retention.py` implements the deletion
+boundary and defaults to dry-run. The render-only daily timer also defaults to
+dry-run; installation and explicit execute rendering are separate gates.
+Before production, record a dry-run against the exact generated-output
+directory and prove the intended retention window. The tool rejects symlink
+path components, traverses no subdirectories, verifies file identity, and
+isolates candidates before unlinking so a concurrent replacement is not
+deleted. Only complete `.jpg`/`.png` files older than the retention cutoff are
+eligible. Temporary `*.tmp` files are not served and are outside this tool's
+scope. Rollback does not delete images or keys implicitly.
 
 Runtime state, keys, profiles, page registries, logs, probe output, and images
 remain outside Git. Images, screenshots, and acceptance reports must not be
