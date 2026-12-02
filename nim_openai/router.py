@@ -667,7 +667,9 @@ class RouterBackend:
         )
 
     async def _select(
-        self, body: dict[str, Any], *, monitor_probe: bool = False
+        self, body: dict[str, Any], *, monitor_probe: bool = False,
+        exclude: set[str] | None = None,
+        allow_queue: bool = True,
     ) -> tuple[str, dict[str, str]]:
         """Auto-route business traffic or a fresh, unrecorded probe session.
 
@@ -675,6 +677,10 @@ class RouterBackend:
         When every candidate is full they wait here, not inside one wrapper,
         so the next freed slot can serve any waiting request. Pinned targets
         and monitor probes keep their existing non-waiting behavior.
+
+        ``exclude`` skips nodes that just failed over. ``allow_queue=False``
+        turns selection into a single immediate attempt: a capacity retry
+        must not wait in line behind the requests already queued.
         """
         await self.refresh()
         model = str(body.get("model") or "")
@@ -732,6 +738,10 @@ class RouterBackend:
                 async with self._route_lock:
                     now = time.monotonic()
                     candidates = [name for name in registered if name in healthy]
+                    if exclude:
+                        candidates = [
+                            name for name in candidates if name not in exclude
+                        ]
                     if not candidates:
                         raise OpenAIError(
                             "No healthy local instances are available for "
@@ -762,6 +772,23 @@ class RouterBackend:
                         )
                         return chosen, self.instances[chosen]
                     queue = self._waiters.get(model)
+                    if not allow_queue:
+                        # A capacity retry never joins the FIFO: it either
+                        # finds a spare slot on another node right now or the
+                        # caller reports the original upstream error.
+                        chosen = self._choose_free(candidates, key, now)
+                        if chosen is None:
+                            raise OpenAIError(
+                                f"No spare local instance for `{model}`.",
+                                status_code=503,
+                                error_type="server_error",
+                                code="no_healthy_instances",
+                            )
+                        log.info(
+                            "capacity retry route model=%s instance=%s",
+                            model, chosen,
+                        )
+                        return chosen, self.instances[chosen]
                     if queue and (queued_at is None or queue[0] is not waiter):
                         # Only the head may reserve capacity. A later waiter
                         # must not win while the head is checking health.
@@ -1329,110 +1356,150 @@ class RouterBackend:
             return await self.opencode_go.forward(
                 body, go_target, started=started, session=session,
             )
-        name, inst = await self._select(body)
-        payload = dict(body)
-        if "@" in model:
-            payload["model"] = inst["model"]
-            self._inflight[name] = self._inflight.get(name, 0) + 1
-        url = inst["url"] + "/v1/chat/completions"
+        name = ""
+        inst: dict[str, str] = {}
+        payload: dict[str, Any] = {}
+        url = ""
         client = self._get_client()
-        aggregate = not payload.get("stream")
-        if aggregate:
-            payload["stream"] = True
-            stream_options = dict(payload.get("stream_options") or {})
-            stream_options["include_usage"] = True
-            payload["stream_options"] = stream_options
-        if payload.get("stream"):
+        aggregate = False
+        # A pre-stream capacity error is safe to retry on another node: no
+        # bytes reached the client and the upstream produced nothing we keep.
+        # Pinned ``@node`` requests keep their no-failover contract.
+        retried = False
+        exclude: set[str] = set()
+        last_response: JSONResponse | None = None
+        while True:
             try:
-                cm = client.stream("POST", url, json=payload)
-                upstream = await cm.__aenter__()
-            except BaseException as exc:
-                if isinstance(exc, httpx.TimeoutException):
-                    error = upstream_timeout_error(
-                        exc,
-                        read_timeout=self.cfg.read_timeout,
-                        connect_timeout=self.cfg.connect_timeout,
-                        stage="waiting for response headers",
-                    )
-                    self._note_route_result(
-                        name, False, error=str(error), stage="stream_connect",
-                    )
-                    self._release(name)
-                    raise error from exc
-                if isinstance(exc, Exception):
-                    self._note_route_result(
-                        name, False, error=f"{type(exc).__name__}: {exc}",
-                        stage="stream_connect",
-                    )
-                self._release(name)
+                name, inst = await self._select(
+                    body, exclude=exclude, allow_queue=not retried,
+                )
+            except OpenAIError:
+                if last_response is not None:
+                    # Failover found no spare node; the original upstream
+                    # capacity error is more useful than a queue error.
+                    return last_response
                 raise
-            if upstream.status_code >= 400:
-                return await self._forward_error(cm, upstream, name)
-
+            payload = dict(body)
+            if "@" in model:
+                payload["model"] = inst["model"]
+                self._inflight[name] = self._inflight.get(name, 0) + 1
+            url = inst["url"] + "/v1/chat/completions"
+            aggregate = not payload.get("stream")
             if aggregate:
-                collector = SseCompletionAggregator(payload, started=started)
+                payload["stream"] = True
+                stream_options = dict(payload.get("stream_options") or {})
+                stream_options["include_usage"] = True
+                payload["stream_options"] = stream_options
+            if payload.get("stream"):
                 try:
-                    async for _ in collector.iter_chunks(upstream):
-                        pass
-                    result = collector.finish()
-                    if "@" in model and isinstance(result, dict):
-                        result = dict(result)
-                        result["model"] = model
-                    self._record_usage(result)
-                    self._note_route_result(name, True, stage="request")
-                    return JSONResponse(result)
-                except Exception as exc:
+                    cm = client.stream("POST", url, json=payload)
+                    upstream = await cm.__aenter__()
+                except BaseException as exc:
                     if isinstance(exc, httpx.TimeoutException):
                         error = upstream_timeout_error(
                             exc,
                             read_timeout=self.cfg.read_timeout,
                             connect_timeout=self.cfg.connect_timeout,
-                            stage="non-streaming response",
+                            stage="waiting for response headers",
                         )
                         self._note_route_result(
-                            name, False, error=str(error), stage="request",
+                            name, False, error=str(error), stage="stream_connect",
                         )
+                        self._release(name)
                         raise error from exc
-                    error_text = str(exc) if isinstance(exc, OpenAIError) else (
-                        f"{type(exc).__name__}: {exc}"
-                    )
-                    self._note_route_result(
-                        name, False, error=error_text, stage="request",
-                    )
-                    raise
-                finally:
-                    await cm.__aexit__(None, None, None)
-                    self._release(name)
-
-            async def stream():
-                error_text = None
-                completed = False
-                try:
-                    async for chunk in upstream.aiter_bytes():
-                        if "@" in model:
-                            chunk = _restore_stream_model(chunk, model)
-                        sse_error = self._observe_sse(chunk)
-                        if sse_error and error_text is None:
-                            error_text = sse_error
-                        yield chunk
-                    completed = True
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    error_text = f"{type(exc).__name__}: {exc}"
-                    raise
-                finally:
-                    await cm.__aexit__(None, None, None)
-                    self._release(name)
-                    if error_text is not None:
+                    if isinstance(exc, Exception):
                         self._note_route_result(
-                            name, False, error=error_text, stage="stream",
+                            name, False, error=f"{type(exc).__name__}: {exc}",
+                            stage="stream_connect",
                         )
-                    elif completed:
-                        self._note_route_result(name, True, stage="stream")
+                    self._release(name)
+                    raise
+                if upstream.status_code >= 400:
+                    response, category = await self._forward_error(
+                        cm, upstream, name,
+                    )
+                    if (
+                        category == "capacity"
+                        and "@" not in model
+                        and not retried
+                    ):
+                        retried = True
+                        last_response = response
+                        exclude.add(name)
+                        async with self._route_lock:
+                            self._drop_affinity(model, name)
+                        log.info(
+                            "capacity failover model=%s from=%s; "
+                            "trying another node",
+                            model, name,
+                        )
+                        continue
+                    return response
 
-            return StreamingResponse(stream(), media_type="text/event-stream")
-        raise AssertionError("non-streaming requests use the aggregation path")
+                if aggregate:
+                    collector = SseCompletionAggregator(payload, started=started)
+                    try:
+                        async for _ in collector.iter_chunks(upstream):
+                            pass
+                        result = collector.finish()
+                        if "@" in model and isinstance(result, dict):
+                            result = dict(result)
+                            result["model"] = model
+                        self._record_usage(result)
+                        self._note_route_result(name, True, stage="request")
+                        return JSONResponse(result)
+                    except Exception as exc:
+                        if isinstance(exc, httpx.TimeoutException):
+                            error = upstream_timeout_error(
+                                exc,
+                                read_timeout=self.cfg.read_timeout,
+                                connect_timeout=self.cfg.connect_timeout,
+                                stage="non-streaming response",
+                            )
+                            self._note_route_result(
+                                name, False, error=str(error), stage="request",
+                            )
+                            raise error from exc
+                        error_text = str(exc) if isinstance(exc, OpenAIError) else (
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        self._note_route_result(
+                            name, False, error=error_text, stage="request",
+                        )
+                        raise
+                    finally:
+                        await cm.__aexit__(None, None, None)
+                        self._release(name)
+
+                async def stream():
+                    error_text = None
+                    completed = False
+                    try:
+                        async for chunk in upstream.aiter_bytes():
+                            if "@" in model:
+                                chunk = _restore_stream_model(chunk, model)
+                            sse_error = self._observe_sse(chunk)
+                            if sse_error and error_text is None:
+                                error_text = sse_error
+                            yield chunk
+                        completed = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        error_text = f"{type(exc).__name__}: {exc}"
+                        raise
+                    finally:
+                        await cm.__aexit__(None, None, None)
+                        self._release(name)
+                        if error_text is not None:
+                            self._note_route_result(
+                                name, False, error=error_text, stage="stream",
+                            )
+                        elif completed:
+                            self._note_route_result(name, True, stage="stream")
+
+                return StreamingResponse(stream(), media_type="text/event-stream")
+            raise AssertionError("non-streaming requests use the aggregation path")
 
     def _release_probe(self, name: str) -> None:
         self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)
@@ -1448,9 +1515,28 @@ class RouterBackend:
         if model:
             self._wake_waiter(model)
 
+    def _drop_affinity(self, model: str, name: str) -> None:
+        """Forget sticky routes to a node that just failed over.
+
+        Callers hold ``_route_lock``; selection and affinity writes share it.
+        Without this the very next selection would stick the same session
+        back onto the node that already returned a capacity error.
+        """
+        self._affinity = {
+            key: entry
+            for key, entry in self._affinity.items()
+            if not (key[0] == model and entry[0] == name)
+        }
+
     async def _forward_error(
         self, cm: Any, upstream: Any, name: str,
-    ) -> JSONResponse:
+    ) -> tuple[JSONResponse, str | None]:
+        """Render the upstream error and report its failure category.
+
+        The category tells the caller whether another node could help: only
+        pre-stream capacity errors are worth a failover.
+        """
+        category: str | None = None
         try:
             try:
                 data = await upstream.aread()
@@ -1464,13 +1550,16 @@ class RouterBackend:
                 self._note_route_result(
                     name, False, error=str(error), stage="stream_request",
                 )
-                return JSONResponse(error.to_dict(), status_code=504)
+                return JSONResponse(error.to_dict(), status_code=504), "timeout"
             status = upstream.status_code
             text = data.decode(errors="replace")
             try:
                 payload: Any = json.loads(data)
             except ValueError:
                 payload = {"error": {"message": text[:400]}}
+            category = classify_failure(
+                status, text[:500], stage="stream_request",
+            ).category
             self._note_route_result(
                 name,
                 False,
@@ -1481,7 +1570,7 @@ class RouterBackend:
         finally:
             await cm.__aexit__(None, None, None)
             self._release(name)
-        return JSONResponse(payload, status_code=status)
+        return JSONResponse(payload, status_code=status), category
 
     async def close(self) -> None:
         if self._probe_task is not None:

@@ -525,7 +525,13 @@ Rules:
 - Request-response failure is the final health signal. Three consecutive
   failures with the same normalized signature within 10 minutes trigger
   recovery; auth/login failures block immediately. Three failed repair
-  attempts block the node for manual retry.
+  attempts block the node for manual retry. Upstream **capacity** errors
+  (429/500/502/503/504/529 carrying a capacity marker) are excluded from this:
+  they mean the upstream model is overloaded, not that the node is broken, so
+  they never demote a ready node and never count toward a blocked repair. A
+  capacity failure during repair validation only schedules a short retry
+  (`capacity_retry_delays_s`, default 30/60/120 s) without incrementing the
+  repair attempt counter.
 - Recovery reuses healthy tabs and wrappers. It never restarts all healthy
   nodes to satisfy one switch.
 - Disable removes the model from routing first, waits for all in-flight
@@ -716,7 +722,14 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   account/model and skips it on later requests. Recovery probes run at
   5m, 15m, 30m, 1h, 2h, 4h, 8h and 12h; after 12h they continue every 6h
   until a complete HTTP 200 completion. Transport errors and 5xx responses
-  neither clear the cooldown nor reset its quota-derived schedule. Fixed
+  neither clear the cooldown nor reset its quota-derived schedule. A fast
+  recovery probe waits 10 s, but a slow model (measured TTFT above that,
+  currently `nim/moonshotai/kimi-k3.1-pro`) waits
+  `NIM_RECOVERY_PROBE_TIMEOUT_S` (default 120 s, capped by the model probe
+  timeout) so a slow-but-healthy account is not held in cooldown forever.
+  `NIM_RECOVERY_PROBE_MAX_INTERVAL_S` optionally caps the backoff schedule
+  (default `0` = uncapped historical schedule); when set, both the checkpoint
+  intervals and the persistent cadence are bounded by it. Fixed
   `@account-N` requests remain pinned. Metrics and the dashboard expose
   `rate_limit_state`, `rate_limit_age_s`, `consecutive_rate_limits`,
   `next_recovery_probe_in_s` and the last recovery result. If every automatic
@@ -751,6 +764,12 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `NIM_ROUTER_AFFINITY_TTL_S` changes the
   affinity expiry (default 300 s, aligned with idle page freezing).
   Explicit `@node` requests never fail over to another country.
+  A pre-stream upstream **capacity** error (429/500/502/503/504/529 with a
+  capacity marker) is retried once on a different healthy node: the failed
+  node is skipped, its sticky affinity is dropped so the session does not
+  stick back onto it, and the retry never joins the admission queue. If no
+  spare node is available the original upstream error is returned unchanged.
+  Pinned `@node` requests never fail over.
   When every candidate is already at its local in-flight limit, the router
   keeps the request in its own admission queue instead of forwarding it to a
   wrapper semaphore. A slot released by any candidate wakes one waiter, which

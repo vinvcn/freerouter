@@ -58,6 +58,7 @@ def _blank_node() -> dict[str, Any]:
     return {
         "phase": "idle",
         "attempts": 0,
+        "capacity_retries": 0,
         "signature": None,
         "category": None,
         "error": None,
@@ -693,6 +694,33 @@ class LifecycleManager:
         now = time.time()
         with self.store.lock:
             node_state = self._node_state(public_id, node.id)
+            if failure.category == "capacity":
+                # The upstream model is overloaded, not this node. Keep the
+                # short retry cadence, but never count it as a failed repair:
+                # three of these used to block the node for a manual retry.
+                delays = self.config.capacity_retry_delays_s
+                failures = int(node_state.get("capacity_retries") or 0) + 1
+                node_state.update({
+                    "signature": failure.signature,
+                    "category": failure.category,
+                    "error": failure.detail,
+                    "last_validation_ts": now,
+                    "capacity_retries": failures,
+                    "phase": "retry_wait",
+                    "next_retry_ts": now + delays[
+                        min(failures - 1, len(delays) - 1)
+                    ],
+                })
+                if preserve_tab:
+                    node_state["preserve_tab"] = True
+                self.store.models[public_id]["updated_ts"] = now
+                self.store.save_status()
+                log.warning(
+                    "node %s/%s upstream at capacity; retrying without "
+                    "counting a repair attempt: %s",
+                    spec.public_id, node.id, failure.detail,
+                )
+                return
             if node_state.get("signature") != failure.signature:
                 node_state["attempts"] = 0
             node_state["attempts"] = int(node_state.get("attempts") or 0) + 1
@@ -812,6 +840,7 @@ class LifecycleManager:
                 node.id,
                 phase="observing" if self.config.settle_s > 0 else "ready",
                 attempts=0,
+                capacity_retries=0,
                 signature=None,
                 category=None,
                 error=None,
@@ -862,7 +891,10 @@ class LifecycleManager:
             category = remote.get("category")
             consecutive = int(remote.get("consecutive") or 0)
             last_failure_age = float(remote.get("last_failure_age_s") or 0)
-            if category in {"rate_limit", "upstream_4xx"}:
+            if category in {"rate_limit", "upstream_4xx", "capacity"}:
+                # Upstream overload says nothing about this node's health.
+                # Removing nodes for it took the whole model offline during
+                # one capacity storm, and every retry then failed again.
                 signature = None
             if (
                 signature

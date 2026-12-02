@@ -242,7 +242,45 @@ class FakeClient:
 
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
+URL2 = "http://127.0.0.1:8001/v1/chat/completions"
 NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+KIMI = "playground/moonshotai/kimi-k3.1-pro"
+CAPACITY_529 = {
+    "error": {
+        "message": "upstream HTTP 529: Unknown status code [529]",
+        "type": "server_error",
+        "code": "upstream_capacity",
+    }
+}
+OK_SSE = (
+    b'data: {"id":"1","created":1,"model":"moonshotai/kimi-k3.1-pro",'
+    b'"choices":[{"index":0,"delta":{"content":"answer"},'
+    b'"finish_reason":"stop"}]}\n\n',
+    b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
+    b"data: [DONE]\n\n",
+)
+
+
+def make_two_node_router(tmp_path, monkeypatch, responses):
+    """Two healthy Kimi wrappers sharing one router."""
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    make_instance(tmp_path, "kimi-k3.1-pro-vietnam01", 8001)
+    fake = FakeClient(responses)
+    monkeypatch.setattr(RouterBackend, "_get_client", lambda self: fake)
+    cfg = Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    )
+    backend = RouterBackend(cfg)
+    backend._health_cache = {
+        name: (True, time.monotonic()) for name in backend.instances
+    }
+    app = create_app(cfg, backend=backend)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    return backend, client, fake
 
 
 def make_router_app(
@@ -342,6 +380,165 @@ async def test_upstream_http_error_counts_one_request_and_one_error(
     assert metrics["requests_total"] == 1
     assert metrics["errors_total"] == 1
     assert metrics["active_streams"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_capacity_error_fails_over_to_another_node(
+    tmp_path, monkeypatch, stream: bool,
+) -> None:
+    """A pre-stream 529 is retried once on a different node, not returned."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(503, payload=CAPACITY_529),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    body = {
+        "model": KIMI,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    }
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200
+    assert len(fake.stream_calls) == 2
+    # The second call went to the other wrapper, never the failed one again.
+    assert fake.stream_calls[0][0] == KIMI
+    inflight = backend.routing_metrics()["inflight"]
+    assert all(value == 0 for value in inflight.values())
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_capacity_failover_is_bounded_to_one_retry(
+    tmp_path, monkeypatch,
+) -> None:
+    """Two overloaded nodes surface the upstream error instead of looping."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(503, payload=CAPACITY_529),
+        URL2: FakeStreamResponse(503, payload=CAPACITY_529),
+    })
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "upstream_capacity"
+    assert len(fake.stream_calls) == 2
+    assert all(
+        value == 0 for value in backend.routing_metrics()["inflight"].values()
+    )
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_pinned_node_never_fails_over_on_capacity(
+    tmp_path, monkeypatch,
+) -> None:
+    """``@node`` pins keep their explicit no-failover contract."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(503, payload=CAPACITY_529),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    body = {
+        "model": f"{KIMI}@ph01",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 503
+    assert len(fake.stream_calls) == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_capacity_failover_drops_sticky_affinity(
+    tmp_path, monkeypatch,
+) -> None:
+    """The next turn must not stick back onto the node that returned 529."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(503, payload=CAPACITY_529),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200
+    # Affinity now points at the surviving node, not the failed one.
+    survivors = {
+        entry[0] for (model, _), entry in backend._affinity.items()
+        if model == KIMI
+    }
+    assert survivors == {"kimi-k3.1-pro-vietnam01"}
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_non_capacity_error_does_not_fail_over(
+    tmp_path, monkeypatch,
+) -> None:
+    """A bad request is the caller's problem; another node cannot fix it."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(
+            400, payload={"error": {"message": "invalid request"}},
+        ),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 400
+    assert len(fake.stream_calls) == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_capacity_retry_does_not_wait_in_the_admission_queue(
+    tmp_path, monkeypatch,
+) -> None:
+    """Failover must not sit behind requests already queued for a slot."""
+    backend, client, fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(503, payload=CAPACITY_529),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    # The surviving node is already full; a retry that queued would hang.
+    backend._inflight["kimi-k3.1-pro-vietnam01"] = 2
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}
+    r = await client.post("/v1/chat/completions", json=body)
+    # No spare slot: the original upstream capacity error is returned
+    # immediately rather than waiting for a queue slot.
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "upstream_capacity"
+    assert backend._queued_now == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_capacity_with_a_single_node_returns_the_original_error(
+    tmp_path, monkeypatch,
+) -> None:
+    """No failover target: the upstream error is returned as-is, once."""
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    fake = FakeClient({URL: FakeStreamResponse(503, payload=CAPACITY_529)})
+    monkeypatch.setattr(RouterBackend, "_get_client", lambda self: fake)
+    cfg = Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    )
+    backend = RouterBackend(cfg)
+    backend._health_cache = {
+        name: (True, time.monotonic()) for name in backend.instances
+    }
+    app = create_app(cfg, backend=backend)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "hi"}]}
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "upstream_capacity"
+    assert len(fake.stream_calls) == 1
     await client.aclose()
     await backend.close()
 
@@ -1462,6 +1659,95 @@ async def test_nim_recovery_probe_429_follows_checkpoint_schedule(
         await pool.recover_due()
         state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
         assert state["next_recovery_probe_ts"] == expected_next + 21600
+    await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,expected_timeout", [
+    ("nim/moonshotai/kimi-k3.1-pro", 120.0),
+    ("nim/z-ai/glm-5.3-flash", 10.0),
+])
+async def test_nim_recovery_probe_timeout_matches_model_latency(
+    monkeypatch, model, expected_timeout,
+) -> None:
+    """A slow model must get a recovery window longer than its own TTFT."""
+    pool = NimKeyPool(Config(), ["k1"])
+    assert pool.recovery_timeout(model) == expected_timeout
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_slow_model_recovery_probe_uses_longer_timeout(
+    monkeypatch,
+) -> None:
+    """Regression: the 10 s probe kept Kimi accounts limited for hours."""
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+    timeouts: list[float | None] = []
+
+    class RecoveryClient:
+        def __init__(self) -> None:
+            self.response = FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            timeouts.append(timeout)
+            return self.response
+
+    fake = RecoveryClient()
+    pool = NimKeyPool(Config(), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: fake)
+    base = "nim/moonshotai/kimi-k3.1-pro"
+    body = {"model": base, "messages": [{"role": "user", "content": "hi"}]}
+    assert (await pool.forward(body, base, None)).status_code == 429
+
+    clock[0] += 300
+    fake.response = FakeStreamResponse(200, (
+        b'data: {"id":"1","created":1,"model":"moonshotai/kimi-k3.1-pro",'
+        b'"choices":[{"index":0,"delta":{"content":"ok"},'
+        b'"finish_reason":"stop"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    await pool.recover_due()
+
+    # The business request passes no timeout; only the recovery probe does.
+    assert timeouts[-1] == 120.0
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["rate_limit_state"] == "available"
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_recovery_backoff_cap_retests_within_the_cap(
+    monkeypatch,
+) -> None:
+    """An opted-in cap bounds how long an account can stay limited."""
+    clock = [1000.0]
+    monkeypatch.setattr(nim_pool.time, "time", lambda: clock[0])
+
+    class AlwaysLimitedClient:
+        def stream(self, method: str, url: str, json: Any = None, headers: dict | None = None, timeout: float | None = None):
+            return FakeStreamResponse(
+                429, payload={"status": 429, "title": "Too Many Requests"},
+            )
+
+    pool = NimKeyPool(Config(nim_recovery_probe_max_interval_s=900.0), ["k1"])
+    monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: AlwaysLimitedClient())
+    base = "nim/z-ai/glm-5.3-flash"
+    body = {"model": base, "messages": [{"role": "user", "content": "hi"}]}
+    assert (await pool.forward(body, base, None)).status_code == 429
+
+    # Far past every historical checkpoint, the probe still runs at cap pace.
+    clock[0] = 100000.0
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["next_recovery_probe_ts"] - clock[0] <= 900.0
+
+    clock[0] = state["next_recovery_probe_ts"]
+    await pool.recover_due()
+    state = pool.snapshot()["models_state"][base]["accounts"]["account-1"]
+    assert state["next_recovery_probe_ts"] - clock[0] <= 900.0
     await pool.close()
 
 

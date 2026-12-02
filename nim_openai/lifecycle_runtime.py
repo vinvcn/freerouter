@@ -100,6 +100,10 @@ class LifecycleConfig:
     drain_timeout_s: float = 120.0
     validation_timeout_s: float = 150.0
     retry_delays_s: tuple[float, ...] = (300.0, 900.0, 1800.0)
+    # Upstream overload is not a broken node. A short soft cooldown replaces
+    # the repair backoff, and the node never accumulates repair attempts, so
+    # it can never end up blocked waiting for a manual retry.
+    capacity_retry_delays_s: tuple[float, ...] = (30.0, 60.0, 120.0)
     systemd_unit_dir: str = "~/.config/systemd/user"
 
     @property

@@ -69,7 +69,13 @@ _ACCOUNT_RE = re.compile(r"account-(\d+)")
 _RECOVERY_CHECKPOINTS_S = (300, 900, 1800, 3600, 7200, 14400, 28800, 43200)
 _PERSISTENT_PROBE_INTERVAL_S = 6 * 3600
 _RECOVERY_BATCH_SIZE = 2
-_RECOVERY_TIMEOUT_S = 10.0
+_RECOVERY_TIMEOUT_S = 10.0  # Fast-model default; see recovery_timeout().
+# Models whose healthy TTFT is far above the fast default. Measured on
+# 2026-12-01: kimi-k3.1-pro answers in 30-250 s, so a 10 s recovery probe
+# always ended in transport_error and the account stayed limited for hours.
+_SLOW_MODELS = frozenset({
+    "nim/moonshotai/kimi-k3.1-pro",
+})
 
 
 def parse_api_keys(text: str) -> list[str]:
@@ -522,7 +528,7 @@ class NimKeyPool:
                 url=NIM_UPSTREAM,
                 payload=payload,
                 headers={"authorization": f"Bearer {self.keys[index]}"},
-                timeout=min(_RECOVERY_TIMEOUT_S, self.cfg.nim_probe_timeout_s),
+                timeout=self.recovery_timeout(model),
             )
             checked_at = time.time()
             leaf.last_recovery_probe_ts = checked_at
@@ -618,11 +624,26 @@ class NimKeyPool:
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
 
+    def recovery_timeout(self, model: str) -> float:
+        """Recovery probes wait as long as a healthy model needs to answer."""
+        if model in _SLOW_MODELS:
+            return min(
+                self.cfg.nim_recovery_probe_timeout_s,
+                self.cfg.nim_probe_timeout_s,
+            )
+        return min(_RECOVERY_TIMEOUT_S, self.cfg.nim_probe_timeout_s)
+
     def _next_recovery_probe(self, limited_since: float, now: float) -> float:
+        cap = self.cfg.nim_recovery_probe_max_interval_s
         for checkpoint in _RECOVERY_CHECKPOINTS_S:
+            if cap > 0:
+                checkpoint = min(checkpoint, cap)
             candidate = limited_since + checkpoint
             if candidate > now:
                 return candidate
+        if cap > 0:
+            # The durable "persistent" cadence must not defeat the cap.
+            return now + min(_PERSISTENT_PROBE_INTERVAL_S, cap)
         return now + _PERSISTENT_PROBE_INTERVAL_S
 
     def _evict_affinity(self, model: str, index: int) -> None:

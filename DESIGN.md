@@ -318,7 +318,7 @@ directly.
 | `Captcha required` | 502 | `upstream_error` | no |
 | Playground upstream 429 | 429 | `rate_limit_error` | two retries, jittered backoff |
 | NIM pool 429 | 429 | upstream body / `account_pool_exhausted` | no inline retry; cool `(model, account)` and recover by timed probe |
-| Upstream capacity 500/502/503/504 | 503 after three attempts | `server_error` / `upstream_capacity` | two retries, full jitter up to 2s/6s/15s |
+| Upstream capacity 500/502/503/504/529 | 503 after three wrapper attempts | `server_error` / `upstream_capacity` | two wrapper retries, full jitter up to 2s/6s; router then fails over to one other node |
 | Upstream timeout | 504 | `timeout_error` | maybe |
 | Router queue wait expired | 503 | `server_error` / `queue_timeout` | yes, after capacity frees |
 | Router queue at `NIM_ROUTER_QUEUE_MAX` | 503 | `server_error` / `router_busy` | yes, later |
@@ -347,6 +347,19 @@ directly.
    the first freed slot is assigned to the oldest waiter regardless of node.
    Pinned `@node` traffic and monitor probes never wait: they keep their
    existing dispatch semantics and may still queue inside one wrapper.
+10. Upstream overload is not a node failure. A pre-stream capacity error
+    (429/500/502/503/504/529 with a capacity marker) is retried once on a
+    different node, skipping the failed node and dropping its sticky
+    affinity; the retry never joins the admission queue. If no spare node is
+    available the original upstream error is returned. Pinned `@node` requests
+    never fail over. The lifecycle controller never demotes or blocks a node
+    for capacity errors, and a capacity failure during repair validation does
+    not count as a failed repair attempt.
+11. NIM rate-limit recovery probes wait as long as the model needs to answer.
+    Slow models (measured TTFT above the fast default) use
+    `NIM_RECOVERY_PROBE_TIMEOUT_S` instead of the 10 s fast-model probe, so a
+    slow-but-healthy account is not held in cooldown forever.
+    `NIM_RECOVERY_PROBE_MAX_INTERVAL_S` optionally caps the backoff schedule.
 
 ## 11. Implementation notes
 

@@ -68,6 +68,7 @@ def make_config(tmp_path: Path) -> LifecycleConfig:
         drain_timeout_s=1,
         validation_timeout_s=2,
         retry_delays_s=(0, 0, 0),
+        capacity_retry_delays_s=(0, 0, 0),
     )
 
 
@@ -78,6 +79,7 @@ class FakeRuntime(BaseRuntime):
         self.wrappers: set[str] = set()
         self.tabs: set[str] = set()
         self.fail_validation: set[str] = set()
+        self.capacity_validation: set[str] = set()
         self.fail_stop: set[str] = set()
         self.active: dict[str, int] = {}
         self.validation_calls: dict[str, int] = {}
@@ -140,6 +142,16 @@ class FakeRuntime(BaseRuntime):
         key = self.key(model, node)
         self.validation_calls[key] = self.validation_calls.get(key, 0) + 1
         self.calls.append(("validate", model.public_id, node.id))
+        if node.id in self.capacity_validation:
+            raise LifecycleFailure(
+                classify_failure(
+                    503,
+                    '{"error":{"message":"upstream HTTP 529: Unknown status '
+                    'code [529]","type":"server_error",'
+                    '"code":"upstream_capacity"}}',
+                    stage="validation",
+                )
+            )
         if node.id in self.fail_validation:
             raise LifecycleFailure(
                 classify_failure(None, "captcha tab stuck", stage="validation")
@@ -352,6 +364,76 @@ def test_node_failure_degrades_and_recovers(tmp_path, monkeypatch) -> None:
             call[0] == "wrapper-start" and call[2] == "ph01"
             for call in runtime.calls
         )
+    finally:
+        manager.stop()
+
+
+def test_capacity_validation_failure_never_blocks_the_node(tmp_path, monkeypatch) -> None:
+    """Upstream overload during repair must not count as a failed repair.
+
+    Before this, three 529 responses blocked the node for a manual retry and
+    the model went offline even though the node itself was healthy.
+    """
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    runtime.capacity_validation.add("ph01")
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.start()
+    try:
+        manager.set_desired(KIMI, True)
+        # Give the controller enough polls to fail well past three attempts.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            node = manager.snapshot()["models"][0]["nodes"][0]
+            assert node["phase"] != "blocked"
+            assert node["attempts"] == 0
+            time.sleep(0.1)
+        node = manager.snapshot()["models"][0]["nodes"][0]
+        assert node["phase"] == "retry_wait"
+        assert node["category"] == "capacity"
+        assert node["capacity_retries"] >= 3
+        # Once upstream has capacity again the node recovers on its own.
+        runtime.capacity_validation.clear()
+        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        node = manager.snapshot()["models"][0]["nodes"][0]
+        assert node["phase"] == "ready"
+        assert node["capacity_retries"] == 0
+    finally:
+        manager.stop()
+
+
+def test_capacity_request_failures_do_not_remove_a_ready_node(
+    tmp_path, monkeypatch,
+) -> None:
+    """Business 529s must not demote a node: every node sees the same storm."""
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.start()
+    try:
+        manager.set_desired(KIMI, True)
+        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        now = time.time()
+        install_router_failures(monkeypatch, {
+            "kimi-k3.1-pro-ph01": {
+                "signature": "capacity",
+                "category": "capacity",
+                "detail": "upstream HTTP 529: Unknown status code [529]",
+                "consecutive": 3,
+                "last_failure_age_s": 1,
+                "failure_age_s": 5,
+                "last_failure_ts": now,
+            }
+        })
+        # The node stays routable instead of entering the repair loop.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            node = manager.snapshot()["models"][0]["nodes"][0]
+            assert node["phase"] == "ready"
+            assert manager.snapshot()["models"][0]["phase"] == "ready"
+            time.sleep(0.1)
     finally:
         manager.stop()
 

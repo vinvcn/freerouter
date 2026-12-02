@@ -106,6 +106,19 @@ class Config:
     nim_probe_max_tokens: int = int(
         os.environ.get("NIM_PROBE_MAX_TOKENS", "100")
     )
+    # A rate-limit recovery probe must wait at least as long as a healthy
+    # model needs to produce its first token. A single global 10 s limit
+    # marked every slow model as "still limited" forever, so accounts never
+    # left cooldown even though business traffic on them would succeed.
+    nim_recovery_probe_timeout_s: float = float(
+        os.environ.get("NIM_RECOVERY_PROBE_TIMEOUT_S", "120")
+    )
+    # Optional cooldown backoff cap for a limited account. 0 keeps the
+    # historical uncapped checkpoint schedule; production sets a cap so a
+    # recovered account is re-tested within minutes, not after half a day.
+    nim_recovery_probe_max_interval_s: float = float(
+        os.environ.get("NIM_RECOVERY_PROBE_MAX_INTERVAL_S", "0")
+    )
 
     # idle page freeze (save CPU when no requests are in flight)
     freeze_idle: bool = False
