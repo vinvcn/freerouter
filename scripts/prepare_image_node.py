@@ -107,7 +107,7 @@ async def main(args: argparse.Namespace) -> int:
         destination.parent.mkdir(parents=True, exist_ok=True)
         import os
 
-        runtime_registry = Path(f".tmp/{args.node_label}-pages.json")
+        runtime_registry = args.runtime_dir / f"{args.node_label}-pages.json"
         runtime_registry.parent.mkdir(parents=True, exist_ok=True)
         temporary = runtime_registry.with_suffix(".tmp")
         temporary.write_text(
@@ -160,6 +160,7 @@ if __name__ == "__main__":
     parser.add_argument("--node-label", default="Hongkong-02")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--include-unavailable", action="store_true")
+    parser.add_argument("--runtime-dir", type=Path, default=Path(".tmp"))
     parser.add_argument(
         "--output", default=".tmp/image-acceptance/pages.json"
     )
