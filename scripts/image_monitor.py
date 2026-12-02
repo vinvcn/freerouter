@@ -14,9 +14,11 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -26,7 +28,9 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.image_node import ports_for_base
+sys.path.insert(0, str(ROOT / "scripts"))
+from image_systemd import private_directory, reject_symlink_path
+from image_node import ports_for_base
 
 UNITS = [
     "nim-image-frontend.service",
@@ -140,12 +144,154 @@ def check(base_url: str, key: str, *, port_base: int = 21240) -> dict:
     return report
 
 
+def _fingerprint(report: dict) -> str:
+    import hashlib
+
+    payload = {
+        "severity": report["severity"],
+        "findings": sorted(report["findings"]),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _load_alert_state(path: Path) -> dict:
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW
+        )
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) & 0o077
+        ):
+            raise RuntimeError("monitor alert state must be a private regular file")
+        state = json.load(handle)
+    if not isinstance(state, dict):
+        raise RuntimeError("monitor alert state must be a JSON object")
+    if (
+        not isinstance(state.get("consecutive_failures", 0), int)
+        or state.get("consecutive_failures", 0) < 0
+        or not isinstance(state.get("alerting", False), bool)
+        or not isinstance(state.get("fingerprint"), str)
+    ):
+        raise RuntimeError("monitor alert state has invalid fields")
+    return state
+
+
+def _save_alert_state(path: Path, state: dict) -> None:
+    import secrets
+
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise RuntimeError("monitor alert state was replaced during commit")
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def update_alert_state(
+    path: Path, report: dict, *, required_failures: int
+) -> None:
+    """Serialize policy transitions, flush the journal, then commit state."""
+    lock_path = path.with_name(f".{path.name}.lock")
+    descriptor = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "r+", encoding="utf-8") as lock:
+        info = os.fstat(lock.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) & 0o077
+        ):
+            raise RuntimeError("monitor alert lock must be a private regular file")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = _load_alert_state(path)
+        next_state, event = apply_alert_policy(
+            report, state, required_failures=required_failures
+        )
+        report["alert"] = event
+        print(json.dumps(report, indent=2), flush=True)
+        _save_alert_state(path, next_state)
+
+
+def apply_alert_policy(
+    report: dict, state: dict, *, required_failures: int = 3
+) -> tuple[dict, dict]:
+    """Return the next private state and a journal-only transition event."""
+    fingerprint = _fingerprint(report)
+    healthy = report["healthy"]
+    previous_fingerprint = state.get("fingerprint")
+    consecutive = (
+        state.get("consecutive_failures", 0) + 1
+        if not healthy and previous_fingerprint == fingerprint
+        else 1
+    )
+    was_alerting = state.get("alerting", False)
+    next_state = {
+        "fingerprint": fingerprint,
+        "consecutive_failures": 0 if healthy else consecutive,
+        "alerting": was_alerting,
+    }
+    event = {
+        "event": "observation",
+        "healthy": healthy,
+        "severity": report["severity"],
+        "consecutive_failures": next_state["consecutive_failures"],
+        "notify": False,
+        "findings": report["findings"],
+    }
+    if healthy:
+        next_state["alerting"] = False
+        if was_alerting:
+            event.update(event="recovered", notify=True)
+    elif not was_alerting and consecutive >= required_failures:
+        next_state["alerting"] = True
+        event.update(event="alert", notify=True)
+    elif was_alerting and previous_fingerprint != fingerprint:
+        event["event"] = "alert_update"
+    return next_state, event
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:21240")
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--port-base", type=int, default=21240)
+    parser.add_argument("--state-file", type=Path)
+    parser.add_argument("--required-failures", type=int, default=3)
     args = parser.parse_args()
+    if args.required_failures < 1:
+        parser.error("--required-failures must be positive")
 
     key_path = args.key_file or Path(
         os.environ.get("NIM_IMAGE_API_KEY_FILE", str(ROOT / ".tmp/image-api-key"))
@@ -155,7 +301,14 @@ def main() -> None:
         raise SystemExit("local API key is empty")
 
     report = check(args.base_url, key, port_base=args.port_base)
-    print(json.dumps(report, indent=2))
+    if args.state_file is not None:
+        reject_symlink_path(args.state_file.parent)
+        private_directory(args.state_file.parent)
+        update_alert_state(
+            args.state_file, report, required_failures=args.required_failures
+        )
+    else:
+        print(json.dumps(report, indent=2))
     sys.exit(report["exit_code"])
 
 
