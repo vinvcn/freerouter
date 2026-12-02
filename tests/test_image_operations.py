@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,16 @@ def test_changed_failure_does_not_inherit_old_consecutive_count():
     state, event = apply_alert_policy(report("critical", ["new_failure"]), state)
     assert state["consecutive_failures"] == 1
     assert event["notify"] is False
+
+
+def test_release_requirements_include_runtime_dependencies():
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert re.search(r"^psutil>=", requirements, re.MULTILINE)
+    assert re.search(r"^PyYAML>=", requirements, re.MULTILINE)
+    import nim_openai.image_resources
+    import scripts.image_node
+    assert nim_openai.image_resources.psutil is not None
+    assert scripts.image_node.yaml is not None
 
 
 def test_operations_render_is_passive_and_retention_is_dry_run(tmp_path: Path):
