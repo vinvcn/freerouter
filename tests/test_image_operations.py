@@ -139,6 +139,34 @@ def test_operations_shell_respects_explicit_release_python(tmp_path: Path):
         assert f"ExecStart={python.resolve()} " in (units / name).read_text()
 
 
+def test_systemd_shell_respects_explicit_release_python(tmp_path: Path):
+    runtime = tmp_path / "runtime"
+    units = tmp_path / "units"
+    source = tmp_path / "subscription.yaml"
+    source.write_text(
+        "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n",
+        encoding="utf-8",
+    )
+    python = tmp_path / "release-python"
+    python.symlink_to(sys.executable)
+    subprocess.run(
+        ["bash", "scripts/image-systemd.sh", "--render-only"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "NIM_IMAGE_RUNTIME_DIR": str(runtime),
+            "NIM_IMAGE_UNIT_DIR": str(units),
+            "NIM_IMAGE_PYTHON": str(python),
+            "NIM_IMAGE_EGRESS_SOURCE": str(source),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for path in units.iterdir():
+        assert f"{python.resolve()} " in path.read_text()
+
+
 def test_monitor_state_cli_is_private_and_does_not_require_a_stack(tmp_path: Path):
     key = tmp_path / "key"
     key.write_text("fixture-not-a-production-secret\n", encoding="utf-8")

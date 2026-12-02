@@ -7,7 +7,7 @@ ROOT=$PWD
 UNIT_DIR=${NIM_IMAGE_UNIT_DIR:-"$ROOT/.tmp/systemd/user"}
 PORT_BASE=${NIM_IMAGE_PORT_BASE:-21240}
 RUNTIME=${NIM_IMAGE_RUNTIME_DIR:-"$ROOT/.tmp"}
-PYTHON=${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}
+PYTHON=${NIM_IMAGE_SYSTEMD_PYTHON:-${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}}
 
 if [ "${1:-}" != "--render-only" ] || [ "$#" -ne 1 ]; then
     printf 'only --render-only is supported; installation requires a separate review\n' >&2
