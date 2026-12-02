@@ -81,6 +81,27 @@ def test_output_dir_symlink_is_rejected(tmp_path: Path):
     assert result.returncode != 0
 
 
+def test_ancestor_symlink_is_rejected_without_touching_target(tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    make_image(outside, "secret.jpg", age_hours=100)
+    parent = tmp_path / "parent"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--output-dir",
+            str(parent / "outside"),
+            "--execute",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert (outside / "secret.jpg").exists()
+
+
 def test_safe_unlink_rejects_inode_replacement(tmp_path: Path):
     """File replaced between scan and unlink must not be deleted."""
     make_image(tmp_path, "old.jpg", age_hours=25)
@@ -108,6 +129,101 @@ def test_safe_unlink_rejects_mtime_change(tmp_path: Path):
         (tmp_path / "old.jpg").touch()
         assert safe_unlink(fd, expired[0], now=NOW, retention_s=24 * 3600) is False
         assert (tmp_path / "old.jpg").exists()
+    finally:
+        os.close(fd)
+
+
+def test_post_validation_replacement_is_preserved(
+    tmp_path: Path, monkeypatch
+):
+    """A new file taking the old name after validation must survive unlink."""
+    import scripts.image_retention as retention
+
+    make_image(tmp_path, "old.jpg", age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW, retention_s=24 * 3600)
+        original_rename = retention.os.rename
+        replaced = False
+
+        def replace_after_quarantine(src, dst, **kwargs):
+            nonlocal replaced
+            original_rename(src, dst, **kwargs)
+            if not replaced:
+                make_image(tmp_path, "old.jpg", age_hours=0)
+                replaced = True
+
+        monkeypatch.setattr(retention.os, "rename", replace_after_quarantine)
+        assert safe_unlink(fd, expired[0], now=NOW, retention_s=24 * 3600)
+        assert (tmp_path / "old.jpg").read_bytes() == b"\xff\xd8\xff\xd9"
+        assert (tmp_path / "old.jpg").stat().st_mtime >= NOW - 60
+    finally:
+        os.close(fd)
+
+
+def test_failed_validation_restore_does_not_replace_new_output(
+    tmp_path: Path, monkeypatch
+):
+    import scripts.image_retention as retention
+
+    make_image(tmp_path, "old.jpg", age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW, retention_s=24 * 3600)
+        original_stat = retention.os.stat
+        quarantine = None
+        replacement = None
+
+        def stat_with_replacement(name, **kwargs):
+            nonlocal quarantine, replacement
+            if str(name).startswith(".image-retention-"):
+                quarantine = str(name)
+                replacement = make_image(tmp_path, "old.jpg", age_hours=0)
+                os.link(tmp_path / quarantine, tmp_path / "hardlink")
+            return original_stat(name, **kwargs)
+
+        monkeypatch.setattr(retention.os, "stat", stat_with_replacement)
+        assert not safe_unlink(fd, expired[0], now=NOW, retention_s=24 * 3600)
+        assert replacement is not None and replacement.exists()
+        assert (tmp_path / "old.jpg").stat().st_ino == replacement.stat().st_ino
+        assert quarantine is not None and (tmp_path / quarantine).exists()
+        (tmp_path / "hardlink").unlink()
+        (tmp_path / quarantine).unlink()
+    finally:
+        os.close(fd)
+
+
+def test_normal_hidden_image_is_not_treated_as_quarantine(tmp_path: Path):
+    make_image(tmp_path, ".image-retention-keep.png", age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW + 2 * 3600, retention_s=48 * 3600)
+        assert expired == []
+        assert not safe_unlink(
+            fd,
+            {
+                "name": ".image-retention-keep.png",
+                "quarantined": True,
+            },
+            now=NOW + 2 * 3600,
+            retention_s=48 * 3600,
+        )
+        assert (tmp_path / ".image-retention-keep.png").exists()
+    finally:
+        os.close(fd)
+
+
+def test_stale_quarantine_is_removed_only_when_unchanged(tmp_path: Path):
+    name = ".image-retention-" + "a" * 32
+    make_image(tmp_path, name, age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        # Advance the injected clock so the recent ctime becomes stale too.
+        later = NOW + 2 * 3600
+        expired = scan_expired(fd, now=later, retention_s=24 * 3600)
+        assert len(expired) == 1 and expired[0]["quarantined"]
+        assert safe_unlink(fd, expired[0], now=later, retention_s=24 * 3600)
+        assert not (tmp_path / name).exists()
     finally:
         os.close(fd)
 
