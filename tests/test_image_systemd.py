@@ -209,6 +209,9 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
             text=True,
         )
     xvfb = contents["nim-image-xvfb.service"]
+    assert "scripts/image-xvfb-prestart.sh" in xvfb
+    assert "scripts/xvfb-prestart.sh" not in xvfb
+    assert "wait-display --display :13" in xvfb
     assert (
         "start --no-block nim-image-chrome@1.service nim-image-chrome@2.service"
         in xvfb
@@ -238,6 +241,7 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
         assert f"--state-dir {runtime}/state/worker-{index}" in worker
         proxy = contents[f"nim-image-mihomo@{index}.service"]
         assert "check-private-file" in proxy
+        assert f"wait-port --port {21240 + (index - 1) * 4 + 2}" in proxy
         assert "SuccessExitStatus=" not in proxy
         assert f"start --no-block nim-image-chrome@{index}.service" in proxy
     assert stat.S_IMODE((runtime / "image-api-key").stat().st_mode) == 0o600
@@ -270,6 +274,116 @@ def test_render_refuses_real_user_unit_directory(rendered_stack):
     assert result.returncode != 0
     assert "refuses to write the real user unit directory" in result.stderr
     assert not real_unit_dir.exists()
+
+
+def test_shared_production_xvfb_prestart_is_unchanged():
+    original = subprocess.check_output(
+        ["git", "show", "origin/main:scripts/xvfb-prestart.sh"], cwd=ROOT, text=True
+    )
+    assert (ROOT / "scripts/xvfb-prestart.sh").read_text() == original
+
+
+def test_render_refuses_symlink_unit_output_and_runtime(rendered_stack, tmp_path):
+    _, runtime, _ = rendered_stack
+    source = tmp_path / "subscription.yaml"
+    source.write_text(
+        "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n"
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    units = tmp_path / "unit-dir"
+    units.mkdir()
+    link = units / "nim-image-frontend.service"
+    target = outside / "do-not-overwrite"
+    target.write_text("preserve")
+    link.symlink_to(target)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/image_systemd.py",
+            "render-only",
+            "--runtime",
+            str(runtime),
+            "--unit-dir",
+            str(units),
+            "--egress-source",
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert target.read_text() == "preserve"
+    runtime_link = tmp_path / "runtime-link"
+    runtime_link.symlink_to(outside, target_is_directory=True)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/image_systemd.py",
+            "render-only",
+            "--runtime",
+            str(runtime_link),
+            "--unit-dir",
+            str(tmp_path / "other-units"),
+            "--egress-source",
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "real directory, not a symlink" in result.stderr
+    assert not (outside / "image-api-key").exists()
+    private_runtime = tmp_path / "private-runtime"
+    (private_runtime / "egress").mkdir(parents=True)
+    (private_runtime / "egress/worker-1").symlink_to(
+        outside, target_is_directory=True
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/image_systemd.py",
+            "render-only",
+            "--runtime",
+            str(private_runtime),
+            "--unit-dir",
+            str(tmp_path / "egress-units"),
+            "--egress-source",
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "real directory, not a symlink" in result.stderr
+    assert not (outside / "mihomo.yaml").exists()
+    config = private_runtime / "egress/worker-1"
+    config.unlink()
+    config.mkdir()
+    target = outside / "mihomo.yaml"
+    target.write_text("preserve")
+    (config / "mihomo.yaml").symlink_to(target)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/image_systemd.py",
+            "render-only",
+            "--runtime",
+            str(private_runtime),
+            "--unit-dir",
+            str(tmp_path / "config-units"),
+            "--egress-source",
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert target.read_text() == "preserve"
 
 
 def test_private_file_check_rejects_group_access_and_symlinks(tmp_path):

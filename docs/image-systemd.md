@@ -46,7 +46,8 @@ text**:
   Xvfb `ExecStartPost` starts both Chromes; mihomo `ExecStartPost` starts its
   Chrome; Chrome `ExecStartPost` prepares the
   pages and then starts its worker. `Restart=on-failure` recovers an exited
-  mihomo or Chrome. This avoids the destructive transaction seen when
+  mihomo or Chrome; Xvfb and workers also use `Restart=on-failure` for their
+  own unexpected exits. This avoids the destructive transaction seen when
   `Upholds` tried to start a worker while its bound mihomo still had a stop
   job queued. `BindsTo` handles dependency loss; `Upholds` is not used.
   Mihomo's clean SIGTERM is intentionally not restarted: `BindsTo` stops its
@@ -60,6 +61,10 @@ text**:
 - `PrivateTmp` is intentionally disabled: Xvfb and Chrome must share the host
   `/tmp/.X11-unix` socket. The independent display, Xauthority, runtime
   directory, and loopback-only listeners provide the isolation boundary.
+  `image-xvfb-prestart.sh` is Images-only; the production
+  `scripts/xvfb-prestart.sh` and `nim-xvfb.service` are unchanged. Xvfb and
+  mihomo `ExecStartPost` commands wait for the owned X socket/proxy listener
+  before starting downstream units.
 - Only the frontend has `WantedBy=default.target`. If an installation is later
   approved, only that root is enabled. No `graphical-session.target` dependency
   is introduced.
@@ -100,12 +105,14 @@ The renderer:
    fails closed.
 3. Creates private output, browser, probe, and state directories. It never
    installs or reloads units. A unit directory equal to or under the real
-   `~/.config/systemd/user` is rejected.
+   `~/.config/systemd/user` is rejected. Runtime/output paths and rendered
+   unit files must be owned real directories/files, never symlinks.
 4. Passes only `--local-api-key-file PATH`; the key is not in unit environment
    assignments or command argument values. `NIM_IMAGE_API_KEY_FILE` provides
-   the same file-based source for a manually launched provider. A simultaneous
-   `NIM_IMAGE_API_KEY`/CLI key and key file, unreadable file, or empty file
-   fails closed.
+   the same file-based source for a manually launched provider. The opened
+   file must be owned by the service user, have mode `0600`, and not be a
+   symlink. A simultaneous `NIM_IMAGE_API_KEY`/CLI key and key file,
+   unreadable file, or empty file fails closed.
 
 The three provider processes use separate `--state-dir` values
 (`state/frontend`, `state/worker-1`, `state/worker-2`). Page registries and
@@ -244,6 +251,15 @@ uses `BindsTo` for dependency loss and forward `ExecStartPost` start chains for
 recovery. Xvfb stale-file cleanup and its forward Chrome start were also added
 only after the real failure exposed them. The final passing result does not
 erase these earlier failed iterations.
+
+A focused review rehearsal on **2026-12-02** revalidated startup, mihomo
+stop/recovery, Xvfb SIGKILL recovery, frozen pages, and complete teardown after
+moving stale-display handling to the Images-only prestart and adding listener
+readiness waits. The original production prestart was restored byte-for-byte.
+Key-file and rendered-path checks now fail closed on symlinks, ownership, and
+permissions; non-default display selection and pre-egress-write symlink checks
+have focused regression coverage. This rehearsal also generated **0 images**
+and removed all candidate units afterward.
 
 Observed complete zero-generation samples ranged from **1012.66 to 1643.60 MiB
 PSS**, **873.50 to 1469.87 MiB USS**, and **4497.20 to 5484.91 MiB RSS**, with

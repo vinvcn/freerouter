@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import stat
 import urllib.request
 from pathlib import Path
 
@@ -20,8 +21,20 @@ def resolve_local_api_key(args: argparse.Namespace) -> str | None:
         return args.local_api_key
     if args.local_api_key:
         raise ValueError("choose only one local API key source")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        key = args.local_api_key_file.read_text(encoding="utf-8").strip()
+        descriptor = os.open(args.local_api_key_file, flags)
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("local API key file must be a regular file")
+            if info.st_uid != os.geteuid():
+                raise ValueError("local API key file must be owned by the service user")
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError("local API key file must have mode 0600")
+            key = handle.read().strip()
     except OSError as exc:
         raise ValueError(f"cannot read local API key file: {exc}") from exc
     if not key:

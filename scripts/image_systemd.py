@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import socket
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -54,9 +56,10 @@ After=basic.target
 
 [Service]
 {common}Environment=NIM_DISPLAY={display}
-Environment=NIM_XVFB_DIR={runtime}/xvfb
-ExecStartPre={root}/scripts/xvfb-prestart.sh
+Environment=NIM_IMAGE_XVFB_DIR={runtime}/xvfb
+ExecStartPre={root}/scripts/image-xvfb-prestart.sh
 ExecStart=/usr/bin/Xvfb {display} -screen 0 1440x1000x24 -nolisten tcp -auth {auth} -noreset
+ExecStartPost={python} {root}/scripts/image_systemd.py wait-display --display {display}
 ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-chrome@1.service nim-image-chrome@2.service
 """,
         "nim-image-frontend.service": f"""[Unit]
@@ -87,6 +90,7 @@ Before=nim-image-chrome@{index}.service
 [Service]
 {common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {egress}/mihomo.yaml
 ExecStart=/usr/bin/verge-mihomo -d {egress} -f {egress}/mihomo.yaml
+ExecStartPost={python} {root}/scripts/image_systemd.py wait-port --port {worker['proxy']}
 ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-chrome@{index}.service
 """
         units[f"nim-image-chrome@{index}.service"] = f"""[Unit]
@@ -120,24 +124,51 @@ ExecStart={python} -m nim_openai.image_main --port {worker['port']} --cdp-port {
     return units
 
 
-def require_private_file(path: Path) -> None:
+def require_owned_file(path: Path) -> None:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise RuntimeError(f"{path} must be a regular, non-symlink file")
     if info.st_uid != os.geteuid():
         raise RuntimeError(f"{path} must be owned by the service user")
-    if stat.S_IMODE(info.st_mode) & 0o077:
+
+
+def require_private_file(path: Path) -> None:
+    require_owned_file(path)
+    if stat.S_IMODE(path.lstat().st_mode) & 0o077:
         raise RuntimeError(f"{path} must not be accessible by group or others")
 
 
+def reject_symlink_path(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"{path} must be a real directory, not a symlink")
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise RuntimeError(f"{parent} must be a real directory, not a symlink")
+
+
+def require_owned_directory(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"{path} must be a real directory, not a symlink")
+    if info.st_uid != os.geteuid():
+        raise RuntimeError(f"{path} must be owned by the service user")
+
+
 def write_rendered(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    private_directory(target.parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(target, flags, 0o644)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    require_owned_file(target)
     target.chmod(0o644)
 
 
 def private_directory(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require_owned_directory(path)
     path.chmod(0o700)
 
 
@@ -151,6 +182,8 @@ def create_key(path: Path) -> None:
 
 
 def render(args: argparse.Namespace) -> None:
+    reject_symlink_path(args.runtime)
+    reject_symlink_path(args.unit_dir)
     root = args.root.resolve()
     runtime = args.runtime.resolve()
     python = args.python.resolve()
@@ -166,7 +199,7 @@ def render(args: argparse.Namespace) -> None:
         raise RuntimeError("unit set is incomplete")
 
     private_directory(runtime)
-    for directory in ("output", "probe", "chrome", "state"):
+    for directory in ("output", "probe", "chrome", "state", "xvfb"):
         private_directory(runtime / directory)
     previous_runtime = image_node.RUNTIME
     previous_source = image_node.SOURCE
@@ -175,11 +208,14 @@ def render(args: argparse.Namespace) -> None:
         image_node.SOURCE = args.egress_source.resolve()
     try:
         _, workers = ports_for_base(args.port_base)
+        private_directory(runtime / "egress")
         for worker in workers:
-            configure_egress(worker)
-            private_directory(runtime / "egress")
             private_directory(runtime / f"egress/{worker['id']}")
-            require_private_file(runtime / f"egress/{worker['id']}/mihomo.yaml")
+            config = runtime / f"egress/{worker['id']}/mihomo.yaml"
+            if config.exists() or config.is_symlink():
+                require_private_file(config)
+            configure_egress(worker)
+            require_private_file(config)
     finally:
         image_node.RUNTIME = previous_runtime
         image_node.SOURCE = previous_source
@@ -192,6 +228,25 @@ def render(args: argparse.Namespace) -> None:
     for name, content in units.items():
         write_rendered(unit_dir / name, content)
         print(f"rendered {unit_dir / name}")
+
+
+def wait_display(display: str, timeout: float = 30) -> None:
+    if not display.startswith(":") or not display[1:].isdigit():
+        raise RuntimeError("display must be numeric, such as :13")
+    path = f"/tmp/.X11-unix/X{display[1:]}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(1)
+        try:
+            client.connect(path)
+        except OSError:
+            time.sleep(0.2)
+        else:
+            return
+        finally:
+            client.close()
+    raise TimeoutError(f"private display {display} did not become ready")
 
 
 def prepare_chrome(args: argparse.Namespace) -> None:
@@ -226,6 +281,12 @@ def main() -> None:
     render_parser.add_argument("--port-base", type=int, default=21240)
     render_parser.add_argument("--display", default=":13")
     render_parser.add_argument("--egress-source", type=Path)
+    wait_parser = commands.add_parser("wait-port")
+    wait_parser.add_argument("--port", type=int, required=True)
+    wait_parser.add_argument("--timeout", type=float, default=30)
+    display_parser = commands.add_parser("wait-display")
+    display_parser.add_argument("--display", required=True)
+    display_parser.add_argument("--timeout", type=float, default=30)
     prepare_parser = commands.add_parser("prepare-chrome")
     prepare_parser.add_argument("--cdp-port", type=int, required=True)
     prepare_parser.add_argument("--node-label", required=True)
@@ -237,6 +298,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "render-only":
         render(args)
+    elif args.command == "wait-port":
+        wait_port(args.port, timeout=args.timeout)
+    elif args.command == "wait-display":
+        wait_display(args.display, timeout=args.timeout)
     elif args.command == "prepare-chrome":
         prepare_chrome(args)
     else:

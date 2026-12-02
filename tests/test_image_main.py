@@ -13,6 +13,7 @@ from nim_openai.image_provider import ImageConfig, ImageProvider
 def test_local_api_key_file_preserves_key_without_exposing_it(tmp_path: Path) -> None:
     path = tmp_path / "image-api-key"
     path.write_text("  file-secret\n", encoding="utf-8")
+    path.chmod(0o600)
     args = Namespace(local_api_key=None, local_api_key_file=path)
     assert resolve_local_api_key(args) == "file-secret"
 
@@ -26,8 +27,24 @@ def test_local_api_key_file_rejects_an_environment_or_cli_key(tmp_path: Path) ->
 def test_local_api_key_file_must_be_nonempty(tmp_path: Path) -> None:
     path = tmp_path / "image-api-key"
     path.write_text(" \n", encoding="utf-8")
+    path.chmod(0o600)
     args = Namespace(local_api_key=None, local_api_key_file=path)
     with pytest.raises(ValueError, match="file is empty"):
+        resolve_local_api_key(args)
+
+
+def test_local_api_key_file_rejects_group_access_and_symlinks(tmp_path: Path) -> None:
+    path = tmp_path / "image-api-key"
+    path.write_text("file-secret\n", encoding="utf-8")
+    path.chmod(0o640)
+    args = Namespace(local_api_key=None, local_api_key_file=path)
+    with pytest.raises(ValueError, match="mode 0600"):
+        resolve_local_api_key(args)
+    path.chmod(0o600)
+    link = tmp_path / "key-link"
+    link.symlink_to(path)
+    args.local_api_key_file = link
+    with pytest.raises(ValueError, match="cannot read local API key file"):
         resolve_local_api_key(args)
 
 
