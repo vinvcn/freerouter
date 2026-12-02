@@ -36,6 +36,7 @@ class ImageConfig:
     worker_urls: tuple[str, ...] = ()
     max_queue: int = 16
     inherit_legacy_metrics: bool = False
+    state_dir: Path | None = None
 
 
 @dataclass
@@ -179,14 +180,19 @@ class ImageProvider:
         self._desired = {model.public_id: model.available for model in IMAGE_MODELS}
         self._operation: asyncio.Lock = asyncio.Lock()
         self._controlling = False
-        self._state_path = cfg.output_dir.parent / "provider-state.json"
-        self._metrics_path = cfg.output_dir.parent / (
+        self._state_dir = cfg.state_dir or cfg.output_dir.parent
+        state_dir = self._state_dir
+        state_dir.mkdir(parents=True, exist_ok=True)
+        if cfg.state_dir is not None:
+            state_dir.chmod(0o700)
+        self._state_path = state_dir / "provider-state.json"
+        self._metrics_path = state_dir / (
             "provider-metrics.json"
             if not cfg.worker_urls
             else "frontend-provider-metrics.json"
         )
         if not cfg.worker_urls and cfg.node_label != "Hongkong-02":
-            self._metrics_path = cfg.output_dir.parent / f"{cfg.node_label}-metrics.json"
+            self._metrics_path = state_dir / f"{cfg.node_label}-metrics.json"
         self._dashboard_sessions: dict[str, float] = {}
         self.workers: list[ImageWorker] = []
         self._worker_http: Any = None
@@ -196,7 +202,7 @@ class ImageProvider:
         self._configure_workers(cfg.worker_urls)
         metrics_path = self._metrics_path
         if cfg.inherit_legacy_metrics and not self._metrics_path.exists():
-            legacy = cfg.output_dir.parent / "provider-metrics.json"
+            legacy = self._state_dir / "provider-metrics.json"
             if legacy.is_file():
                 self._metrics_path = legacy
         self._load_state()
@@ -351,8 +357,7 @@ class ImageProvider:
             list(IMAGE_MODELS),
             node_label=self.cfg.node_label,
             desired=self._desired,
-            registry_path=self.cfg.output_dir.parent
-            / f"{self.cfg.node_label}-pages.json",
+            registry_path=self._state_dir / f"{self.cfg.node_label}-pages.json",
         )
 
     async def startup(self) -> None:
