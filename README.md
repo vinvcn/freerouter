@@ -536,14 +536,16 @@ Rules:
   may add another pair after a 30-second startup guard; failed-node replacement
   is immediate and does not use that guard.
 - If utilization remains below 80% for 900 continuous seconds and more than
-  four nodes are active, two nodes are removed from routing and drained. A node
-  still busy after 120s stays offline with an error; it is never force-killed
-  by autoscaling. Load at 80%, a queue, or missing metrics resets/cancels scale
-  down. A final load check occurs after drain and before stopping a wrapper.
+  four nodes are active, one selected pair is removed from routing and drained
+  concurrently. A node still busy after 120s stays offline with an error; it
+  is never force-killed by autoscaling. Load at 80%, a queue, or missing
+  metrics resets/cancels scale down. Withdrawal must be acknowledged by the
+  router; missing activity metrics preserve the wrapper. A final aggregate
+  load and per-node activity check occurs after drain and before stopping.
 - A failed resident is removed from routing and exchanged for a warm or cold
   spare immediately. The original recovers in the background (60s cadence after
-  replacement) and remains a spare. Authentication errors still block the
-  failed node but do not block spare replacement. Pool order and target size
+  replacement) and remains a spare. Authentication errors keep the failed node
+  blocked until manual retry, but do not block spare replacement. Pool order and target size
   survive controller restarts.
 - Startable failures recover in the smallest scope: wrapper, one model
   context/tab, then shared Chrome only when CDP itself is broken.

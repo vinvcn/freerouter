@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -9,7 +11,7 @@ from typing import Any
 import pytest
 
 from nim_openai import lifecycle
-from nim_openai.failures import classify_failure
+from nim_openai.failures import Failure, classify_failure
 from nim_openai.lifecycle import LifecycleManager, LifecycleStore
 from nim_openai.lifecycle_runtime import (
     BaseRuntime,
@@ -18,6 +20,7 @@ from nim_openai.lifecycle_runtime import (
     LocalRuntime,
     ModelSpec,
     NodeSpec,
+    SystemdRuntime,
     load_config,
 )
 
@@ -843,6 +846,7 @@ def test_pool_health_defaults_to_router_network_path(tmp_path) -> None:
     config = make_pool_config(tmp_path)
     env = config.env_for(config.models[0], config.nodes[0])
     assert "NIM_PH_PROXY" not in env
+    assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == env["ALL_PROXY"] == ""
     assert config.nodes[0].resolved_proxy() is None
 
 
@@ -884,6 +888,11 @@ def test_load_config_accepts_twenty_proxy_less_nodes(tmp_path) -> None:
     assert len(loaded.nodes) == 20
     assert loaded.min_nodes == 4
     assert loaded.max_nodes == 20
+    raw["settle_s"] = 0
+    raw["drain_timeout_s"] = 0
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded.settle_s == loaded.drain_timeout_s == 0
     assert all(node.resolved_proxy() is None for node in loaded.nodes)
 
 
@@ -919,6 +928,37 @@ def test_scale_up_ignores_monitor_free_idle_and_honors_queue(tmp_path, monkeypat
     try:
         runtime.queued["kimi-k3.1-pro-node-01"] = 1
         wait_until(lambda: manager.snapshot()["models"][0]["target_nodes"] == 6)
+    finally:
+        manager.stop()
+
+
+def test_ready_nodes_are_published_before_the_next_scaling_decision(
+    tmp_path, monkeypatch,
+) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        runtime.queued["kimi-k3.1-pro-node-01"] = 1
+        wait_until(lambda: manager.snapshot()["models"][0]["target_nodes"] == 6)
+        observed = []
+        original_sync = manager._sync_router
+
+        def capture_router_sync():
+            result = original_sync()
+            active = [node.id for node in manager._active_nodes(KIMI)]
+            ready = [
+                node.id for node in manager._active_nodes(KIMI)
+                if manager._node_state(KIMI, node.id)["phase"] == "ready"
+            ]
+            observed.append((list(active), ready, manager._pool_generation(KIMI)))
+            return result
+
+        monkeypatch.setattr(manager, "_sync_router", capture_router_sync)
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        assert (
+            ["node-01", "node-02", "node-03", "node-04", "node-05", "node-06"],
+            ["node-01", "node-02", "node-03", "node-04", "node-05", "node-06"],
+            1,
+        ) in observed, observed
     finally:
         manager.stop()
 
@@ -1142,6 +1182,188 @@ def test_load_spike_during_drain_cancels_wrapper_stop(tmp_path, monkeypatch) -> 
         manager.stop()
 
 
+def test_request_after_idle_sample_cancels_scale_down_pair(
+    tmp_path, monkeypatch,
+) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 0
+        manager.stop()
+        manager._reconcile_scaling(KIMI)
+        with manager.store.lock:
+            manager.store.models[KIMI]["low_load_since"] = time.time() - 900
+        reads = {}
+        original = runtime.active_requests
+
+        def request_arrives_after_idle_sample(spec, node):
+            result = original(spec, node)
+            if node.id == "node-06" and node.id not in reads:
+                runtime.active[runtime.key(spec, node)] = 1
+            if node.id in {"node-05", "node-06"}:
+                reads[node.id] = reads.get(node.id, 0) + 1
+            return result
+
+        monkeypatch.setattr(runtime, "active_requests", request_arrives_after_idle_sample)
+        manager._reconcile_scaling(KIMI)
+        assert reads == {"node-06": 2}
+        assert manager.store.models[KIMI]["target_nodes"] == 6
+        assert manager.store.models[KIMI]["low_load_since"] is None
+        for node_id in ("node-05", "node-06"):
+            assert manager._node_state(KIMI, node_id)["phase"] == "ready"
+            assert f"kimi-k3.1-pro-{node_id}" in runtime.wrappers
+    finally:
+        manager.stop()
+
+
+def test_stale_router_acknowledgement_blocks_wrapper_stop(tmp_path, monkeypatch) -> None:
+    config = replace(make_pool_config(tmp_path), settle_s=0)
+    manager = LifecycleManager(config, runtime=FakeRuntime(config))
+    payloads = install_router(monkeypatch)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    manager._scale(KIMI, 6, "scale_up", ["node-05", "node-06"])
+    for candidate in manager._active_nodes(KIMI)[4:]:
+        manager._repair_node(KIMI, manager.models[KIMI], candidate)
+    node = manager.nodes["node-05"]
+    manager._scale(KIMI, 4, "scale_down", ["node-05", "node-06"])
+    current = payloads[-1]["models"]
+    stale = json.loads(json.dumps(current))
+    stale[KIMI]["nodes"].update({
+        "kimi-k3.1-pro-node-05": "ready",
+        "kimi-k3.1-pro-node-06": "ready",
+    })
+    assert len(stale[KIMI]["nodes"]) == 6
+    assert len(current[KIMI]["nodes"]) == 4
+
+    def stale_ack(url, *, method="GET", payload=None, timeout=5.0):
+        if url.endswith("/control/lifecycle"):
+            assert payload["models"][KIMI]["nodes"] == current[KIMI]["nodes"]
+            return {"ok": True, "lifecycle": stale}
+        return {"routing": {"instance_failures": {}}}
+
+    monkeypatch.setattr(lifecycle, "http_json", stale_ack)
+    manager._stop_scaled_node(
+        KIMI, manager.models[KIMI], node, manager._pool_generation(KIMI),
+    )
+    assert "kimi-k3.1-pro-node-05" in manager.runtime.wrappers
+    manager.stop()
+
+
+def test_drain_does_not_expand_beyond_selected_pair(tmp_path, monkeypatch) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 0
+        manager.stop()
+        manager._reconcile_scaling(KIMI)
+        with manager.store.lock:
+            manager.store.models[KIMI]["low_load_since"] = time.time() - 900
+        sync = manager._sync_router
+        arrivals = []
+
+        def inject_after_first_withdrawal():
+            result = sync()
+            if manager.store.models[KIMI]["target_nodes"] == 4 and not arrivals:
+                runtime.active["kimi-k3.1-pro-node-06"] = 1
+                runtime.active["kimi-k3.1-pro-node-05"] = 1
+                arrivals.append(True)
+            return result
+
+        monkeypatch.setattr(manager, "_sync_router", inject_after_first_withdrawal)
+        manager._reconcile_scaling(KIMI)
+        assert manager.store.models[KIMI]["last_scaling"]["nodes"] == [
+            "node-06", "node-05",
+        ]
+        assert manager._node_state(KIMI, "node-04")["phase"] == "ready"
+        assert "kimi-k3.1-pro-node-04" in runtime.wrappers
+        for node_id in ("node-05", "node-06"):
+            assert manager._node_state(KIMI, node_id)["phase"] == "drain_wait"
+            assert f"kimi-k3.1-pro-{node_id}" in runtime.wrappers
+    finally:
+        manager.stop()
+
+
+def test_request_before_stop_after_drain_cancels_wrapper_stop(tmp_path, monkeypatch) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 0
+        manager.stop()
+        node = manager.nodes["node-05"]
+        manager._scale(KIMI, 4, "scale_down", ["node-05", "node-06"])
+        original = runtime.active_requests
+
+        def request_arrives_before_stop(spec, candidate):
+            result = original(spec, candidate)
+            if candidate.id == "node-05":
+                runtime.active[runtime.key(spec, candidate)] = 1
+            return result
+
+        monkeypatch.setattr(runtime, "active_requests", request_arrives_before_stop)
+        manager._stop_scaled_node(
+            KIMI, model, node, manager._pool_generation(KIMI),
+        )
+        assert runtime.key(model, node) in runtime.wrappers
+        assert manager._node_state(KIMI, node.id)["phase"] == "drain_wait"
+    finally:
+        manager.stop()
+
+
+def test_failed_router_withdrawal_never_drains_or_stops_wrapper(tmp_path, monkeypatch) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 0
+        manager.stop()
+        node = manager.nodes["node-05"]
+        manager._scale(KIMI, 4, "scale_down", ["node-05", "node-06"])
+        monkeypatch.setattr(manager, "_sync_router", lambda: False)
+        manager._stop_scaled_node(
+            KIMI, model, node, manager._pool_generation(KIMI),
+        )
+        assert runtime.key(model, node) in runtime.wrappers
+        assert manager._node_state(KIMI, node.id)["phase"] == "ready"
+    finally:
+        manager.stop()
+
+
+def test_missing_activity_metrics_never_stops_scaled_wrapper(tmp_path, monkeypatch) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for active in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, active)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        manager.stop()
+        node = manager.nodes["node-05"]
+        manager._scale(KIMI, 4, "scale_down", ["node-05", "node-06"])
+        monkeypatch.setattr(runtime, "active_requests", lambda spec, candidate: None)
+        manager._stop_scaled_node(
+            KIMI, model, node, manager._pool_generation(KIMI),
+        )
+        assert runtime.key(model, node) in runtime.wrappers
+        assert manager._node_state(KIMI, node.id)["phase"] == "drain_wait"
+    finally:
+        manager.stop()
+
+
 def test_scale_down_timeout_never_kills_active_request(tmp_path, monkeypatch) -> None:
     manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
     try:
@@ -1165,6 +1387,152 @@ def test_scale_down_timeout_never_kills_active_request(tmp_path, monkeypatch) ->
         manager.stop()
 
 
+def test_auth_failure_with_spare_stays_blocked_until_manual_retry(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_pool_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    node = manager.nodes["node-01"]
+    spare = manager.nodes["node-05"]
+    manager.set_desired(KIMI, True)
+    manager.stop()
+    with manager.store.lock:
+        state = manager.store.models[KIMI]
+        for active in manager._active_nodes(KIMI):
+            state["nodes"][active.id]["phase"] = "ready"
+            runtime.wrappers.add(runtime.key(manager.models[KIMI], active))
+        state["nodes"][spare.id]["phase"] = "standby"
+    manager._schedule_retry(
+        KIMI,
+        manager.models[KIMI],
+        node,
+        Failure(category="auth", signature="auth", detail="login expired"),
+        preserve_tab=False,
+    )
+    assert node not in manager._active_nodes(KIMI)
+    assert manager._node_state(KIMI, node.id)["phase"] == "blocked"
+    assert manager._node_state(KIMI, node.id)["next_retry_ts"] is None
+    for active_node in manager._active_nodes(KIMI):
+        if active_node != node:
+            manager._node_state(KIMI, active_node.id)["phase"] = "ready"
+            runtime.wrappers.add(runtime.key(manager.models[KIMI], active_node))
+    runtime.wrappers.discard(runtime.key(manager.models[KIMI], node))
+    manager._reconcile_enabled(KIMI)
+    assert manager._node_state(KIMI, node.id)["phase"] == "blocked"
+    validations_before = runtime.validation_calls.get(
+        runtime.key(manager.models[KIMI], node), 0,
+    )
+    manager._reconcile_enabled(KIMI)
+    assert runtime.validation_calls.get(
+        runtime.key(manager.models[KIMI], node), 0,
+    ) == validations_before
+
+    manager.retry(KIMI, node.id)
+    assert manager._node_state(KIMI, node.id)["phase"] == "waiting"
+
+
+def test_failed_chrome_start_releases_repair_for_next_reconcile(
+    tmp_path, monkeypatch,
+) -> None:
+    config = replace(make_pool_config(tmp_path), retry_delays_s=(0, 0, 0))
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.store.models[KIMI]["desired"] = True
+    spec = manager.models[KIMI]
+    node = manager.nodes["node-01"]
+    original_start = runtime.start_node_chrome
+
+    def fail_first_start(candidate, models):
+        if runtime.chrome_starts == 0:
+            runtime.chrome_starts += 1
+            raise RuntimeError("Chrome startup failed")
+        original_start(candidate, models)
+
+    monkeypatch.setattr(runtime, "start_node_chrome", fail_first_start)
+    monkeypatch.setattr(
+        lifecycle,
+        "is_external_failure",
+        lambda failure: failure.detail == "RuntimeError: Chrome startup failed",
+    )
+    manager._repair_node(KIMI, spec, node)
+    assert manager._node_state(KIMI, node.id)["phase"] == "retry_wait"
+    assert node.id not in manager._chrome_repairs
+
+    # This is the next due reconcile, not a direct second repair bypass.
+    starts_before_reconcile = runtime.chrome_starts
+    manager._reconcile_enabled(KIMI)
+    assert runtime.chrome_starts == starts_before_reconcile + 4
+    assert manager._node_state(KIMI, node.id)["phase"] == "ready"
+    assert node.id not in manager._chrome_repairs
+
+
+def test_concurrent_model_repair_waits_for_shared_chrome_start(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_pool_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    node = manager.nodes["node-01"]
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    second_waiting = threading.Event()
+    original_start = runtime.start_node_chrome
+
+    def blocked_start(candidate, models):
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("test did not release Chrome startup")
+        original_start(candidate, models)
+
+    def first_model_repair():
+        manager._repair_node(KIMI, manager.models[KIMI], node)
+        finished.set()
+
+    manager.store.models[KIMI]["desired"] = True
+    manager.store.models[STEP]["desired"] = True
+    monkeypatch.setattr(runtime, "start_node_chrome", blocked_start)
+    worker = threading.Thread(target=first_model_repair)
+    worker.start()
+    assert started.wait(timeout=2)
+    original_set_node = manager._set_node
+
+    def record_second_wait(public_id, node_id, **values):
+        original_set_node(public_id, node_id, **values)
+        if public_id == STEP and values.get("phase") == "retry_wait":
+            second_waiting.set()
+
+    monkeypatch.setattr(manager, "_set_node", record_second_wait)
+
+    def second_model_repair():
+        manager._repair_node(STEP, manager.models[STEP], node)
+
+    second = threading.Thread(target=second_model_repair)
+    second.start()
+    try:
+        assert second_waiting.wait(timeout=2)
+        assert manager._node_state(STEP, node.id)["phase"] == "retry_wait"
+        assert not release.is_set()
+        assert runtime.chrome_starts == 0
+        assert runtime.chrome_stops == 1
+    finally:
+        release.set()
+    second.join(timeout=5)
+    worker.join(timeout=5)
+    assert not second.is_alive()
+    assert not worker.is_alive()
+    assert manager._node_state(STEP, node.id)["phase"] == "retry_wait"
+    assert manager._node_state(KIMI, node.id)["phase"] == "ready"
+    assert finished.is_set()
+    assert runtime.chrome_starts == 1
+    assert runtime.chrome_stops == 1
+    assert node.id not in manager._chrome_repairs
+
+
 def test_shared_chrome_repair_does_not_restart_other_model(tmp_path, monkeypatch) -> None:
     config = make_pool_config(tmp_path)
     runtime = FakeRuntime(config)
@@ -1175,6 +1543,83 @@ def test_shared_chrome_repair_does_not_restart_other_model(tmp_path, monkeypatch
     assert runtime.chrome_starts == 0
     assert runtime.chrome_stops == 0
     assert manager._node_state(KIMI, "node-01")["phase"] == "retry_wait"
+
+
+def test_systemd_chrome_start_provisions_node_env(tmp_path, monkeypatch) -> None:
+    pool_config = make_pool_config(tmp_path)
+    node = replace(pool_config.nodes[0], headless=True)
+    config = replace(
+        pool_config,
+        runtime="systemd",
+        nodes=(node,),
+    )
+    runtime = SystemdRuntime(config)
+    commands = []
+
+    def fake_run(args, *, timeout=120.0):
+        commands.append(args)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(runtime, "_run", fake_run)
+    monkeypatch.setattr(runtime, "node_chrome_ready", lambda node: True)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    env_path = config.node_dir(config.nodes[0]) / "env"
+    env_path.parent.mkdir(parents=True)
+    env_path.write_text(
+        "NIM_PH_PROXY=http://stale-proxy\n"
+        "HTTP_PROXY=http://stale-proxy\n"
+        "NIM_DISPLAY=:91\n"
+        "NIM_XAUTHORITY=/tmp/test-Xauthority\n",
+        encoding="utf-8",
+    )
+    runtime.start_node_chrome(config.nodes[0], list(config.models))
+
+    env_path = config.node_dir(config.nodes[0]) / "env"
+    values = dict(
+        line.split("=", 1)
+        for line in env_path.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["NIM_INSTANCE"] == config.nodes[0].chrome_instance
+    assert values["NIM_INSTANCE_DIR"] == str(config.node_dir(config.nodes[0]))
+    assert values["NIM_PH_CHROME_PROFILE"] == str(
+        config.chrome_profile(config.nodes[0])
+    )
+    assert values["NIM_PH_CHROME_PORT"] == str(config.nodes[0].cdp_port)
+    assert values["NIM_CHROME_HEADLESS"] == "1"
+    assert values["NIM_DISPLAY"] == ":91"
+    assert values["NIM_XAUTHORITY"] == "/tmp/test-Xauthority"
+    assert values["NIM_PLAYGROUND_PAGES_FILE"] == str(
+        config.pages_file(config.nodes[0])
+    )
+    assert values["NIM_NEBULA_PAUSE"] == "1"
+    assert values["NIM_LIFECYCLE_MANAGED"] == "1"
+    assert "NIM_PH_PROXY" not in values
+    for key in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ):
+        assert values[key] == ""
+    assert commands == [
+        ["systemctl", "--user", "is-active", "nim-ph-chrome@playground-node-01.service"],
+        ["systemctl", "--user", "start", "nim-ph-chrome@playground-node-01.service"],
+    ]
+    assert env_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_chrome_env_uses_production_display_defaults(tmp_path) -> None:
+    config = make_pool_config(tmp_path)
+    node = config.nodes[0]
+    values = dict(
+        line.split("=", 1)
+        for line in SystemdRuntime(config).write_chrome_env(node)
+        .read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["NIM_DISPLAY"] == ":0"
+    assert values["NIM_XAUTHORITY"] == (
+        f"/run/user/{os.getuid()}/gdm/Xauthority"
+    )
 
 
 def test_proxy_less_chrome_uses_default_router(monkeypatch) -> None:

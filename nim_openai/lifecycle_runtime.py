@@ -167,7 +167,12 @@ class LifecycleConfig:
             "NIM_PUBLIC_MODEL": model.public_id,
             "NIM_NODE_LABEL": node.label,
             "NIM_CDP_WS_FILE": str(self.ws_file(node)),
-            **({"NIM_PH_PROXY": node.proxy} if node.resolved_proxy() else {}),
+            **({"NIM_PH_PROXY": node.proxy} if node.resolved_proxy() else {
+                key: "" for key in (
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "all_proxy",
+                )
+            }),
             "NIM_CHROME_INSTANCE": node.chrome_instance,
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
@@ -201,8 +206,64 @@ class BaseRuntime:
         values.update(self.config.env_for(model, node))
         if node.resolved_proxy() is None:
             values.pop("NIM_PH_PROXY", None)
+            for key in (
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy",
+            ):
+                values[key] = ""
         if not values.get("NIM_MONITOR_PROBE_KEY"):
             values["NIM_MONITOR_PROBE_KEY"] = secrets.token_hex(32)
+        body = "".join(
+            f"{key}={value}\n" for key, value in sorted(values.items())
+        )
+        tmp = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, target)
+        return target
+
+    def write_chrome_env(self, node: NodeSpec) -> Path:
+        target = self.config.node_dir(node) / "env"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        values: dict[str, str] = {}
+        try:
+            for line in target.read_text(encoding="utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key and not key.startswith("#"):
+                    values[key.strip()] = value.strip()
+        except OSError:
+            pass
+        values.update({
+            "NIM_INSTANCE": node.chrome_instance,
+            "NIM_INSTANCE_DIR": str(self.config.node_dir(node)),
+            "NIM_PH_CHROME_PROFILE": str(self.config.chrome_profile(node)),
+            "NIM_PH_CHROME_PORT": str(node.cdp_port),
+            "NIM_NODE_LABEL": node.label,
+            "NIM_INSTANCE_LABEL": node.chrome_instance,
+            "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
+            "NIM_DISPLAY": values.get("NIM_DISPLAY", ":0"),
+            "NIM_XAUTHORITY": values.get(
+                "NIM_XAUTHORITY", f"/run/user/{os.getuid()}/gdm/Xauthority",
+            ),
+            "NIM_PLAYGROUND_PAGES_FILE": str(self.config.pages_file(node)),
+            "NIM_NEBULA_PAUSE": "1" if node.nebula_pause else "0",
+            "NIM_NEBULA_PAUSE_PAGES": (
+                ",".join(node.nebula_pause_models)
+                if node.nebula_pause_models is not None else ""
+            ),
+            "NIM_LIFECYCLE_MANAGED": "1",
+        })
+        if node.resolved_proxy() is not None:
+            values["NIM_PH_PROXY"] = node.proxy
+        else:
+            values.pop("NIM_PH_PROXY", None)
+            for key in (
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy",
+            ):
+                values[key] = ""
         body = "".join(
             f"{key}={value}\n" for key, value in sorted(values.items())
         )
@@ -645,6 +706,12 @@ class LocalRuntime(BaseRuntime):
         node_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env.pop("NIM_PH_PROXY", None)
+        if node.resolved_proxy() is None:
+            for key in (
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy",
+            ):
+                env.pop(key, None)
         env.update(
             {
                 "NIM_INSTANCE": node.chrome_instance,
@@ -753,6 +820,7 @@ class SystemdRuntime(BaseRuntime):
         self, node: NodeSpec, models: list[ModelSpec],
     ) -> None:
         self.write_node_pages(node, models)
+        self.write_chrome_env(node)
         unit = self._chrome_unit(node)
         active = self._active(unit)
         if active and self.node_chrome_ready(node):
@@ -948,10 +1016,10 @@ def load_config(path: str | Path) -> LifecycleConfig:
         router_url=router_url,
         control_host=str(raw.get("control_host") or "127.0.0.1"),
         control_port=control_port,
-        poll_interval_s=float(raw.get("poll_interval_s") or 5),
-        settle_s=float(raw.get("settle_s") or 60),
-        drain_timeout_s=float(raw.get("drain_timeout_s") or 120),
-        validation_timeout_s=float(raw.get("validation_timeout_s") or 150),
+        poll_interval_s=float(raw["poll_interval_s"] if "poll_interval_s" in raw else 5),
+        settle_s=float(raw["settle_s"] if "settle_s" in raw else 60),
+        drain_timeout_s=float(raw["drain_timeout_s"] if "drain_timeout_s" in raw else 120),
+        validation_timeout_s=float(raw["validation_timeout_s"] if "validation_timeout_s" in raw else 150),
         retry_delays_s=tuple(float(value) for value in retry),
         recovery_poll_interval_s=recovery_poll_interval_s,
         min_nodes=min_nodes,

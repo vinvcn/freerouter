@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+
+# Production uses wall time. Real-process acceptance can replace this narrow
+# hook to age only autoscaling comparisons, never retry/drain deadlines.
+scaling_time = time.time
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -84,6 +88,7 @@ def _blank_model(desired: bool, *, min_nodes: int) -> dict[str, Any]:
         "ever_ready": False,
         "recovering": False,
         "restart_pending": False,
+        "restart_target_nodes": None,
         "last_restart_ts": None,
         "updated_ts": time.time(),
     }
@@ -226,6 +231,15 @@ class LifecycleStore:
                 state["restart_pending"] = bool(
                     previous.get("restart_pending")
                 )
+                restart_target = previous.get("restart_target_nodes")
+                if (
+                    state["restart_pending"]
+                    and isinstance(restart_target, (int, float))
+                    and not isinstance(restart_target, bool)
+                ):
+                    state["restart_target_nodes"] = min(
+                        config.max_nodes, max(config.min_nodes, int(restart_target)),
+                    )
                 last_restart = previous.get("last_restart_ts")
                 if isinstance(last_restart, (int, float)):
                     state["last_restart_ts"] = float(last_restart)
@@ -323,6 +337,10 @@ class LifecycleManager:
         self._last_router_payload: dict[str, Any] | None = None
         self._capacity_cache: dict[str, dict[str, Any] | None] = {}
         self._lifecycle_lock = threading.Lock()
+        # Only the selected pair may be drained for one scale-down generation.
+        # A later busy candidate must not make reconciliation select another
+        # ready node and accidentally reduce the pool below its target.
+        self._draining_nodes: dict[tuple[str, int], set[str]] = {}
         # Wrapper health is transiently slow when the host is busy; only a
         # repeated miss demotes a ready node. Keyed by (model, node).
         self._health_misses: dict[tuple[str, str], int] = {}
@@ -409,7 +427,7 @@ class LifecycleManager:
                     "low_load_since": state["low_load_since"],
                     "scale_down_remaining_s": (
                         round(max(0.0, self.config.scale_down_window_s - (
-                            time.time() - state["low_load_since"]
+                            scaling_time() - state["low_load_since"]
                         )), 1)
                         if state["low_load_since"] is not None else None
                     ),
@@ -618,6 +636,7 @@ class LifecycleManager:
     def _sync_router(self) -> bool:
         payload = self._router_payload()
         with self._lifecycle_lock:
+            previous_payload = self._last_router_payload
             if payload != self._last_router_payload:
                 _atomic_json(
                     self.config.state_dir / "router-state.json",
@@ -634,7 +653,30 @@ class LifecycleManager:
             except Exception as exc:  # router may be starting
                 log.debug("router lifecycle sync failed: %s", exc)
                 return False
-            return response.get("ok") is True
+            if response.get("ok") is not True:
+                return False
+            applied = response.get("lifecycle")
+            if not isinstance(applied, dict):
+                # Backward-compatible router: apply_lifecycle is synchronous
+                # and its existing response is the acknowledgement.
+                return True
+            for public_id, model in payload["models"].items():
+                before = previous_payload or {}
+                old_nodes = (
+                    (before.get("models") or {}).get(public_id) or {}
+                ).get("nodes") or {}
+                current_nodes = model.get("nodes") or {}
+                applied_nodes = (
+                    (applied.get(public_id) or {}).get("nodes") or {}
+                )
+                for name, was_ready in old_nodes.items():
+                    if was_ready == "ready" and current_nodes.get(name) != "ready":
+                        if applied_nodes.get(name) is not False:
+                            return False
+                for name, is_ready in current_nodes.items():
+                    if is_ready == "ready" and applied_nodes.get(name) is not True:
+                        return False
+            return True
 
     def _read_router_failures(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
@@ -969,62 +1011,62 @@ class LifecycleManager:
         self, public_id: str, spec: ModelSpec, node: NodeSpec,
     ) -> None:
         node_state = self._node_state(public_id, node.id)
+        if (
+            node_state.get("phase") == "blocked"
+            and node_state.get("category") == "auth"
+        ):
+            return
         preserve_tab = bool(
             node_state.get("preserve_tab")
             and node_state.get("category") in PRESERVE_TAB_CATEGORIES
         )
         self._set_node(public_id, node.id, phase="preparing", error=None)
         self._health_misses.pop((public_id, node.id), None)
+        if (
+            not self.runtime.node_chrome_ready(node)
+            and node.id in self._chrome_repairs
+        ):
+            # Do not wait on this model's node lock while another model owns
+            # the shared Chrome startup: that would hide the ownership marker
+            # and let the second model restart Chrome immediately afterward.
+            self._set_node(
+                public_id, node.id, phase="retry_wait",
+                error="shared Chrome recovery in progress",
+                next_retry_ts=time.time() + self.config.recovery_poll_interval_s,
+            )
+            return
         lock = self._locks[node.id]
         with lock:
-            if not self._is_desired(public_id):
-                return
-            failure: Failure | None = None
             owns_chrome_repair = False
             try:
-                node_models = self._models_for_node(node.id)
-                if not self.runtime.node_chrome_ready(node):
-                    if node.id in self._chrome_repairs:
-                        self._set_node(
-                            public_id, node.id, phase="retry_wait",
-                            error="shared Chrome recovery in progress",
-                            next_retry_ts=time.time() + self.config.recovery_poll_interval_s,
-                        )
-                        return
-                    self._chrome_repairs.add(node.id)
-                    owns_chrome_repair = True
-                    if self.runtime.node_chrome_ready(node):
-                        self._chrome_repairs.discard(node.id)
-                        owns_chrome_repair = False
-                    else:
-                        self._mark_shared_restart_peers(node.id, public_id)
-                        self.runtime.stop_node_chrome(node)
-                        self.runtime.start_node_chrome(node, node_models)
-                        preserve_tab = False
-                self._run_node_attempt(
-                    public_id, spec, node,
-                    preserve_tab=preserve_tab,
-                    fresh_tab=False,
-                )
-            except LifecycleFailure as exc:
-                failure = exc.failure
-            except Exception as exc:
-                failure = classify_failure(
-                    None, f"{type(exc).__name__}: {exc}", stage="runtime",
-                )
-
-            if failure is not None and not preserve_tab and not is_external_failure(
-                failure
-            ):
-                # A missing/hung tab or unknown validation failure gets one
-                # fresh context attempt before the node enters retry backoff.
+                if not self._is_desired(public_id):
+                    return
+                failure: Failure | None = None
                 try:
+                    node_models = self._models_for_node(node.id)
+                    if not self.runtime.node_chrome_ready(node):
+                        if node.id in self._chrome_repairs:
+                            self._set_node(
+                                public_id, node.id, phase="retry_wait",
+                                error="shared Chrome recovery in progress",
+                                next_retry_ts=time.time() + self.config.recovery_poll_interval_s,
+                            )
+                            return
+                        self._chrome_repairs.add(node.id)
+                        owns_chrome_repair = True
+                        if self.runtime.node_chrome_ready(node):
+                            self._chrome_repairs.discard(node.id)
+                            owns_chrome_repair = False
+                        else:
+                            self._mark_shared_restart_peers(node.id, public_id)
+                            self.runtime.stop_node_chrome(node)
+                            self.runtime.start_node_chrome(node, node_models)
+                            preserve_tab = False
                     self._run_node_attempt(
                         public_id, spec, node,
-                        preserve_tab=False,
-                        fresh_tab=True,
+                        preserve_tab=preserve_tab,
+                        fresh_tab=False,
                     )
-                    failure = None
                 except LifecycleFailure as exc:
                     failure = exc.failure
                 except Exception as exc:
@@ -1032,38 +1074,58 @@ class LifecycleManager:
                         None, f"{type(exc).__name__}: {exc}", stage="runtime",
                     )
 
-            if failure is not None:
-                self._schedule_retry(
-                    public_id, spec, node, failure,
-                    preserve_tab=is_external_failure(failure),
-                )
-                self._refresh_model_phase(public_id)
-                return
+                if failure is not None and not preserve_tab and not is_external_failure(
+                    failure
+                ):
+                    # A missing/hung tab or unknown validation failure gets one
+                    # fresh context attempt before the node enters retry backoff.
+                    try:
+                        self._run_node_attempt(
+                            public_id, spec, node,
+                            preserve_tab=False,
+                            fresh_tab=True,
+                        )
+                        failure = None
+                    except LifecycleFailure as exc:
+                        failure = exc.failure
+                    except Exception as exc:
+                        failure = classify_failure(
+                            None, f"{type(exc).__name__}: {exc}", stage="runtime",
+                        )
 
-            observe_until = time.time() + max(0.0, self.config.settle_s)
-            self._set_node(
-                public_id,
-                node.id,
-                phase="observing" if self.config.settle_s > 0 else "ready",
-                attempts=0,
-                capacity_retries=0,
-                signature=None,
-                category=None,
-                error=None,
-                next_retry_ts=None,
-                observe_until=(
-                    observe_until if self.config.settle_s > 0 else None
-                ),
-                last_validation_ts=time.time(),
-                preserve_tab=False,
-            )
-            self._health_misses.pop((public_id, node.id), None)
-            log.info(
-                "node %s/%s validated; observing for %.0fs",
-                spec.public_id, node.id, self.config.settle_s,
-            )
-            if owns_chrome_repair:
-                self._chrome_repairs.discard(node.id)
+                if failure is not None:
+                    self._schedule_retry(
+                        public_id, spec, node, failure,
+                        preserve_tab=is_external_failure(failure),
+                    )
+                    self._refresh_model_phase(public_id)
+                    return
+
+                observe_until = time.time() + max(0.0, self.config.settle_s)
+                self._set_node(
+                    public_id,
+                    node.id,
+                    phase="observing" if self.config.settle_s > 0 else "ready",
+                    attempts=0,
+                    capacity_retries=0,
+                    signature=None,
+                    category=None,
+                    error=None,
+                    next_retry_ts=None,
+                    observe_until=(
+                        observe_until if self.config.settle_s > 0 else None
+                    ),
+                    last_validation_ts=time.time(),
+                    preserve_tab=False,
+                )
+                self._health_misses.pop((public_id, node.id), None)
+                log.info(
+                    "node %s/%s validated; observing for %.0fs",
+                    spec.public_id, node.id, self.config.settle_s,
+                )
+            finally:
+                if owns_chrome_repair:
+                    self._chrome_repairs.discard(node.id)
         self._refresh_model_phase(public_id)
 
     def _check_ready_node(
@@ -1170,6 +1232,9 @@ class LifecycleManager:
         # Health failures are already demoted by _check_ready_node. Do not
         # discard the whole capacity sample just because a node was replaced.
         samples = [sample for sample in samples if sample[1].get("ok") is True]
+        if not samples:
+            self._capacity_cache[public_id] = None
+            return None
         used = queued = capacity = 0
         for _, sample in samples:
             queue = sample.get("queue")
@@ -1235,7 +1300,7 @@ class LifecycleManager:
                             "preserve_tab": False,
                         })
             if reason == "scale_up":
-                state["last_scale_up_ts"] = time.time()
+                state["last_scale_up_ts"] = scaling_time()
             self.store.save_status()
         self._refresh_model_phase(public_id)
         log.info("%s %s: %d -> %d nodes (%s)", public_id, reason, previous, target, nodes)
@@ -1252,7 +1317,7 @@ class LifecycleManager:
             )
             ready = self.store._ready_count(state, self.config)
         capacity = self._sample_capacity(public_id)
-        now = time.time()
+        now = scaling_time()
         with self.store.lock:
             state = self.store.models[public_id]
             busy = bool(
@@ -1293,25 +1358,51 @@ class LifecycleManager:
                 return
             if now - state["low_load_since"] < self.config.scale_down_window_s:
                 return
+        removable = min(self.config.scale_step, target - self.config.min_nodes)
+        if removable < self.config.scale_step:
+            return
         candidates = []
         for node in reversed(nodes):
-            if self.runtime.active_requests(self.models[public_id], node) is None:
-                continue
+            active = self.runtime.active_requests(self.models[public_id], node)
+            if active is None:
+                with self.store.lock:
+                    state["low_load_since"] = None
+                return
+            if active:
+                with self.store.lock:
+                    state["low_load_since"] = None
+                return
+            # A request may arrive after the zero sample but before selection.
+            # Revalidate once so the pair is only withdrawn while both are idle.
             if self.runtime.active_requests(self.models[public_id], node):
-                continue
+                with self.store.lock:
+                    state["low_load_since"] = None
+                return
             candidates.append(node)
             if len(candidates) == self.config.scale_step:
                 break
-        if not candidates:
+        if len(candidates) != self.config.scale_step:
             return
-        new_target = max(self.config.min_nodes, target - len(candidates))
-        candidates = candidates[:target - new_target]
+        new_target = target - self.config.scale_step
         self._scale(public_id, new_target, "scale_down", [node.id for node in candidates])
         generation = self._pool_generation(public_id)
-        for node in candidates:
-            self._stop_scaled_node(
-                public_id, self.models[public_id], node, generation,
+        self._draining_nodes[(public_id, generation)] = {
+            node.id for node in candidates
+        }
+        # Both routes are withdrawn together; drain the selected pair in
+        # parallel so one active request cannot starve the other candidate.
+        drains = [
+            threading.Thread(
+                target=self._stop_scaled_node,
+                args=(public_id, self.models[public_id], node, generation),
+                daemon=True,
             )
+            for node in candidates
+        ]
+        for drain in drains:
+            drain.start()
+        for drain in drains:
+            drain.join()
 
     def _reconcile_enabled(self, public_id: str) -> None:
         spec = self.models[public_id]
@@ -1332,6 +1423,13 @@ class LifecycleManager:
             phase = node_state.get("phase")
             now = time.time()
             active = node in self._active_nodes(public_id)
+            if (
+                not active and phase in {"ready", "observing"}
+                and node.id in self._draining_nodes.get(
+                    (public_id, self._pool_generation(public_id)), set(),
+                )
+            ):
+                phase = "draining"
             if not active and phase in {"ready", "observing"}:
                 # A recovered failed node is kept warm as a spare, not started
                 # again or put back in front of its healthy replacement.
@@ -1395,12 +1493,26 @@ class LifecycleManager:
                 continue
             self._repair_node(public_id, spec, node)
         self._refresh_model_phase(public_id)
+        # Node readiness is stored before _refresh_model_phase publishes it.
+        # Synchronize before sampling so a newly validated pool's queued work
+        # can be routed to it before deciding whether another scale-up is due.
+        self._sync_router()
         self._reconcile_scaling(public_id)
 
     def _stop_scaled_node(
         self, public_id: str, spec: ModelSpec, node: NodeSpec, generation: int,
     ) -> None:
-        """Drain a removed node, then revalidate before releasing resources."""
+        """Withdraw, drain, then revalidate before releasing resources."""
+        generation_key = (public_id, generation)
+        if node.id not in self._draining_nodes.setdefault(
+            generation_key, {node.id},
+        ):
+            return
+        if not self._sync_router():
+            # Keep the target/router desired state intact, but never stop a
+            # wrapper until the router has confirmed this withdrawal.
+            self.store.save_status()
+            return
         active = self.runtime.active_requests(spec, node)
         deadline = time.time() + self.config.drain_timeout_s
         while time.time() < deadline:
@@ -1411,9 +1523,14 @@ class LifecycleManager:
                 break
             time.sleep(0.5)
         if active is None:
-            # The wrapper is already gone; the browser context is safe to close.
-            pass
-        elif active:
+            # Missing metrics are not proof that a wrapper is gone. Preserve
+            # the node and retry observation rather than killing unknown work.
+            self._set_node(
+                public_id, node.id, phase="drain_wait",
+                error="scale-down activity metrics unavailable; wrapper retained",
+            )
+            return
+        if active:
             self._set_node(
                 public_id, node.id, phase="drain_wait",
                 error=f"scale-down drain timeout with {active} active requests",
@@ -1428,6 +1545,12 @@ class LifecycleManager:
                 or capacity["queued"]
                 or capacity["utilization"] >= self.config.scale_down_threshold
             ):
+                return
+            if self.runtime.active_requests(spec, node):
+                self._set_node(
+                    public_id, node.id, phase="drain_wait",
+                    error="request arrived during scale-down; wrapper retained",
+                )
                 return
             try:
                 self.runtime.stop_wrapper(spec, node)
@@ -1448,6 +1571,11 @@ class LifecycleManager:
                 if self._models_for_node(node.id):
                     return
                 self.runtime.stop_node_chrome(node)
+            remaining = self._draining_nodes.get(generation_key)
+            if remaining is not None:
+                remaining.discard(node.id)
+                if not remaining:
+                    self._draining_nodes.pop(generation_key, None)
 
     def _wait_drain(
         self,

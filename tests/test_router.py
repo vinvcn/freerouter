@@ -3051,6 +3051,37 @@ async def test_lifecycle_control_hides_and_rejects_models(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_ack_confirms_withdrawn_route_before_discovery_refresh(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-node-01", 8000)
+    make_instance(tmp_path, "kimi-k3.1-pro-node-02", 8001)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    router._health_cache = {
+        name: (True, time.monotonic()) for name in router.instances
+    }
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    body = {"model": model, "messages": [{"role": "user", "content": "one"}]}
+    await router._select(body)
+    router.apply_lifecycle({"models": {model: {"state": "ready", "nodes": {
+        "kimi-k3.1-pro-node-01": "ready",
+        "kimi-k3.1-pro-node-02": "ready",
+    }}}})
+    router.apply_lifecycle({"models": {model: {"state": "ready", "nodes": {
+        "kimi-k3.1-pro-node-01": "ready",
+    }}}})
+    chosen, _ = await router._select({
+        **body, "messages": [{"role": "user", "content": "two"}],
+    })
+    assert chosen == "kimi-k3.1-pro-node-01"
+    assert router.lifecycle_snapshot()[model]["nodes"] == {
+        "kimi-k3.1-pro-node-01": True,
+    }
+    await router.close()
+
+
+@pytest.mark.asyncio
 async def test_health_excludes_disabled_nodes_but_keeps_them_visible(
     tmp_path, monkeypatch,
 ) -> None:
@@ -3094,6 +3125,45 @@ async def test_health_excludes_disabled_nodes_but_keeps_them_visible(
     }]
     await client.aclose()
     await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_change_invalidates_discovery_for_queued_requests(tmp_path) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-node-01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    router._health_cache = {
+        name: (True, time.monotonic()) for name in router.instances
+    }
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "one"}],
+    }
+    await router._select(body)
+    await router._select({**body, "messages": [{"role": "user", "content": "two"}]})
+    queued = asyncio.create_task(router._select({
+        **body, "messages": [{"role": "user", "content": "three"}],
+    }))
+    await _wait_until_queued(router, 1)
+    make_instance(tmp_path, "kimi-k3.1-pro-node-02", 8001)
+    router.apply_lifecycle({
+        "version": 1,
+        "models": {
+            "playground/moonshotai/kimi-k3.1-pro": {
+                "state": "ready",
+                "nodes": {
+                    "kimi-k3.1-pro-node-01": "ready",
+                    "kimi-k3.1-pro-node-02": "ready",
+                },
+            },
+        },
+    })
+    chosen, _ = await asyncio.wait_for(queued, timeout=1)
+    assert chosen == "kimi-k3.1-pro-node-02"
+    assert router._queued_now == 0
+    await router.close()
 
 
 @pytest.mark.asyncio
