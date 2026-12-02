@@ -7,7 +7,7 @@ generates images, never restarts services.
 
 Exit codes:
   0  healthy
-  1  degraded (one worker missing or resource snapshot incomplete)
+  1  degraded (one worker missing, resource snapshot incomplete)
   2  critical (frontend down, both workers missing, or probe unreachable)
 """
 
@@ -69,9 +69,13 @@ def check(base_url: str, key: str, *, port_base: int = 21240) -> dict:
             timeout=5,
             trust_env=False,
         ) as client:
-            state = client.get("/api/state").json()
-            client.get("/metrics")
-            resources = client.get("/api/resources").json()
+            payloads = {}
+            for path in ("/api/state", "/metrics", "/api/resources"):
+                response = client.get(path)
+                response.raise_for_status()
+                payloads[path] = response.json()
+            state = payloads["/api/state"]
+            resources = payloads["/api/resources"]
         api_ok = True
         if state.get("parallelism") != 2:
             report["findings"].append("parallelism_not_2")
@@ -85,9 +89,11 @@ def check(base_url: str, key: str, *, port_base: int = 21240) -> dict:
         report["findings"].append(f"api_unreachable:{type(exc).__name__}")
 
     # 2. Systemd unit states
+    failed_units = []
     for unit in UNITS:
         status = unit_state(unit)
         if status != "active":
+            failed_units.append(unit)
             report["findings"].append(f"unit_inactive:{unit}:{status}")
 
     # 3. Listener sockets (loopback only, no page wake)
@@ -95,20 +101,36 @@ def check(base_url: str, key: str, *, port_base: int = 21240) -> dict:
         "frontend": ports["provider"],
         "worker-1-proxy": workers[0]["proxy"],
         "worker-2-proxy": workers[1]["proxy"],
+        "worker-1-api": workers[0]["port"],
+        "worker-2-api": workers[1]["port"],
     }
+    dead_listeners = []
     for label, port in listener_ports.items():
         if not listener_alive(port):
+            dead_listeners.append(label)
             report["findings"].append(f"listener_down:{label}:{port}")
 
-    # Severity
+    # Severity classification
+    worker_units_down = sum(1 for unit in failed_units if "worker@" in unit)
+    worker_proxy_listeners_down = sum(
+        1 for label in dead_listeners if label.endswith("-proxy")
+    )
+    worker_api_listeners_down = sum(
+        1 for label in dead_listeners if label.endswith("-api")
+    )
+
     if not api_ok:
         report["severity"] = "critical"
         report["healthy"] = False
-    elif any(f.startswith(("unit_inactive:nim-image-frontend", "listener_down:frontend")) for f in report["findings"]):
+    elif any("frontend" in finding for finding in report["findings"]):
         report["severity"] = "critical"
         report["healthy"] = False
-    elif any("worker" in f or "proxy" in f for f in report["findings"]):
-        report["severity"] = "degraded"
+    elif (
+        worker_units_down >= 2
+        or worker_proxy_listeners_down >= 2
+        or worker_api_listeners_down >= 2
+    ):
+        report["severity"] = "critical"
         report["healthy"] = False
     elif report["findings"]:
         report["severity"] = "degraded"
@@ -123,12 +145,6 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://127.0.0.1:21240")
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--port-base", type=int, default=21240)
-    parser.add_argument(
-        "--consecutive-failures",
-        type=int,
-        default=1,
-        help="report only after this many consecutive non-ok checks (default: 1)",
-    )
     args = parser.parse_args()
 
     key_path = args.key_file or Path(
