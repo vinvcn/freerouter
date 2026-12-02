@@ -96,7 +96,13 @@ The same shared template is rendered in two explicit modes:
 - standalone: empty API prefix and `EMBEDDED=false`, with the local-key login;
 - global `/images`: `/images` API prefix and `EMBEDDED=true`, with no key prompt.
 
-The global dashboard exposes only allowlisted routes. It proxies `/api/state`,
+The global dashboard exposes only allowlisted routes. When
+`NIM_IMAGE_CLIENT_KEY_FILE` is set, every `/images` page, API, generation,
+control, and download request requires that separate client key via Bearer or
+browser Basic authentication; the file must be a non-symlink regular file owned
+by the service user with no group/other permissions. The upstream Images key
+remains server-side and is never used as the browser credential. Keep this
+shared-image trust domain restricted to authorized users. It proxies `/api/state`,
 `/metrics`, `/api/resources`, `/v1/models`, generation, predefined-reference
 editing, and model controls to the fixed loopback Images provider. It injects
 the local key server-side, never forwards browser cookies or arbitrary upstream

@@ -13,6 +13,8 @@ wrapper traffic and can run while the web dashboard remains in systemd.
 
 from __future__ import annotations
 
+import base64
+import hmac
 import itertools
 import json
 import math
@@ -111,6 +113,7 @@ IMAGE_API_KEY_FILE = os.environ.get(
     "NIM_IMAGE_API_KEY_FILE",
     str(Path(__file__).resolve().parents[1] / ".tmp" / "image-api-key"),
 )
+IMAGE_CLIENT_KEY_FILE = os.environ.get("NIM_IMAGE_CLIENT_KEY_FILE", "")
 IMAGE_POLL_INTERVAL_S = 2.0
 IMAGE_FILE_PREFIX = "/images/v1/images/files/"
 # Public path -> (fixed loopback upstream path, timeout). No arbitrary proxying.
@@ -4461,6 +4464,49 @@ def _same_origin_post(headers) -> tuple[int, dict] | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _authorize_images(self) -> bool:
+        """Require an explicit client key before exposing the shared Images API."""
+        if not IMAGE_CLIENT_KEY_FILE:
+            return True  # Preserve the existing loopback-only dashboard behavior.
+        try:
+            path = Path(IMAGE_CLIENT_KEY_FILE)
+            info = path.lstat()
+            if (
+                not path.is_file()
+                or path.is_symlink()
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise OSError("client key file must be private")
+            expected = Path(IMAGE_CLIENT_KEY_FILE).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        supplied = self.headers.get("authorization", "")
+        if supplied.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(supplied[6:], validate=True).decode("utf-8")
+                _, supplied_key = decoded.split(":", 1)
+            except (ValueError, UnicodeDecodeError):
+                return False
+            return bool(expected) and hmac.compare_digest(supplied_key, expected)
+        return bool(expected) and hmac.compare_digest(
+            supplied, f"Bearer {expected}"
+        )
+
+    def _reject_images_auth(self) -> None:
+        body = json.dumps({"error": {
+            "message": "Images client authentication required",
+            "type": "authentication_error",
+            "code": "invalid_api_key",
+        }}).encode("utf-8")
+        self.send_response(401)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        self.send_header("www-authenticate", 'Basic realm="Images", charset="UTF-8"')
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:  # noqa: N802 (stdlib API)
         split = urllib.parse.urlsplit(self.path)
         path = split.path
@@ -4497,6 +4543,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("cache-control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+            return
+        if (path == "/images" or path.startswith("/images/")) and not self._authorize_images():
+            self._reject_images_auth()
             return
         status = 200
         if path == "/images":
@@ -4593,6 +4642,12 @@ class Handler(BaseHTTPRequestHandler):
             *IMAGE_POST_ROUTES,
         }:
             self.send_error(404)
+            return
+        if path.startswith("/images/") and path not in IMAGE_POST_ROUTES:
+            self.send_error(404)
+            return
+        if path in IMAGE_POST_ROUTES and not self._authorize_images():
+            self._reject_images_auth()
             return
         if path in IMAGE_POST_ROUTES:
             rejected = _same_origin_post(self.headers)
