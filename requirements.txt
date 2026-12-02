@@ -4,6 +4,7 @@ httpx>=0.28
 pydantic>=2
 psutil>=5.9
 PyYAML>=6
+websocket-client>=1.8
 websockets>=13
 mcp>=2.0
 httpx2>=2.5
