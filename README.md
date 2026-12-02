@@ -696,6 +696,14 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   `python -m context7_mcp.inspect_cache` for a local cache summary without
   contacting upstream.
 
+  **CodeGraph MCP.** An optional project-local `opencode.jsonc` enables the
+  `codegraph` server through `/home/pc/.codegraph/current/bin/codegraph`. Run
+  `codegraph init` once to build the local index; it stays current through the
+  server's file watcher. Use `codegraph_explore` first for symbols, call flows
+  and blast-radius questions. It indexes symbols rather than arbitrary text:
+  use grep for string literals and Read/Grep for HTML, JSON and other content
+  it does not index. Keep the machine-specific MCP configuration out of Git.
+
   NIM credentials remain in the separate env-style router credential file:
 
   ```bash
