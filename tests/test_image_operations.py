@@ -71,7 +71,7 @@ def test_operations_render_is_passive_and_retention_is_dry_run(tmp_path: Path):
     assert "--local-api-key-file" not in monitor
     assert "--execute" not in units["nim-image-retention.service"]
     assert "OnUnitActiveSec=30s" in units["nim-image-monitor.timer"]
-    assert "OnCalendar=daily" in units["nim-image-retention.timer"]
+    assert "OnCalendar=hourly" in units["nim-image-retention.timer"]
     for name, content in units.items():
         assert "NIM_IMAGE_API_KEY=" not in content
         assert "Restart=" not in content

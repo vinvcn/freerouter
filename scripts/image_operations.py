@@ -61,7 +61,7 @@ Unit=nim-image-monitor.service
 WantedBy=timers.target
 """,
         "nim-image-retention.service": f"""[Unit]
-Description=Report expired Images output (dry-run only)
+Description=Report expired Images output (dry-run) or apply 24-hour retention
 
 [Service]
 Type=oneshot
@@ -69,10 +69,10 @@ WorkingDirectory={root}
 ExecStart={retention_command}
 """,
         "nim-image-retention.timer": """[Unit]
-Description=Run Images retention dry-run daily
+Description=Apply Images retention every hour
 
 [Timer]
-OnCalendar=daily
+OnCalendar=hourly
 Persistent=true
 Unit=nim-image-retention.service
 
