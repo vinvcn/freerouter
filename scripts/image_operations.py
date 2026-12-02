@@ -103,7 +103,7 @@ def main() -> None:
     require_private_file(runtime / "image-api-key")
     private_directory(unit_dir)
     units = render_operations(
-        root, runtime, args.python.resolve(), retention_execute=args.retention_execute
+        root, runtime, args.python.absolute(), retention_execute=args.retention_execute
     )
     for name, content in units.items():
         write_rendered(unit_dir / name, content)

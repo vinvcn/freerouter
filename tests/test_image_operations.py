@@ -136,7 +136,7 @@ def test_operations_shell_respects_explicit_release_python(tmp_path: Path):
         text=True,
     )
     for name in ("nim-image-monitor.service", "nim-image-retention.service"):
-        assert f"ExecStart={python.resolve()} " in (units / name).read_text()
+        assert f"ExecStart={python} " in (units / name).read_text()
 
 
 def test_systemd_shell_respects_explicit_release_python(tmp_path: Path):
@@ -164,7 +164,7 @@ def test_systemd_shell_respects_explicit_release_python(tmp_path: Path):
         text=True,
     )
     for path in units.iterdir():
-        assert f"{python.resolve()} " in path.read_text()
+        assert f"{python} " in path.read_text()
 
 
 def test_monitor_state_cli_is_private_and_does_not_require_a_stack(tmp_path: Path):
