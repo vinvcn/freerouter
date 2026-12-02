@@ -6,6 +6,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+# Cap the NIM cooldown backoff schedule: a limited account is re-probed at
+# most every 15 minutes instead of slipping to the 12h/6h checkpoint tail.
+Environment=NIM_RECOVERY_PROBE_MAX_INTERVAL_S=900
 ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend router --host 127.0.0.1 --port 8011 --max-concurrency 8
 Restart=on-failure
 RestartSec=5
