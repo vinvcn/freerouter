@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from scripts.image_retention import eligible_files
+from scripts.image_retention import open_output_dir, safe_unlink, scan_expired
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/image_retention.py"
@@ -81,9 +81,44 @@ def test_output_dir_symlink_is_rejected(tmp_path: Path):
     assert result.returncode != 0
 
 
-def test_eligible_files_skips_fresh_and_non_image_entries(tmp_path: Path):
+def test_safe_unlink_rejects_inode_replacement(tmp_path: Path):
+    """File replaced between scan and unlink must not be deleted."""
+    make_image(tmp_path, "old.jpg", age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW, retention_s=24 * 3600)
+        assert len(expired) == 1
+        # Replace the file with a different inode (same name, still expired).
+        (tmp_path / "old.jpg").unlink()
+        make_image(tmp_path, "old.jpg", age_hours=25)
+        assert safe_unlink(fd, expired[0], now=NOW, retention_s=24 * 3600) is False
+        assert (tmp_path / "old.jpg").exists()
+    finally:
+        os.close(fd)
+
+
+def test_safe_unlink_rejects_mtime_change(tmp_path: Path):
+    """File touched between scan and unlink must not be deleted."""
+    make_image(tmp_path, "old.jpg", age_hours=25)
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW, retention_s=24 * 3600)
+        assert len(expired) == 1
+        # Touch the file to change mtime.
+        (tmp_path / "old.jpg").touch()
+        assert safe_unlink(fd, expired[0], now=NOW, retention_s=24 * 3600) is False
+        assert (tmp_path / "old.jpg").exists()
+    finally:
+        os.close(fd)
+
+
+def test_scan_expired_filters_correctly(tmp_path: Path):
     make_image(tmp_path, "fresh.jpg", age_hours=1)
     make_image(tmp_path, "old.jpg", age_hours=48)
-    expired = eligible_files(tmp_path, now=NOW, retention_s=24 * 3600)
-    assert [item["name"] for item in expired] == ["old.jpg"]
-    assert expired[0]["age_s"] >= 48 * 3600
+    fd = open_output_dir(tmp_path)
+    try:
+        expired = scan_expired(fd, now=NOW, retention_s=24 * 3600)
+        assert [item["name"] for item in expired] == ["old.jpg"]
+        assert expired[0]["st_mtime_ns"] > 0
+    finally:
+        os.close(fd)
