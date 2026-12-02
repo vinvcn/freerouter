@@ -63,10 +63,13 @@ def test_release_requirements_include_runtime_dependencies():
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert re.search(r"^psutil>=", requirements, re.MULTILINE)
     assert re.search(r"^PyYAML>=", requirements, re.MULTILINE)
+    assert re.search(r"^websocket-client>=", requirements, re.MULTILINE)
     import nim_openai.image_resources
     import scripts.image_node
+    import scripts.nim_dashboard
     assert nim_openai.image_resources.psutil is not None
     assert scripts.image_node.yaml is not None
+    assert scripts.nim_dashboard.websocket is not None
 
 
 def test_operations_render_is_passive_and_retention_is_dry_run(tmp_path: Path):
