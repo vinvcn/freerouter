@@ -463,7 +463,12 @@ class LifecycleManager:
                     "message": "already enabled" if enabled else "already disabled",
                 }
             state["desired"] = bool(enabled)
-            state["target_nodes"] = self.config.min_nodes if enabled else 0
+            state["target_nodes"] = (
+                state["restart_target_nodes"]
+                if enabled and was_restarting
+                and state.get("restart_target_nodes") is not None
+                else self.config.min_nodes if enabled else 0
+            )
             state["active_nodes"] = [node.id for node in self.config.nodes]
             self._pool_orders[public_id] = self.config.nodes
             self._save_pool_order()
@@ -909,7 +914,11 @@ class LifecycleManager:
                 ),
                 None,
             )
-            if spare is not None and failure.category != "capacity":
+            if (
+                spare is not None
+                and node in self._active_nodes(public_id)
+                and failure.category != "capacity"
+            ):
                 state = self.store.models[public_id]
                 self._activate_spare(public_id, node, spare)
                 self._node_state(public_id, node.id)["phase"] = "recovery_wait"
@@ -956,7 +965,7 @@ class LifecycleManager:
                 "error": failure.detail,
                 "last_validation_ts": now,
             })
-            if failure.category == "auth":
+            if failure.category == "auth" and node in self._active_nodes(public_id):
                 node_state["phase"] = "blocked"
                 node_state["next_retry_ts"] = None
             elif attempts >= 3:
@@ -975,8 +984,11 @@ class LifecycleManager:
                         min(attempts - 1, len(self.config.retry_delays_s) - 1)
                     ]
                 )
-                node_state["phase"] = "retry_wait"
-                node_state["next_retry_ts"] = now + delay
+                if node_state.get("phase") == "recovery_wait":
+                    node_state["next_retry_ts"] = now + delay
+                else:
+                    node_state["phase"] = "retry_wait"
+                    node_state["next_retry_ts"] = now + delay
             if preserve_tab:
                 node_state["preserve_tab"] = True
             self.store.models[public_id]["updated_ts"] = now
