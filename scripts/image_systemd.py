@@ -186,7 +186,7 @@ def render(args: argparse.Namespace) -> None:
     reject_symlink_path(args.unit_dir)
     root = args.root.resolve()
     runtime = args.runtime.resolve()
-    python = args.python.resolve()
+    python = args.python.absolute()
     unit_dir = args.unit_dir.resolve()
     for path in (root, runtime, python):
         if any(character.isspace() for character in str(path)):
