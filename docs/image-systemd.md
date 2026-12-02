@@ -193,7 +193,7 @@ external notification.
 
 `bash scripts/image-operations.sh --render-only` renders monitor and retention
 service/timer files into a staging directory. The monitor timer runs every 30
-seconds after a 60-second boot delay. The retention timer runs daily and is
+seconds after a 60-second boot delay. The retention timer runs hourly and is
 **dry-run by default**. `NIM_IMAGE_RETENTION_EXECUTE=1` at render time is the
 explicit opt-in that adds `--execute` to the rendered retention service; review
 that change separately before any installation. The renderer refuses the real
