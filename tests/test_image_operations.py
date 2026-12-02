@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +111,32 @@ def test_render_only_writes_staging_and_preserves_key(tmp_path: Path):
     assert key.read_text(encoding="utf-8") == "fixture-not-a-production-secret\n"
     assert key.stat().st_mode & 0o777 == 0o600
     assert "rendered" in result.stdout
+
+
+def test_operations_shell_respects_explicit_release_python(tmp_path: Path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    key = runtime / "image-api-key"
+    key.write_text("fixture-not-a-production-secret\n", encoding="utf-8")
+    key.chmod(0o600)
+    units = tmp_path / "units"
+    python = tmp_path / "release-python"
+    python.symlink_to(sys.executable)
+    subprocess.run(
+        ["bash", "scripts/image-operations.sh", "--render-only"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "NIM_IMAGE_RUNTIME_DIR": str(runtime),
+            "NIM_IMAGE_UNIT_DIR": str(units),
+            "NIM_IMAGE_PYTHON": str(python),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for name in ("nim-image-monitor.service", "nim-image-retention.service"):
+        assert f"ExecStart={python.resolve()} " in (units / name).read_text()
 
 
 def test_monitor_state_cli_is_private_and_does_not_require_a_stack(tmp_path: Path):

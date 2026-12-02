@@ -11,7 +11,7 @@ fi
 ROOT=$PWD
 RUNTIME=${NIM_IMAGE_RUNTIME_DIR:-"$ROOT/.tmp"}
 UNIT_DIR=${NIM_IMAGE_UNIT_DIR:-"$ROOT/.tmp/systemd/operations"}
-PYTHON=${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}
+PYTHON=${NIM_IMAGE_OPERATIONS_PYTHON:-${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}}
 args=(
     --root "$ROOT" --runtime "$RUNTIME" --unit-dir "$UNIT_DIR" --python "$PYTHON"
 )
