@@ -4,6 +4,14 @@
   "data_root": "~/.local/share/nim-openai",
   "runtime_root": "~/.local/share/nim-openai",
   "repo_root": "/home/pc/projects/intercept_nvidia_nim_web",
+  "min_nodes": 4,
+  "max_nodes": 20,
+  "scale_step": 2,
+  "scale_up_threshold": 0.8,
+  "scale_down_threshold": 0.8,
+  "scale_down_window_s": 900,
+  "scale_up_cooldown_s": 30,
+  "recovery_poll_interval_s": 60,
   "router_url": "http://127.0.0.1:8011",
   "control_host": "127.0.0.1",
   "control_port": 8012,
@@ -11,35 +19,131 @@
   "settle_s": 60,
   "drain_timeout_s": 120,
   "validation_timeout_s": 150,
-  "retry_delays_s": [300, 900, 1800],
+  "retry_delays_s": [
+    300,
+    900,
+    1800
+  ],
   "nodes": [
     {
       "id": "ph01",
       "label": "PH-01",
       "chrome_instance": "kimi-k3.1-pro-ph01",
-      "cdp_port": 9333,
-      "proxy": "http://127.0.0.1:17897"
+      "cdp_port": 9333
     },
     {
       "id": "vietnam01",
       "label": "Vietnam-01",
       "chrome_instance": "kimi-k3.1-pro-vietnam01",
-      "cdp_port": 9334,
-      "proxy": "http://127.0.0.1:17898"
+      "cdp_port": 9334
     },
     {
       "id": "malaysia01",
       "label": "Malaysia-01",
       "chrome_instance": "kimi-k3.1-pro-malaysia01",
-      "cdp_port": 9335,
-      "proxy": "http://127.0.0.1:17899"
+      "cdp_port": 9335
     },
     {
       "id": "thailand01",
       "label": "Thailand-01",
       "chrome_instance": "kimi-k3.1-pro-thailand01",
-      "cdp_port": 9336,
-      "proxy": "http://127.0.0.1:17900"
+      "cdp_port": 9336
+    },
+    {
+      "id": "node05",
+      "label": "Node-05",
+      "chrome_instance": "kimi-k3.1-pro-node05",
+      "cdp_port": 9337
+    },
+    {
+      "id": "node06",
+      "label": "Node-06",
+      "chrome_instance": "kimi-k3.1-pro-node06",
+      "cdp_port": 9338
+    },
+    {
+      "id": "node07",
+      "label": "Node-07",
+      "chrome_instance": "kimi-k3.1-pro-node07",
+      "cdp_port": 9339
+    },
+    {
+      "id": "node08",
+      "label": "Node-08",
+      "chrome_instance": "kimi-k3.1-pro-node08",
+      "cdp_port": 9340
+    },
+    {
+      "id": "node09",
+      "label": "Node-09",
+      "chrome_instance": "kimi-k3.1-pro-node09",
+      "cdp_port": 9341
+    },
+    {
+      "id": "node10",
+      "label": "Node-10",
+      "chrome_instance": "kimi-k3.1-pro-node10",
+      "cdp_port": 9342
+    },
+    {
+      "id": "node11",
+      "label": "Node-11",
+      "chrome_instance": "kimi-k3.1-pro-node11",
+      "cdp_port": 9343
+    },
+    {
+      "id": "node12",
+      "label": "Node-12",
+      "chrome_instance": "kimi-k3.1-pro-node12",
+      "cdp_port": 9344
+    },
+    {
+      "id": "node13",
+      "label": "Node-13",
+      "chrome_instance": "kimi-k3.1-pro-node13",
+      "cdp_port": 9345
+    },
+    {
+      "id": "node14",
+      "label": "Node-14",
+      "chrome_instance": "kimi-k3.1-pro-node14",
+      "cdp_port": 9346
+    },
+    {
+      "id": "node15",
+      "label": "Node-15",
+      "chrome_instance": "kimi-k3.1-pro-node15",
+      "cdp_port": 9347
+    },
+    {
+      "id": "node16",
+      "label": "Node-16",
+      "chrome_instance": "kimi-k3.1-pro-node16",
+      "cdp_port": 9348
+    },
+    {
+      "id": "node17",
+      "label": "Node-17",
+      "chrome_instance": "kimi-k3.1-pro-node17",
+      "cdp_port": 9349
+    },
+    {
+      "id": "node18",
+      "label": "Node-18",
+      "chrome_instance": "kimi-k3.1-pro-node18",
+      "cdp_port": 9350
+    },
+    {
+      "id": "node19",
+      "label": "Node-19",
+      "chrome_instance": "kimi-k3.1-pro-node19",
+      "cdp_port": 9351
+    },
+    {
+      "id": "node20",
+      "label": "Node-20",
+      "chrome_instance": "kimi-k3.1-pro-node20",
+      "cdp_port": 9352
     }
   ],
   "models": [
@@ -55,7 +159,23 @@
         "ph01": 8000,
         "vietnam01": 8001,
         "malaysia01": 8002,
-        "thailand01": 8003
+        "thailand01": 8003,
+        "node05": 8020,
+        "node06": 8021,
+        "node07": 8022,
+        "node08": 8023,
+        "node09": 8024,
+        "node10": 8025,
+        "node11": 8026,
+        "node12": 8027,
+        "node13": 8028,
+        "node14": 8029,
+        "node15": 8030,
+        "node16": 8031,
+        "node17": 8032,
+        "node18": 8033,
+        "node19": 8034,
+        "node20": 8035
       }
     },
     {
@@ -70,7 +190,23 @@
         "ph01": 7911,
         "vietnam01": 7912,
         "malaysia01": 7914,
-        "thailand01": 7913
+        "thailand01": 7915,
+        "node05": 7916,
+        "node06": 7917,
+        "node07": 7918,
+        "node08": 7919,
+        "node09": 7920,
+        "node10": 7921,
+        "node11": 7922,
+        "node12": 7923,
+        "node13": 7924,
+        "node14": 7925,
+        "node15": 7926,
+        "node16": 7927,
+        "node17": 7928,
+        "node18": 7929,
+        "node19": 7930,
+        "node20": 7931
       }
     }
   ]

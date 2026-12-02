@@ -68,9 +68,15 @@ def _blank_node() -> dict[str, Any]:
     }
 
 
-def _blank_model(desired: bool) -> dict[str, Any]:
+def _blank_model(desired: bool, *, min_nodes: int) -> dict[str, Any]:
     return {
         "desired": desired,
+        "target_nodes": min_nodes if desired else 0,
+        "pool_generation": 0,
+        "active_nodes": [],
+        "low_load_since": None,
+        "last_scale_up_ts": None,
+        "last_scaling": None,
         "phase": "preparing" if desired else "disabled",
         "nodes": {},
         "operation": None,
@@ -84,6 +90,16 @@ def _blank_model(desired: bool) -> dict[str, Any]:
 
 
 class LifecycleStore:
+    @staticmethod
+    def _ready_count(state: dict[str, Any], config: LifecycleConfig) -> int:
+        return sum(
+            1 for node_id in state.get("active_nodes", [])[:(
+                state["target_nodes"] if state["target_nodes"] > 0
+                else config.min_nodes if state["desired"] else 0
+            )]
+            if state["nodes"].get(node_id, {}).get("phase") == "ready"
+        )
+
     def __init__(self, config: LifecycleConfig) -> None:
         self.config = config
         self.lock = threading.RLock()
@@ -143,11 +159,41 @@ class LifecycleStore:
                 if model.public_id in desired_models
                 else model.initial_enabled
             )
-            state = _blank_model(desired_enabled)
+            state = _blank_model(desired_enabled, min_nodes=config.min_nodes)
+            state["active_nodes"] = [node.id for node in config.nodes]
+            nodes = None
             previous = loaded.get(model.public_id) if isinstance(loaded, dict) else None
             if isinstance(previous, dict):
+                target = previous.get("target_nodes")
+                if isinstance(target, (int, float)):
+                    state["target_nodes"] = min(
+                        config.max_nodes, max(config.min_nodes, int(target)),
+                    ) if desired_enabled else 0
+                for key in ("low_load_since", "last_scale_up_ts", "pool_generation"):
+                    value = previous.get(key)
+                    if isinstance(value, (int, float)):
+                        state[key] = float(value)
+                if isinstance(previous.get("last_scaling"), dict):
+                    state["last_scaling"] = previous["last_scaling"]
+                active_nodes = previous.get("active_nodes")
+                if (
+                    isinstance(active_nodes, list)
+                    and len(active_nodes) == len(config.nodes)
+                    and set(active_nodes) == set(config.node_map)
+                ):
+                    state["active_nodes"] = list(active_nodes)
                 nodes = previous.get("nodes")
                 if isinstance(nodes, dict):
+                    ready_nodes = [
+                        node.id for node in config.nodes
+                        if isinstance(nodes.get(node.id), dict)
+                        and nodes[node.id].get("phase") == "ready"
+                    ]
+                    if not isinstance(target, (int, float)) and desired_enabled:
+                        # Preserve the four-node legacy deployment on upgrade.
+                        state["target_nodes"] = max(
+                            config.min_nodes, len(ready_nodes),
+                        )
                     for node in config.nodes:
                         old = nodes.get(node.id)
                         if not isinstance(old, dict):
@@ -195,12 +241,19 @@ class LifecycleStore:
                     state["last_operation"] = last_operation
             for node in config.nodes:
                 state["nodes"].setdefault(node.id, _blank_node())
+                if (
+                    isinstance(previous, dict)
+                    and not isinstance(previous.get("target_nodes"), (int, float))
+                    and node.id not in state["active_nodes"][:state["target_nodes"]]
+                ):
+                    old = nodes.get(node.id) if isinstance(nodes, dict) else None
+                    if isinstance(old, dict) and old.get("phase") == "ready":
+                        state["target_nodes"] = min(
+                            config.max_nodes, state["target_nodes"] + 1,
+                        )
             if desired_enabled:
-                ready = sum(
-                    1 for node in config.nodes
-                    if state["nodes"][node.id].get("phase") == "ready"
-                )
-                if ready == len(config.nodes):
+                ready = self._ready_count(state, config)
+                if ready == state["target_nodes"]:
                     state["phase"] = "ready"
                 elif state["ever_ready"] and ready:
                     state["phase"] = "degraded"
@@ -247,6 +300,11 @@ class LifecycleManager:
         self.runtime = runtime or build_runtime(config)
         self.store = LifecycleStore(config)
         self.models = {model.public_id: model for model in config.models}
+        self._pool_orders: dict[str, tuple[NodeSpec, ...]] = {
+            public_id: config.nodes for public_id in self.models
+        }
+        self._chrome_repairs: set[str] = set()
+        self._restore_pool_order()
         self.nodes = config.node_map
         self._locks = {
             node_id: threading.Lock() for node_id in self.nodes
@@ -263,10 +321,44 @@ class LifecycleManager:
         self._router_failures: dict[str, dict[str, Any]] = {}
         self._router_failures_at = 0.0
         self._last_router_payload: dict[str, Any] | None = None
+        self._capacity_cache: dict[str, dict[str, Any] | None] = {}
         self._lifecycle_lock = threading.Lock()
         # Wrapper health is transiently slow when the host is busy; only a
         # repeated miss demotes a ready node. Keyed by (model, node).
         self._health_misses: dict[tuple[str, str], int] = {}
+
+    def _restore_pool_order(self) -> None:
+        path = self.config.state_dir / "pool.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        pools = payload.get("models") if isinstance(payload, dict) else None
+        if isinstance(pools, dict):
+            for public_id, saved in pools.items():
+                if public_id not in self.models or not isinstance(saved, list):
+                    continue
+                if set(saved) != set(self.config.node_map):
+                    continue
+                self._pool_orders[public_id] = tuple(
+                    self.config.node_map[node_id] for node_id in saved
+                )
+        for public_id, state in self.store.models.items():
+            self._pool_orders[public_id] = tuple(
+                self.config.node_map[node_id] for node_id in state["active_nodes"]
+            )
+
+    def _save_pool_order(self) -> None:
+        _atomic_json(
+            self.config.state_dir / "pool.json",
+            {
+                "version": 1,
+                "models": {
+                    public_id: [node.id for node in nodes]
+                    for public_id, nodes in self._pool_orders.items()
+                },
+            },
+        )
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> None:
@@ -294,7 +386,7 @@ class LifecycleManager:
             for spec in self.config.models:
                 state = self.store.models[spec.public_id]
                 nodes = []
-                for node in self.config.nodes:
+                for node in self._pool_nodes(spec.public_id):
                     node_state = dict(state["nodes"].get(node.id) or {})
                     node_state.update({
                         "id": node.id,
@@ -308,6 +400,21 @@ class LifecycleManager:
                     "label": spec.label,
                     "enabled": bool(state["desired"]),
                     "phase": state["phase"],
+                    "target_nodes": state["target_nodes"],
+                    "ready_nodes": self.store._ready_count(state, self.config),
+                    "min_nodes": self.config.min_nodes,
+                    "max_nodes": self.config.max_nodes,
+                    "scale_step": self.config.scale_step,
+                    "scale_down_window_s": self.config.scale_down_window_s,
+                    "low_load_since": state["low_load_since"],
+                    "scale_down_remaining_s": (
+                        round(max(0.0, self.config.scale_down_window_s - (
+                            time.time() - state["low_load_since"]
+                        )), 1)
+                        if state["low_load_since"] is not None else None
+                    ),
+                    "last_scaling": state["last_scaling"],
+                    "capacity": self._capacity_cache.get(spec.public_id),
                     "nodes": nodes,
                     "operation": state.get("operation"),
                     "last_operation": state.get("last_operation"),
@@ -338,6 +445,11 @@ class LifecycleManager:
                     "message": "already enabled" if enabled else "already disabled",
                 }
             state["desired"] = bool(enabled)
+            state["target_nodes"] = self.config.min_nodes if enabled else 0
+            state["active_nodes"] = [node.id for node in self.config.nodes]
+            self._pool_orders[public_id] = self.config.nodes
+            self._save_pool_order()
+            state["low_load_since"] = None
             action = "enable" if enabled else "disable"
             operation = {
                 "id": f"op-{uuid.uuid4().hex[:10]}",
@@ -356,6 +468,8 @@ class LifecycleManager:
                 state["ever_ready"] = False
                 state["recovering"] = False
                 for node_state in state["nodes"].values():
+                    if node_state.get("phase") == "standby":
+                        continue
                     if node_state.get("phase") in {
                         "blocked", "failed", "waiting", "retry_wait",
                     }:
@@ -399,8 +513,10 @@ class LifecycleManager:
                     )
             now = time.time()
             state["restart_pending"] = True
+            state["restart_target_nodes"] = state["target_nodes"]
             state["last_restart_ts"] = now
             state["desired"] = False
+            state["target_nodes"] = 0
             state["phase"] = "draining"
             state["ever_ready"] = False
             state["recovering"] = False
@@ -491,7 +607,7 @@ class LifecycleManager:
                         if state["nodes"].get(node.id, {}).get("phase") == "ready"
                         else "unavailable"
                     )
-                    for node in self.config.nodes
+                    for node in self._active_nodes(spec.public_id)
                 }
                 payload["models"][spec.public_id] = {
                     "state": status,
@@ -565,9 +681,55 @@ class LifecycleManager:
         result = []
         with self.store.lock:
             for spec in self.config.models:
-                if self.store.models[spec.public_id]["desired"]:
+                state = self.store.models[spec.public_id]
+                node = next(node for node in self.config.nodes if node.id == node_id)
+                if state["desired"] and node in self._active_nodes(spec.public_id):
                     result.append(spec)
         return result
+
+    def _activate_spare(self, public_id: str, failed: NodeSpec, spare: NodeSpec) -> None:
+        """Keep target capacity constant while exchanging a failed node."""
+        state = self.store.models[public_id]
+        target = state["target_nodes"]
+        reordered = list(self._pool_nodes(public_id))
+        failed_index = reordered.index(failed)
+        if failed_index >= target:
+            raise ValueError("cannot replace an inactive node without releasing its slot")
+        reordered.pop(failed_index)
+        reordered.insert(target, failed)
+        self._pool_orders[public_id] = tuple(reordered)
+        state["active_nodes"] = [node.id for node in reordered]
+        state["nodes"][failed.id].update({
+            "phase": "recovery_wait",
+            "next_retry_ts": time.time() + self.config.recovery_poll_interval_s,
+        })
+        state["pool_generation"] += 1
+        self.store.save_status()
+        self._save_pool_order()
+        if state["nodes"][spare.id].get("phase") != "ready":
+            replacement = _blank_node()
+            replacement["phase"] = "waiting"
+            state["nodes"][spare.id] = replacement
+        state["low_load_since"] = None
+
+    def _pool_nodes(self, public_id: str) -> tuple[NodeSpec, ...]:
+        return self._pool_orders[public_id]
+
+    def _pool_generation(self, public_id: str) -> int:
+        return int(self.store.models[public_id].get("pool_generation", 0))
+
+    def _active_nodes(self, public_id: str) -> list[NodeSpec]:
+        with self.store.lock:
+            state = self.store.models[public_id]
+            count = state["target_nodes"]
+            if state["desired"]:
+                count = max(self.config.min_nodes, count)
+            return list(self._pool_nodes(public_id)[:count])
+
+    def _uses_node(self, public_id: str, node_id: str) -> bool:
+        with self.store.lock:
+            state = self.store.models[public_id]["nodes"][node_id]
+            return state.get("phase") not in {"idle", "standby", "disabled"}
 
     def _mark_shared_restart_peers(self, node_id: str, owner: str) -> None:
         """Wake colocated models after a shared Chrome restart.
@@ -584,10 +746,12 @@ class LifecycleManager:
                 state = self.store.models[spec.public_id]
                 if not state["desired"]:
                     continue
+                if node_id not in {node.id for node in self._active_nodes(spec.public_id)}:
+                    continue
                 node_state = state["nodes"].get(node_id)
                 if not isinstance(node_state, dict):
                     continue
-                if node_state.get("phase") in {"blocked", "disabled"}:
+                if node_state.get("phase") in {"blocked", "standby", "disabled"}:
                     continue
                 node_state.update({
                     "phase": "waiting",
@@ -652,7 +816,7 @@ class LifecycleManager:
                 return "disabled" if state["phase"] == "disabled" else "draining"
             nodes = [
                 state["nodes"][node.id]
-                for node in self.config.nodes
+                for node in self._active_nodes(public_id)
             ]
             ready = sum(1 for node in nodes if node.get("phase") == "ready")
             blocked = sum(1 for node in nodes if node.get("phase") == "blocked")
@@ -694,6 +858,25 @@ class LifecycleManager:
         now = time.time()
         with self.store.lock:
             node_state = self._node_state(public_id, node.id)
+            spare = next(
+                (
+                    candidate for candidate in self._pool_nodes(public_id)
+                    if candidate not in self._active_nodes(public_id)
+                    and self._node_state(public_id, candidate.id).get("phase")
+                    in {"standby", "ready"}
+                ),
+                None,
+            )
+            if spare is not None and failure.category != "capacity":
+                state = self.store.models[public_id]
+                self._activate_spare(public_id, node, spare)
+                self._node_state(public_id, node.id)["phase"] = "recovery_wait"
+                self._node_state(public_id, node.id)["next_retry_ts"] = (
+                    time.time() + self.config.recovery_poll_interval_s
+                )
+                state["updated_ts"] = now
+                self.store.save_status()
+                log.warning("node %s/%s failed; activating spare %s", spec.public_id, node.id, spare.id)
             if failure.category == "capacity":
                 # The upstream model is overloaded, not this node. Keep the
                 # short retry cadence, but never count it as a failed repair:
@@ -735,12 +918,21 @@ class LifecycleManager:
                 node_state["phase"] = "blocked"
                 node_state["next_retry_ts"] = None
             elif attempts >= 3:
-                node_state["phase"] = "blocked"
-                node_state["next_retry_ts"] = None
+                # A four-node deployment keeps its manual-retry behavior. A
+                # replaced node retries in the background without blocking.
+                replaced = node not in self._active_nodes(public_id)
+                node_state["phase"] = "recovery_wait" if replaced else "blocked"
+                node_state["next_retry_ts"] = (
+                    now + self.config.recovery_poll_interval_s if replaced else None
+                )
             else:
-                delay = self.config.retry_delays_s[
-                    min(attempts - 1, len(self.config.retry_delays_s) - 1)
-                ]
+                delay = (
+                    self.config.recovery_poll_interval_s
+                    if node_state.get("phase") == "recovery_wait"
+                    else self.config.retry_delays_s[
+                        min(attempts - 1, len(self.config.retry_delays_s) - 1)
+                    ]
+                )
                 node_state["phase"] = "retry_wait"
                 node_state["next_retry_ts"] = now + delay
             if preserve_tab:
@@ -788,13 +980,27 @@ class LifecycleManager:
             if not self._is_desired(public_id):
                 return
             failure: Failure | None = None
+            owns_chrome_repair = False
             try:
                 node_models = self._models_for_node(node.id)
                 if not self.runtime.node_chrome_ready(node):
-                    self._mark_shared_restart_peers(node.id, public_id)
-                    self.runtime.stop_node_chrome(node)
-                    self.runtime.start_node_chrome(node, node_models)
-                    preserve_tab = False
+                    if node.id in self._chrome_repairs:
+                        self._set_node(
+                            public_id, node.id, phase="retry_wait",
+                            error="shared Chrome recovery in progress",
+                            next_retry_ts=time.time() + self.config.recovery_poll_interval_s,
+                        )
+                        return
+                    self._chrome_repairs.add(node.id)
+                    owns_chrome_repair = True
+                    if self.runtime.node_chrome_ready(node):
+                        self._chrome_repairs.discard(node.id)
+                        owns_chrome_repair = False
+                    else:
+                        self._mark_shared_restart_peers(node.id, public_id)
+                        self.runtime.stop_node_chrome(node)
+                        self.runtime.start_node_chrome(node, node_models)
+                        preserve_tab = False
                 self._run_node_attempt(
                     public_id, spec, node,
                     preserve_tab=preserve_tab,
@@ -856,6 +1062,8 @@ class LifecycleManager:
                 "node %s/%s validated; observing for %.0fs",
                 spec.public_id, node.id, self.config.settle_s,
             )
+            if owns_chrome_repair:
+                self._chrome_repairs.discard(node.id)
         self._refresh_model_phase(public_id)
 
     def _check_ready_node(
@@ -915,42 +1123,244 @@ class LifecycleManager:
         )
         with self.store.lock:
             blocked = failure.category == "auth"
+            spare = next(
+                (
+                    candidate for candidate in self._pool_nodes(public_id)
+                    if candidate not in self._active_nodes(public_id)
+                    and self._node_state(public_id, candidate.id).get("phase")
+                    in {"standby", "ready"}
+                ),
+                None,
+            )
+            if spare is not None:
+                self._activate_spare(public_id, node, spare)
+                node_state["phase"] = "recovery_wait"
+                log.warning("replacing failed %s/%s with spare %s", public_id, node.id, spare.id)
             node_state.update({
-                "phase": "blocked" if blocked else "retry_wait",
+                "phase": (
+                    "blocked" if blocked and spare is None
+                    else "recovery_wait" if spare is not None else "retry_wait"
+                ),
                 "attempts": 3 if blocked else 0,
                 "signature": failure.signature,
                 "category": failure.category,
                 "error": failure.detail,
                 "next_retry_ts": (
-                    None if blocked
-                    else time.time() + self.config.retry_delays_s[0]
+                    time.time() + self.config.recovery_poll_interval_s
+                    if spare is not None
+                    else None if blocked else time.time() + self.config.retry_delays_s[0]
                 ),
                 "preserve_tab": is_external_failure(failure),
             })
             self.store.save_status()
         self._refresh_model_phase(public_id)
 
+    def _sample_capacity(self, public_id: str) -> dict[str, Any] | None:
+        """Aggregate live business load only over fully validated nodes."""
+        spec = self.models[public_id]
+        with self.store.lock:
+            nodes = [
+                node for node in self._active_nodes(public_id)
+                if self._node_state(public_id, node.id).get("phase") == "ready"
+            ]
+        samples = [(node, self.runtime.wrapper_health(spec, node)) for node in nodes]
+        if not samples:
+            self._capacity_cache[public_id] = None
+            return None
+        # Health failures are already demoted by _check_ready_node. Do not
+        # discard the whole capacity sample just because a node was replaced.
+        samples = [sample for sample in samples if sample[1].get("ok") is True]
+        used = queued = capacity = 0
+        for _, sample in samples:
+            queue = sample.get("queue")
+            if not isinstance(queue, dict):
+                self._capacity_cache[public_id] = None
+                return None
+            try:
+                limit = int(queue["max_concurrency"])
+                in_use = int(queue["in_use"])
+                waiting = int(queue["queued"])
+            except (KeyError, TypeError, ValueError):
+                self._capacity_cache[public_id] = None
+                return None
+            if limit <= 0 or min(in_use, waiting) < 0:
+                self._capacity_cache[public_id] = None
+                return None
+            capacity += limit
+            used += in_use
+            queued += waiting
+        result = {
+            "load": used + queued,
+            "in_use": used,
+            "queued": queued,
+            "capacity": capacity,
+            "ready_nodes": len(nodes),
+            "utilization": round((used + queued) / capacity, 4) if capacity else None,
+            "sampled_ts": time.time(),
+        }
+        self._capacity_cache[public_id] = result
+        return result
+
+    def _scale(self, public_id: str, target: int, reason: str, nodes: list[str]) -> None:
+        with self.store.lock:
+            state = self.store.models[public_id]
+            previous = state["target_nodes"]
+            state["target_nodes"] = target
+            state["pool_generation"] += 1
+            state["low_load_since"] = None
+            state["last_scaling"] = {
+                "reason": reason,
+                "nodes": nodes,
+                "previous_nodes": previous,
+                "target_nodes": target,
+                "ts": time.time(),
+            }
+            state["updated_ts"] = time.time()
+            if target > previous and not all(
+                self._node_state(public_id, node_id).get("phase") == "ready"
+                for node_id in [
+                    node.id for node in self._pool_nodes(public_id)[previous:target]
+                ]
+            ):
+                for node in self._pool_nodes(public_id)[previous:target]:
+                    node_state = self._node_state(public_id, node.id)
+                    if node_state.get("phase") != "ready":
+                        node_state.update({
+                            "phase": "waiting",
+                            "attempts": 0,
+                            "signature": None,
+                            "category": None,
+                            "error": None,
+                            "next_retry_ts": None,
+                            "preserve_tab": False,
+                        })
+            if reason == "scale_up":
+                state["last_scale_up_ts"] = time.time()
+            self.store.save_status()
+        self._refresh_model_phase(public_id)
+        log.info("%s %s: %d -> %d nodes (%s)", public_id, reason, previous, target, nodes)
+
+    def _reconcile_scaling(self, public_id: str) -> None:
+        with self.store.lock:
+            state = self.store.models[public_id]
+            target = state["target_nodes"]
+            nodes = list(self._active_nodes(public_id))
+            pending = any(
+                self._node_state(public_id, node.id).get("phase")
+                not in {"ready", "standby"}
+                for node in nodes
+            )
+            ready = self.store._ready_count(state, self.config)
+        capacity = self._sample_capacity(public_id)
+        now = time.time()
+        with self.store.lock:
+            state = self.store.models[public_id]
+            busy = bool(
+                capacity is not None
+                and (
+                    capacity["queued"] > 0
+                    or capacity["utilization"] >= self.config.scale_up_threshold
+                )
+            )
+            if busy:
+                state["low_load_since"] = None
+                if target < len(self._pool_nodes(public_id)) and (
+                    not pending
+                    or now - float(state["last_scale_up_ts"] or 0)
+                    >= self.config.scale_up_cooldown_s
+                ):
+                    new_target = min(
+                        len(self._pool_nodes(public_id)), target + self.config.scale_step,
+                    )
+                    additions = [
+                        node.id for node in self._pool_nodes(public_id)[target:new_target]
+                    ]
+                    self._scale(public_id, new_target, "scale_up", additions)
+                return
+            if (
+                capacity is None
+                or ready < target
+                or ready < self.config.min_nodes
+                or target <= self.config.min_nodes
+                or capacity["utilization"] >= self.config.scale_down_threshold
+            ):
+                state["low_load_since"] = None
+                self.store.save_status()
+                return
+            if state["low_load_since"] is None:
+                state["low_load_since"] = now
+                self.store.save_status()
+                return
+            if now - state["low_load_since"] < self.config.scale_down_window_s:
+                return
+        candidates = []
+        for node in reversed(nodes):
+            if self.runtime.active_requests(self.models[public_id], node) is None:
+                continue
+            if self.runtime.active_requests(self.models[public_id], node):
+                continue
+            candidates.append(node)
+            if len(candidates) == self.config.scale_step:
+                break
+        if not candidates:
+            return
+        new_target = max(self.config.min_nodes, target - len(candidates))
+        candidates = candidates[:target - new_target]
+        self._scale(public_id, new_target, "scale_down", [node.id for node in candidates])
+        generation = self._pool_generation(public_id)
+        for node in candidates:
+            self._stop_scaled_node(
+                public_id, self.models[public_id], node, generation,
+            )
+
     def _reconcile_enabled(self, public_id: str) -> None:
         spec = self.models[public_id]
         # Publish the node page allow-list before touching any browser.
-        for node in self.config.nodes:
+        for node in self._pool_nodes(public_id):
             with self._pages_locks[node.id]:
                 self.runtime.write_node_pages(
                     node, self._models_for_node(node.id),
                 )
-        for node in self.config.nodes:
+        for node in self._pool_nodes(public_id):
             if not self._is_desired(public_id):
                 return
             self._check_ready_node(public_id, spec, node)
-        for node in self.config.nodes:
+        for node in self._pool_nodes(public_id):
             if not self._is_desired(public_id):
                 return
             node_state = self._node_state(public_id, node.id)
             phase = node_state.get("phase")
             now = time.time()
+            active = node in self._active_nodes(public_id)
+            if not active and phase in {"ready", "observing"}:
+                # A recovered failed node is kept warm as a spare, not started
+                # again or put back in front of its healthy replacement.
+                continue
+            if not active and phase not in {"standby", "blocked", "recovery_wait"}:
+                if phase in {"drain_wait", "retry_wait"}:
+                    self._stop_scaled_node(
+                        public_id, spec, node, self._pool_generation(public_id),
+                    )
+                else:
+                    node_state.update({"phase": "standby", "next_retry_ts": None})
+                    node_state["recovery_pending"] = True
+                    self.store.save_status()
+                continue
+            if not active and phase == "recovery_wait":
+                next_retry = float(node_state.get("next_retry_ts") or 0)
+                if next_retry and now < next_retry:
+                    continue
+            if active and node_state.pop("recovery_pending", False):
+                self._set_node(
+                    public_id, node.id, phase="waiting", attempts=0,
+                    signature=None, category=None, error=None,
+                    next_retry_ts=None, observe_until=None, preserve_tab=False,
+                )
             if phase == "ready":
                 continue
-            if phase == "blocked":
+            if phase == "standby":
+                continue
+            if phase == "blocked" and not self._uses_node(public_id, node.id):
                 continue
             if phase == "observing":
                 if now < float(node_state.get("observe_until") or 0):
@@ -985,6 +1395,59 @@ class LifecycleManager:
                 continue
             self._repair_node(public_id, spec, node)
         self._refresh_model_phase(public_id)
+        self._reconcile_scaling(public_id)
+
+    def _stop_scaled_node(
+        self, public_id: str, spec: ModelSpec, node: NodeSpec, generation: int,
+    ) -> None:
+        """Drain a removed node, then revalidate before releasing resources."""
+        active = self.runtime.active_requests(spec, node)
+        deadline = time.time() + self.config.drain_timeout_s
+        while time.time() < deadline:
+            if self._pool_generation(public_id) != generation:
+                return
+            active = self.runtime.active_requests(spec, node)
+            if active == 0:
+                break
+            time.sleep(0.5)
+        if active is None:
+            # The wrapper is already gone; the browser context is safe to close.
+            pass
+        elif active:
+            self._set_node(
+                public_id, node.id, phase="drain_wait",
+                error=f"scale-down drain timeout with {active} active requests",
+            )
+            return
+        with self._locks[node.id]:
+            if self._pool_generation(public_id) != generation:
+                return
+            capacity = self._sample_capacity(public_id)
+            if (
+                capacity is None
+                or capacity["queued"]
+                or capacity["utilization"] >= self.config.scale_down_threshold
+            ):
+                return
+            try:
+                self.runtime.stop_wrapper(spec, node)
+                self.runtime.close_model_tabs(spec, node)
+            except Exception as exc:
+                self._set_node(
+                    public_id, node.id, phase="retry_wait",
+                    error=f"scale-down stop failed: {exc}",
+                    next_retry_ts=time.time() + self.config.retry_delays_s[0],
+                )
+                return
+            self._set_node(
+                public_id, node.id, phase="standby", attempts=0,
+                capacity_retries=0, signature=None, category=None, error=None,
+                next_retry_ts=None, observe_until=None, preserve_tab=False,
+            )
+            if not self._models_for_node(node.id):
+                if self._models_for_node(node.id):
+                    return
+                self.runtime.stop_node_chrome(node)
 
     def _wait_drain(
         self,
@@ -1028,7 +1491,12 @@ class LifecycleManager:
             if self._is_desired(public_id):
                 return
             node_state = self._node_state(public_id, node.id)
-            if node_state.get("phase") == "disabled":
+            if node_state.get("phase") in {"standby", "disabled"}:
+                self._set_node(
+                    public_id, node.id, phase="disabled", attempts=0,
+                    signature=None, category=None, error=None,
+                    next_retry_ts=None, observe_until=None, preserve_tab=False,
+                )
                 continue
             next_retry = float(node_state.get("next_retry_ts") or 0)
             if next_retry and time.time() < next_retry:
@@ -1121,6 +1589,10 @@ class LifecycleManager:
             if restart_now:
                 state["restart_pending"] = False
                 state["desired"] = True
+                state["target_nodes"] = min(
+                    len(self.config.nodes),
+                    max(self.config.min_nodes, int(state.get("restart_target_nodes") or 0)),
+                )
                 state["ever_ready"] = False
                 state["recovering"] = False
                 state["phase"] = "preparing"

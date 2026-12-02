@@ -47,6 +47,9 @@ class NodeSpec:
     # A present legacy list is an allow-list; absent means every Playground.
     nebula_pause_models: tuple[str, ...] | None = None
 
+    def resolved_proxy(self) -> str | None:
+        return self.proxy or None
+
     def pauses_nebula(self, public_id: str) -> bool:
         if not self.nebula_pause:
             return False
@@ -104,6 +107,14 @@ class LifecycleConfig:
     # the repair backoff, and the node never accumulates repair attempts, so
     # it can never end up blocked waiting for a manual retry.
     capacity_retry_delays_s: tuple[float, ...] = (30.0, 60.0, 120.0)
+    recovery_poll_interval_s: float = 60.0
+    min_nodes: int = 4
+    max_nodes: int = 20
+    scale_step: int = 2
+    scale_up_threshold: float = 0.8
+    scale_down_threshold: float = 0.8
+    scale_down_window_s: float = 900.0
+    scale_up_cooldown_s: float = 30.0
     systemd_unit_dir: str = "~/.config/systemd/user"
 
     @property
@@ -155,8 +166,8 @@ class LifecycleConfig:
             "NIM_PORT": str(model.ports[node.id]),
             "NIM_PUBLIC_MODEL": model.public_id,
             "NIM_NODE_LABEL": node.label,
-            "NIM_PH_PROXY": node.proxy,
             "NIM_CDP_WS_FILE": str(self.ws_file(node)),
+            **({"NIM_PH_PROXY": node.proxy} if node.resolved_proxy() else {}),
             "NIM_CHROME_INSTANCE": node.chrome_instance,
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
@@ -188,6 +199,8 @@ class BaseRuntime:
         except OSError:
             pass
         values.update(self.config.env_for(model, node))
+        if node.resolved_proxy() is None:
+            values.pop("NIM_PH_PROXY", None)
         if not values.get("NIM_MONITOR_PROBE_KEY"):
             values["NIM_MONITOR_PROBE_KEY"] = secrets.token_hex(32)
         body = "".join(
@@ -582,8 +595,7 @@ class LocalRuntime(BaseRuntime):
             str(model.ports[node.id]),
             "--max-concurrency",
             "2",
-            "--proxy",
-            node.proxy,
+            *(["--proxy", node.proxy] if node.resolved_proxy() else []),
             "--cdp-transport",
             "ws",
             "--cdp-ws",
@@ -632,13 +644,14 @@ class LocalRuntime(BaseRuntime):
         profile = self.config.chrome_profile(node)
         node_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
+        env.pop("NIM_PH_PROXY", None)
         env.update(
             {
                 "NIM_INSTANCE": node.chrome_instance,
                 "NIM_INSTANCE_DIR": str(node_dir),
                 "NIM_PH_CHROME_PROFILE": str(profile),
                 "NIM_PH_CHROME_PORT": str(node.cdp_port),
-                "NIM_PH_PROXY": node.proxy,
+                **({"NIM_PH_PROXY": node.proxy} if node.resolved_proxy() else {}),
                 "NIM_NODE_LABEL": node.label,
                 "NIM_INSTANCE_LABEL": node.chrome_instance,
                 "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
@@ -841,7 +854,7 @@ def load_config(path: str | Path) -> LifecycleConfig:
             label=str(item["label"]),
             chrome_instance=str(item["chrome_instance"]),
             cdp_port=int(item["cdp_port"]),
-            proxy=str(item["proxy"]),
+            proxy=str(item.get("proxy") or ""),
             headless=bool(item.get("headless", False)),
             chrome_profile=item.get("chrome_profile"),
             nebula_pause=item.get("nebula_pause", True) is not False,
@@ -865,14 +878,56 @@ def load_config(path: str | Path) -> LifecycleConfig:
         )
         for item in raw.get("models") or []
     )
-    if len(nodes) != 4:
-        raise ValueError("lifecycle config must declare exactly four nodes")
+    min_nodes = int(raw.get("min_nodes", 4))
+    max_nodes = int(raw.get("max_nodes", 20))
+    scale_step = int(raw.get("scale_step", 2))
+    scale_up_threshold = float(raw.get("scale_up_threshold", 0.8))
+    scale_down_threshold = float(raw.get("scale_down_threshold", 0.8))
+    scale_down_window_s = float(raw.get("scale_down_window_s", 900))
+    scale_up_cooldown_s = float(raw.get("scale_up_cooldown_s", 30))
+    recovery_poll_interval_s = float(raw.get("recovery_poll_interval_s", 60))
+    if not 4 <= min_nodes <= max_nodes <= 20:
+        raise ValueError("lifecycle config requires 4 <= min_nodes <= max_nodes <= 20")
+    if scale_step < 1:
+        raise ValueError("scale_step must be positive")
+    if not 0 < scale_down_threshold <= scale_up_threshold <= 1:
+        raise ValueError("scale thresholds require 0 < down <= up <= 1")
+    if scale_down_window_s <= 0 or recovery_poll_interval_s <= 0:
+        raise ValueError("scaling/recovery durations must be positive")
+    if len(nodes) < min_nodes or len(nodes) > max_nodes:
+        raise ValueError("declared nodes must be within the configured pool bounds")
     node_ids = {node.id for node in nodes}
+    if len(node_ids) != len(nodes):
+        raise ValueError("lifecycle node ids must be unique")
+    runtime = str(raw.get("runtime") or "systemd")
+    for field in ("cdp_port", "chrome_instance"):
+        values = [getattr(node, field) for node in nodes]
+        if len(set(values)) != len(values) and runtime == "systemd":
+            raise ValueError(f"lifecycle node {field} values must be unique")
+    router_url = str(raw.get("router_url") or "http://127.0.0.1:8011")
+    control_port = int(raw.get("control_port") or 8012)
+    reserved_ports = {
+        control_port,
+        int(raw.get("dashboard_port", 8010)),
+        int(raw.get("xvfb_port", 6099)),
+    }
+    from urllib.parse import urlsplit
+    router_port = urlsplit(router_url).port
+    if router_port is not None:
+        reserved_ports.add(router_port)
+    all_ports: dict[int, str] = {}
     for model in models:
         if set(model.ports) != node_ids:
             raise ValueError(
                 f"{model.public_id}: ports must cover exactly {sorted(node_ids)}"
             )
+        for node_id, port in model.ports.items():
+            owner = f"{model.public_id}@{node_id}"
+            if port in reserved_ports and runtime == "systemd":
+                raise ValueError(f"{owner}: wrapper port {port} conflicts with control plane")
+            if port in all_ports and runtime == "systemd":
+                raise ValueError(f"duplicate wrapper port {port}: {all_ports[port]}, {owner}")
+            all_ports[port] = owner
     data_root = Path(
         str(raw.get("data_root") or "~/.local/share/nim-openai")
     ).expanduser()
@@ -887,17 +942,25 @@ def load_config(path: str | Path) -> LifecycleConfig:
         data_root=data_root,
         runtime_root=runtime_root,
         repo_root=repo_root,
-        runtime=str(raw.get("runtime") or "systemd"),
+        runtime=runtime,
         nodes=nodes,
         models=models,
-        router_url=str(raw.get("router_url") or "http://127.0.0.1:8011"),
+        router_url=router_url,
         control_host=str(raw.get("control_host") or "127.0.0.1"),
-        control_port=int(raw.get("control_port") or 8012),
+        control_port=control_port,
         poll_interval_s=float(raw.get("poll_interval_s") or 5),
         settle_s=float(raw.get("settle_s") or 60),
         drain_timeout_s=float(raw.get("drain_timeout_s") or 120),
         validation_timeout_s=float(raw.get("validation_timeout_s") or 150),
         retry_delays_s=tuple(float(value) for value in retry),
+        recovery_poll_interval_s=recovery_poll_interval_s,
+        min_nodes=min_nodes,
+        max_nodes=max_nodes,
+        scale_step=scale_step,
+        scale_up_threshold=scale_up_threshold,
+        scale_down_threshold=scale_down_threshold,
+        scale_down_window_s=scale_down_window_s,
+        scale_up_cooldown_s=scale_up_cooldown_s,
         systemd_unit_dir=str(
             raw.get("systemd_unit_dir") or "~/.config/systemd/user"
         ),
