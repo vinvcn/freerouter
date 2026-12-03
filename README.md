@@ -716,16 +716,65 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   use grep for string literals and Read/Grep for HTML, JSON and other content
   it does not index. Keep the machine-specific MCP configuration out of Git.
 
-  NIM credentials remain in the separate env-style router credential file:
+- **Official NIM provider console.** Manage NIM keys, enabled models and the
+  model catalog at
+  [http://127.0.0.1:8010/nim-settings.html](http://127.0.0.1:8010/nim-settings.html)
+  (also linked from the dashboard). Every key shares the same enabled model
+  list; public model ids remain `nim/<upstream-model-id>` and `@account-N`
+  pins an account. On first use the console imports `NIM_API_KEYS` from the
+  separate env-style router credential file and seeds the catalog from the
+  built-in models. The first successful save takes ownership of NIM settings:
+  the router persists them atomically with mode `0600` at
+  `~/.local/share/nim-openai/nim-provider-settings.json` and restores that file
+  after restart; the env key list is no longer a configuration source. Override
+  the location with `NIM_PROVIDER_SETTINGS_FILE` or
+  `--nim-provider-settings-file`. **Back up the settings file before a
+  production deployment.** Each settings file belongs to exactly one running
+  router process; do not point concurrent routers at the same JSON file.
+
+  Full keys are never returned to the browser, written to logs or stored in
+  browser storage. Adding or removing a key renumbers the `@account-N` aliases;
+  deletion and reordering are rejected while the affected account is busy, so
+  wait for in-flight work to finish before changing the pool. Catalog
+  synchronization reads public model metadata once without a Bearer token; it
+  does not validate credentials. Synchronization is non-destructive: it updates
+  available metadata without
+  deleting saved keys or manually selected models. A model absent from the
+  catalog can be added by entering its upstream model id manually.
+
+  Use the console's key-validation and model-test actions to check a credential
+  or an enabled model before relying on it. Key validation requires an added
+  model and sends a one-token chat completion directly to the NIM chat endpoint;
+  only a complete upstream success reports HTTP 200. Rejected credentials use
+  401/403, rate limiting uses 429 (the key is not marked invalid), unreachable
+  upstreams use 502 and timeouts use 504. Tests are isolated from business
+  statistics and rate-limit cooldowns. Model tests may take a long time on slow
+  models; wait for the result rather than submitting duplicates. The page and
+  its same-origin dashboard `/api/nim/*`
+  proxy do not accept arbitrary upstream URLs or cross-origin control access;
+  the dashboard forwards them to the loopback router's
+  `/control/nim/settings`, `/control/nim/test` and `/control/nim/test-key`
+  actions. Keep the dashboard bound to `127.0.0.1` and do not expose it to a
+  wider audience.
+
+  For the initial env import only, install the template as a private file,
+  fill `NIM_API_KEYS` without putting real keys in the repository, and configure
+  the router service:
 
   ```bash
   install -m 600 config/router.env.example ~/.local/share/nim-openai/router.env
-  # fill NIM_API_KEYS (if used)
+  # Fill NIM_API_KEYS locally only if the first-run env import is needed.
   systemctl --user edit nim-router.service
   # [Service]
   # Environment=NIM_ROUTER_API_KEYS_FILE=%h/.local/share/nim-openai/router.env
+  # Optional: Environment=NIM_PROVIDER_SETTINGS_FILE=%h/.local/share/nim-openai/nim-provider-settings.json
   systemctl --user restart nim-router.service
   ```
+
+  After the first console save, later edits to `NIM_API_KEYS` do not overwrite
+  or extend the saved settings. Existing keys in the env file are **not**
+  deleted automatically; remove those legacy secrets separately after checking
+  the imported settings and retaining any required backup.
 
   NIM account/model 429s use a durable cooldown ledger at
   `~/.local/share/nim-openai/nim-rate-limit-state.json` (override with
@@ -860,10 +909,12 @@ curl http://127.0.0.1:8011/v1/chat/completions \
 - `nim-router.service` (installed + enabled by `nim-systemd.sh`) runs
   on `127.0.0.1:8011` under `default.target`, `Restart=on-failure`.
   It needs no browser or proxy; `trust_env=False` and **no inherited HTTP
-  proxy** apply to API-provider calls. NIM and OpenCode Go credentials are
-  loaded from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`). The repository
-  includes a blank template at `config/router.env.example`; keep the real
-  file mode `0600` outside git. Wrappers keep their own Clash listener.
+  proxy** apply to API-provider calls. NIM credentials come from the provider
+  console settings file after its first save; before that, the initial import
+  reads `NIM_API_KEYS` from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`).
+  OpenCode Go credentials remain dashboard-owned. The repository includes a
+  blank template at `config/router.env.example`; keep the real file mode `0600`
+  outside git. Wrappers keep their own Clash listener.
 
 Verified live on 2026-11-10: `/v1/models` lists all four instances;
 non-stream default model → PH01 (`好的`, 114 tokens); stream via

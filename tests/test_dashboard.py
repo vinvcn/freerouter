@@ -1004,6 +1004,28 @@ def test_api_stats_aggregates_opencode_go_provider(dash, monkeypatch) -> None:
     assert stats["totals"]["api_accounts"] == 1
 
 
+def test_nim_dynamic_labels_prefer_router_and_keep_builtin_fallback(dash) -> None:
+    synced = "nim/z-ai/glm-5.3-flash"
+    manual = "nim/vendor/manual-model"
+    dash.router_state["routing"] = {
+        "nim": {
+            "configured": True, "accounts": 0,
+            "models": [synced, manual, "nim/moonshotai/kimi-k3.1-pro"],
+            "labels": {synced: "上游同步 GLM 名称"},
+            "models_state": {},
+        },
+    }
+    nim = next(
+        provider for provider in dash.api_stats()["providers"]
+        if provider["id"] == "nim"
+    )
+    assert [model["label"] for model in nim["models"]] == [
+        "上游同步 GLM 名称", manual, dash.NIM_MODEL_LABELS[
+            "nim/moonshotai/kimi-k3.1-pro"
+        ],
+    ]
+
+
 def test_window_options_and_empty_window(dash) -> None:
     assert list(dash.WINDOW_OPTIONS) == [
         1, 10, 60, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800,
@@ -1420,13 +1442,20 @@ def test_overflow_uses_selected_window(dash) -> None:
     assert sum(v for _, v in dash._overflow_series(now, 7200)) == 7
 
 
-def test_opencode_go_settings_navigation_is_always_available(dash) -> None:
+def test_provider_settings_navigation_is_always_available(dash) -> None:
     html = dash.overview_page()
     assert 'Provider 设置</span>' in html
+    assert '<span class="nav-icon" aria-hidden="true">N</span>' in html
     assert '<span class="nav-icon" aria-hidden="true">Go</span>' in html
     assert '<span class="nav-label">OpenCode Go</span>' in html
+    assert 'p.id === "nim" ? `<a class="expand provider-settings-link"' in html
     assert 'p.id === "opencode-go" ? `<a class="expand provider-settings-link"' in html
     assert html.count('href="/opencode-go-settings.html"') == 2
+    assert html.count('href="/nim-settings.html"') == 2
+    go_settings = (ROOT / "reports" / "router" / "opencode-go-settings.html").read_text(
+        encoding="utf-8"
+    )
+    assert 'href="/nim-settings.html" title="NIM API 设置"' in go_settings
 
 
 def test_opencode_go_settings_is_a_standalone_static_page(dash) -> None:
@@ -1521,6 +1550,58 @@ def test_dashboard_forwards_only_loopback_go_settings(dash, monkeypatch) -> None
     }
 
 
+def test_dashboard_forwards_nim_routes_with_independent_timeouts(dash, monkeypatch) -> None:
+    requests = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"managed":true,"keys":[],"models":[],"catalog":[]}'
+
+    def fake_urlopen(request, timeout):
+        requests.append((request, timeout))
+        assert request.full_url.startswith("http://127.0.0.1:8011/control/nim/")
+        assert "Authorization" not in request.headers
+        assert request.get_header("Origin") is None
+        return FakeResponse()
+
+    monkeypatch.setattr(dash.urllib.request, "urlopen", fake_urlopen)
+    status, result = dash.nim_settings_action(None)
+    assert status == 200 and result["managed"] is True
+    status, _ = dash.nim_settings_action({
+        "action": "add_key", "api_key": "fake-test-key",
+    })
+    status, _ = dash.nim_settings_action({
+        "model": "nim/z-ai/glm-5.3-flash", "account": "account-2",
+    }, "/control/nim/test")
+    status, _ = dash.nim_settings_action(
+        {"label": "account-2"}, "/control/nim/test-key",
+    )
+    assert [request.method for request, _ in requests] == ["GET", "POST", "POST", "POST"]
+    assert [timeout for _, timeout in requests] == [45, 45, 300, 45]
+    assert [request.full_url for request, _ in requests] == [
+        dash.ROUTER_BASE + "/control/nim/settings",
+        dash.ROUTER_BASE + "/control/nim/settings",
+        dash.ROUTER_BASE + "/control/nim/test",
+        dash.ROUTER_BASE + "/control/nim/test-key",
+    ]
+    assert json.loads(requests[1][0].data) == {
+        "action": "add_key", "api_key": "fake-test-key",
+    }
+    assert json.loads(requests[2][0].data) == {
+        "model": "nim/z-ai/glm-5.3-flash", "account": "account-2",
+    }
+    status, _ = dash.nim_settings_action(None, "/control/nim/unknown")
+    assert status == 404 and len(requests) == 4
+
+
 def test_dashboard_settings_forwards_errors_and_live_status(dash, monkeypatch) -> None:
     seen = []
 
@@ -1555,6 +1636,91 @@ def test_dashboard_settings_forwards_errors_and_live_status(dash, monkeypatch) -
         server.server_close()
         thread.join(timeout=5)
     assert seen == [None, {"action": "set_enabled", "enabled": False}]
+
+
+def test_nim_settings_http_routes_forward_status_and_payload(dash, monkeypatch) -> None:
+    seen = []
+
+    def fake_action(payload, path="/control/nim/settings"):
+        seen.append((path, payload))
+        if payload is not None and payload.get("action") == "sync_models":
+            return 409, {"error": {"message": "sync already running"}}
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dash, "nim_settings_action", fake_action)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/nim/settings", timeout=5) as resp:
+            assert resp.status == 200 and json.load(resp)["ok"] is True
+            assert resp.headers["cache-control"] == "no-store"
+        for path, payload in (
+            ("/api/nim/settings", {"action": "add_model", "model": "z-ai/glm-5.3-flash"}),
+            ("/api/nim/test", {"model": "nim/z-ai/glm-5.3-flash"}),
+            ("/api/nim/test-key", {"label": "account-1"}),
+        ):
+            request = urllib.request.Request(
+                base + path, data=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"}, method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                assert json.load(resp)["ok"] is True
+        request = urllib.request.Request(
+            base + "/api/nim/settings", data=b'{"action":"sync_models"}',
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        assert caught.value.code == 409
+        assert json.load(caught.value)["error"]["message"] == "sync already running"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert seen == [
+        ("/control/nim/settings", None),
+        ("/control/nim/settings", {"action": "add_model", "model": "z-ai/glm-5.3-flash"}),
+        ("/control/nim/test", {"model": "nim/z-ai/glm-5.3-flash"}),
+        ("/control/nim/test-key", {"label": "account-1"}),
+        ("/control/nim/settings", {"action": "sync_models"}),
+    ]
+
+
+def test_nim_key_rate_limit_status_and_credential_metadata_survive_proxy(
+    dash, monkeypatch,
+) -> None:
+    def fake_action(payload, path="/control/nim/test-key"):
+        assert path == "/control/nim/test-key"
+        assert payload == {"label": "account-1"}
+        return 429, {"error": {
+            "message": "NIM API Key was accepted, but the test was rate limited",
+            "type": "rate_limit_error", "code": "key_test_rate_limited",
+            "credential_valid": True,
+        }}
+
+    monkeypatch.setattr(dash, "nim_settings_action", fake_action)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        request = urllib.request.Request(
+            base + "/api/nim/test-key", data=b'{"label":"account-1"}',
+            headers={"content-type": "application/json"}, method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        assert caught.value.code == 429
+        error = json.load(caught.value)["error"]
+        assert error["code"] == "key_test_rate_limited"
+        assert error["credential_valid"] is True
+        assert "invalid" not in error["message"].lower()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_context7_cache_page_uses_real_api(dash) -> None:
@@ -1596,10 +1762,61 @@ def test_context7_cache_http_routes(dash, monkeypatch) -> None:
         thread.join(timeout=5)
 
 
-def test_opencode_go_settings_script_is_valid(dash) -> None:
-    html = dash.OPENCODE_GO_SETTINGS_PAGE.read_text(encoding="utf-8")
-    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
-    subprocess.run(["node", "--check"], input=script, text=True, check=True)
+def test_nim_settings_is_a_standalone_static_page(dash) -> None:
+    page = (ROOT / "reports" / "router" / "nim-settings.html").read_bytes()
+    html = page.decode("utf-8")
+    assert 'id="api-key" type="password"' in html
+    assert 'id="key-list"' in html and 'data-test-key=' in html
+    assert 'action: "add_key", api_key: input.value' in html
+    assert 'action: "delete_key", label' in html
+    assert 'action: "clear_keys"' in html
+    assert 'action: "add_model", model: id' in html
+    assert 'action: "delete_model", model: id' in html
+    assert 'action: "sync_models"' in html
+    assert 'id="manual-model" type="text"' in html
+    assert "nim/... 或上游模型 ID" in html
+    assert "后续账号会按顺序重新编号" in html
+    assert "@account-N 固定账号的客户端" in html
+    assert "操作忙碌（HTTP 409）" in html
+    assert 'id="model-select"' in html and "自动选择账号" in html
+    assert 'payload.account = account' in html
+    assert "上游未列出" in html
+    assert 'requestJSON("/api/nim/settings"' in html
+    assert 'requestJSON("/api/nim/test"' in html
+    assert 'requestJSON("/api/nim/test-key"' in html
+    assert "result.model_count == null" in html
+    assert "凭证验证通过" in html
+    assert "Array.isArray(snapshot.keys)" in html
+    assert "Array.isArray(snapshot.models)" in html
+    assert "Array.isArray(snapshot.catalog)" in html
+    assert "result?.error?.message" in html
+    assert "state.busy" in html
+    assert "provider-switch" not in html and 'role="switch"' not in html
+    assert "nim.apiKey" not in html
+    assert 'localStorage.setItem("nim.sidebarCollapsed"' in html
+    assert html.count("localStorage.") == 2
+
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(base + "/nim-settings.html", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get_content_type() == "text/html"
+            assert resp.headers["cache-control"] == "no-store"
+            assert resp.read() == page
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_provider_settings_scripts_are_valid(dash) -> None:
+    for path in (dash.OPENCODE_GO_SETTINGS_PAGE, dash.NIM_SETTINGS_PAGE):
+        html = path.read_text(encoding="utf-8")
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        subprocess.run(["node", "--check"], input=script, text=True, check=True)
 
 
 def test_http_routes(dash) -> None:
@@ -2500,44 +2717,95 @@ def test_images_same_origin_guard_does_not_change_legacy_post_routes(
         calls.append(("control", payload))
         return 200, {"ok": True}
 
-    def fake_go_settings(payload, path="/control/opencode-go/settings"):
-        calls.append((path, payload))
-        return 200, {"ok": True}
-
     monkeypatch.setattr(dash, "control_action", fake_control)
-    monkeypatch.setattr(dash, "opencode_go_settings_action", fake_go_settings)
     server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        for path in (
-            "/api/control/models",
-            "/api/opencode-go/settings",
-            "/api/opencode-go/test",
-        ):
-            request = urllib.request.Request(
-                base + path,
-                data=b'{"model":"x"}',
-                headers={
-                    "content-type": "application/json",
-                    "host": "attacker.invalid",
-                    "sec-fetch-site": "same-site",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=5) as resp:
-                assert resp.status == 200
-                assert json.load(resp)["ok"] is True
-        assert [call[0] for call in calls] == [
-            "control",
-            "/control/opencode-go/settings",
-            "/control/opencode-go/test",
-        ]
+        # The legacy lifecycle route is unchanged; provider management is guarded.
+        request = urllib.request.Request(
+            base + "/api/control/models", data=b'{"model":"x"}',
+            headers={
+                "content-type": "application/json",
+                "host": "attacker.invalid",
+                "sec-fetch-site": "same-site",
+            }, method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            assert resp.status == 200 and json.load(resp)["ok"] is True
+        assert calls == [("control", {"model": "x"})]
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_provider_management_same_origin_guard_rejects_without_forwarding(
+    dash, monkeypatch,
+) -> None:
+    calls = []
+
+    def fake_go_settings(payload, path="/control/opencode-go/settings"):
+        calls.append((path, payload))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dash, "opencode_go_settings_action", fake_go_settings)
+    monkeypatch.setattr(dash, "nim_settings_action", fake_go_settings)
+    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    paths = (
+        "/api/opencode-go/settings",
+        "/api/opencode-go/test",
+        "/api/nim/settings",
+        "/api/nim/test",
+        "/api/nim/test-key",
+    )
+    malicious_headers = (
+        {"origin": "https://attacker.invalid"},
+        {"origin": "null"},
+        {"sec-fetch-site": "cross-site"},
+        {"sec-fetch-site": "same-site"},
+        {"host": "attacker.invalid"},
+        {"host": "127.0.0.1:bad-port"},
+    )
+    try:
+        for path in paths:
+            for headers in malicious_headers:
+                before = len(calls)
+                request = urllib.request.Request(
+                    base + path, data=b'{"model":"x"}',
+                    headers={"content-type": "application/json", **headers},
+                    method="POST",
+                )
+                with pytest.raises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(request, timeout=5)
+                assert caught.value.code == 403
+                assert json.load(caught.value)["error"]["code"] == "cross_site_forbidden"
+                assert len(calls) == before
+        for path in paths:
+            request = urllib.request.Request(
+                base + path, data=b'{"model":"x"}',
+                headers={
+                    "content-type": "application/json", "origin": base,
+                    "sec-fetch-site": "same-origin",
+                }, method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5) as resp:
+                assert json.load(resp)["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert [call[0] for call in calls] == [
+        "/control/opencode-go/settings",
+        "/control/opencode-go/test",
+        "/control/nim/settings",
+        "/control/nim/test",
+        "/control/nim/test-key",
+    ]
 
 
 def test_image_http_security_and_management_routes(dash, monkeypatch) -> None:

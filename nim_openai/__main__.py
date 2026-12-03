@@ -13,6 +13,7 @@ from .config import (
     Config,
 )
 from .models import model_by_public_id
+from .nim_provider_settings import DEFAULT_SETTINGS_FILE
 from .server import create_app
 
 
@@ -38,6 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--router-api-keys-file",
         default=os.environ.get("NIM_ROUTER_API_KEYS_FILE", ""),
         help="Env-style file with NIM_API_KEYS=... (default: ./.env)",
+    )
+    r.add_argument(
+        "--nim-provider-settings-file",
+        default=os.environ.get("NIM_PROVIDER_SETTINGS_FILE", DEFAULT_SETTINGS_FILE),
+        help="Dashboard-managed NIM accounts and shared model catalog JSON",
     )
     r.add_argument(
         "--opencode-go-settings-file",
@@ -202,6 +208,7 @@ def main() -> None:
         router_api_keys_file=args.router_api_keys_file,
         router_lifecycle_state=args.router_lifecycle_state,
         opencode_go_settings_file=args.opencode_go_settings_file,
+        nim_provider_settings_file=args.nim_provider_settings_file,
         nim_rate_limit_state_file=args.nim_rate_limit_state_file,
     )
 

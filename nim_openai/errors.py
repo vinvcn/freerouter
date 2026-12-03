@@ -31,13 +31,15 @@ class OpenAIError(Exception):
         self.headers = headers or {}
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "error": {
-                "message": self.message,
-                "type": self.error_type,
-                "code": self.code,
-            }
+        error = {
+            "message": self.message,
+            "type": self.error_type,
+            "code": self.code,
         }
+        credential_valid = getattr(self, "credential_valid", None)
+        if credential_valid is not None:
+            error["credential_valid"] = credential_valid
+        return {"error": error}
 
 
 class InvalidRequest(OpenAIError):

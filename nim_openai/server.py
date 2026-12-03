@@ -343,6 +343,67 @@ def _router_for_settings(request: Request) -> Backend | JSONResponse:
     return backend
 
 
+async def nim_settings_endpoint(request: Request) -> JSONResponse:
+    """Read or mutate NIM provider settings; snapshots never include keys."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    if request.method == "GET":
+        return JSONResponse(
+            backend.nim_settings_snapshot(), headers={"cache-control": "no-store"},
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        snapshot = await backend.update_nim_settings(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    except OSError:
+        log.exception("cannot persist NIM provider settings")
+        return _error_response(OpenAIError(
+            "cannot persist NIM provider settings; previous configuration retained",
+            status_code=500, code="settings_persistence_failed",
+        ), uuid.uuid4().hex)
+    except TimeoutError:
+        return _error_response(OpenAIError(
+            "NIM model catalog sync timed out; previous configuration retained",
+            status_code=504, code="catalog_sync_failed",
+        ), uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
+async def nim_test_endpoint(request: Request) -> JSONResponse:
+    return await _nim_test_endpoint(request, key_test=False)
+
+
+async def nim_test_key_endpoint(request: Request) -> JSONResponse:
+    return await _nim_test_endpoint(request, key_test=True)
+
+
+async def _nim_test_endpoint(request: Request, *, key_test: bool) -> JSONResponse:
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        result = await (
+            backend.test_nim_key(payload) if key_test
+            else backend.test_nim_model(payload)
+        )
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(result, headers={"cache-control": "no-store"})
+
+
 async def opencode_go_settings_endpoint(request: Request) -> JSONResponse:
     """Read or mutate the dashboard-owned Go config without exposing its key."""
     backend = _router_for_settings(request)
@@ -405,6 +466,9 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/healthz",
                 "/health",
                 "/control/lifecycle",
+                "/control/nim/settings",
+                "/control/nim/test",
+                "/control/nim/test-key",
                 "/control/opencode-go/settings",
                 "/control/opencode-go/test",
                 "/openapi.json",
@@ -562,6 +626,9 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/metrics", metrics_endpoint, methods=["GET"]),
             Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
+            Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),
+            Route("/control/nim/test", nim_test_endpoint, methods=["POST"]),
+            Route("/control/nim/test-key", nim_test_key_endpoint, methods=["POST"]),
             Route(
                 "/control/opencode-go/settings",
                 opencode_go_settings_endpoint,

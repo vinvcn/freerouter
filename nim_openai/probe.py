@@ -27,6 +27,7 @@ def empty_measurement() -> dict[str, Any]:
         "http_status": None,
         "ttft_ms": None,
         "completion_tokens": None,
+        "usage": {},
         "elapsed_ms": None,
         "tps": None,
         "timings": {},
@@ -174,8 +175,10 @@ def _consume_event(
                 payload, int(result.get("http_status") or 200),
             )
         usage = payload.get("usage") if isinstance(payload, dict) else None
-        if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
-            result["completion_tokens"] = int(usage["completion_tokens"])
+        if isinstance(usage, dict):
+            result["usage"] = dict(usage)
+            if usage.get("completion_tokens") is not None:
+                result["completion_tokens"] = int(usage["completion_tokens"])
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if result["ttft_ms"] is not None or not isinstance(choices, list):
             continue
@@ -214,6 +217,11 @@ async def measure_stream(
             "POST", url, json=payload, headers=headers, timeout=timeout,
         ) as response:
             result["http_status"] = response.status_code
+            if (
+                payload.get("_nim_skip_error_body")
+                and response.status_code in (401, 403, 429)
+            ):
+                return
             response_headers = getattr(response, "headers", None) or {}
             timing_header = response_headers.get(_TIMING_HEADER)
             if timing_header:
