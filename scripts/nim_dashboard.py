@@ -1882,6 +1882,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         for model in control.get("models") or []
         if isinstance(model, dict) and model.get("id")
     }
+    probe_inflight = (
+        routing.get("probe_inflight") if isinstance(routing, dict) else None
+    ) or {}
     for inst in instances:
         m = inst["metrics"] or {}
         health = inst["health"] or {}
@@ -1911,6 +1914,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "windows": m.get("windows") or {},
             "active_cap": int(queue.get("max_concurrency") or 2),
             "queue": queue or None,
+            "probe_inflight": int(probe_inflight.get(inst["name"], 0) or 0),
             "history": inst["history"],
             **payload([scope]),
             "last_error": m.get("last_error"),
@@ -3446,17 +3450,24 @@ function nodeIdlePresentation(leaf) {
   return {kind: "unknown", label: "状态未知", title: `无法识别的冻结状态${suffix}`};
 }
 function queueOf(leaf) { return leaf.queue || {}; }
+function probeOf(leaf) { return leaf.probe_inflight || 0; }
+function effectiveOccupancy(leaf) {
+  return ((leaf.metrics || {}).inflight || 0) + probeOf(leaf);
+}
 function queueBadge(leaf) {
   const queued = queueOf(leaf).queued || 0;
   return queued > 0 ? ` · 排队 ${queued}` : "";
 }
+function probeBadge(leaf) {
+  const probe = probeOf(leaf);
+  return probe > 0 ? ` · 检测 ${probe}` : "";
+}
 function nodeStatusHTML(leaf) {
-  const inflight = (leaf.metrics || {}).inflight;
   const idle = nodeIdlePresentation(leaf);
   const cap = leaf.active_cap || 2;
-  const load = (inflight || 0) >= cap ? "已满" : "可接收";
+  const load = effectiveOccupancy(leaf) >= cap ? "已满" : "可接收";
   return `<span class="dot ${leaf.up ? "ok" : "down"}"></span>${leaf.up ? "正常" : "异常"}<br>
-    <span class="sub">${load}${queueBadge(leaf)} ·
+    <span class="sub">${load}${queueBadge(leaf)}${probeBadge(leaf)} ·
     <span class="idle-state ${idle.kind}" title="${esc(idle.title)}">${esc(idle.label)}</span></span>`;
 }
 const NEBULA_LABELS = {
@@ -3517,7 +3528,7 @@ function updateRowCells(tr, leaf, isNode) {
     errText = st.last_error || "";
   }
   const values = [nameCell, statusCell,
-    `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}` : " 条"}`,
+    `${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}${probeBadge(leaf)}` : " 条"}`,
     fmt(live.tps_window), fmt(live.tps_window), fmtTtftMs(live.ttft_ms)];
   const metrics = rowMetricsHTML(live);
   values.push(metrics.requests, metrics.errors, metrics.tokens, null, errText || "–");
@@ -3560,7 +3571,7 @@ function rowCellsHTML(leaf, isNode) {
   const t = live.tokens_window || {input: 0, output: 0};
   return `<td>${nameCell}</td>
     <td>${statusCell}</td>
-    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}` : " 条"}</td>
+    <td class="active">${inflight}${isNode ? ` / ${leaf.active_cap || 2} 条${queueBadge(leaf)}${probeBadge(leaf)}` : " 条"}</td>
     <td class="tps">${fmt(live.tps_window)}</td>
     <td class="probe-tps">${fmt(live.tps_window)}</td>
     <td class="probe-ttft">${fmtTtftMs(live.ttft_ms)}</td>

@@ -345,7 +345,13 @@ directly.
 9. Automatic router traffic reserves a slot before dispatch. When every
    candidate wrapper is at its local limit the request waits in the router, so
    the first freed slot is assigned to the oldest waiter regardless of node.
-   Pinned `@node` traffic and monitor probes never wait: they keep their
+   A monitor probe's reservation counts toward that limit because it shares the
+   wrapper semaphore: an in-flight probe holds one occupied wrapper slot, so
+   business admission treats it as occupied and diverts to another node or
+   waits in the router instead of overfilling the wrapper. Ordering among
+   free nodes still prefers the node with less business traffic; probe
+   reservations affect capacity, not balance. Pinned `@node` traffic and
+   monitor probes themselves never wait in the router: they keep their
    existing dispatch semantics and may still queue inside one wrapper.
 10. Upstream overload is not a node failure. A pre-stream capacity error
     (429/500/502/503/504/529 with a capacity marker) is retried once on a

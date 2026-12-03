@@ -2294,8 +2294,9 @@ async def test_probe_release_wakes_waiting_business_request(tmp_path, monkeypatc
         "model": model, "messages": [{"role": "user", "content": "business"}],
     }))
     await _wait_until_queued(router, 1)
-    # Probe accounting does not alter business admission. Its completion still
-    # wakes waiters so they can re-check newly released business capacity.
+    # A probe reservation counts toward wrapper capacity, so a fresh business
+    # request queues instead of overfilling it. Its completion still wakes
+    # waiters so they can re-check the slot it freed.
     router._release(probe)
     router._release_probe(probe)
     chosen, _ = await asyncio.wait_for(waiting, 0.5)
@@ -2819,7 +2820,9 @@ async def test_router_startup_runs_probe_loop_and_close_cancels(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_probe_health_and_capacity_isolation(tmp_path, monkeypatch) -> None:
+async def test_probe_occupancy_counts_toward_business_capacity(
+    tmp_path, monkeypatch,
+) -> None:
     router = healthy_router(tmp_path, monkeypatch, {})
     now = time.monotonic()
     router._health_cache = {
@@ -2840,23 +2843,136 @@ async def test_probe_health_and_capacity_isolation(tmp_path, monkeypatch) -> Non
     assert router._probe_inflight[name] == 1
     assert router._inflight.get(name, 0) == 0
     assert router._routes_total == 0 and not router._affinity
-    router._release_probe(name)
-    assert router._probe_inflight[name] == 0
+    assert router.routing_metrics()["probe_inflight"] == {name: 1}
     router._inflight[name] = 1
     assert sum(router._inflight.values()) == 1
-    router._last_scan = time.time()  # retain this test's initialized inflight
-    router._probe_inflight[name] = 1
+    # The wrapper semaphore is shared: the running probe now owns the second
+    # slot, so a second business request must not stack on top of it.
     business = {
         **body, "messages": [{"role": "user", "content": "business"}],
     }
     router._affinity[(body["model"], session_key(business))] = (name, now)
     other, _ = await router._select(business)
-    assert other == name  # monitor load never diverts business routing
-    assert router._inflight[name] == 2
-    assert router._overflow_routes == 0
-    router._release(name)
-    router._release_probe(name)
+    assert other == "kimi-k3.1-pro-vietnam01"
     assert router._inflight[name] == 1
+    assert router._inflight[other] == 1
+    assert router._overflow_routes == 1
+    router._release(other)
+    router._release_probe(name)
+    assert router._probe_inflight[name] == 0
+    assert router._inflight[name] == 1
+    assert router.routing_metrics()["probe_inflight"] == {}
+
+
+@pytest.mark.asyncio
+async def test_business_never_overfills_a_probe_busy_wrapper(
+    tmp_path, monkeypatch,
+) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {})
+    now = time.monotonic()
+    router._health_cache = {
+        name: (True, now) for name in router.instances
+    }
+
+    async def cached_health(names):
+        return set(names)
+
+    monkeypatch.setattr(router, "_healthy_instances", cached_health)
+    # Every wrapper already runs one probe and one business request: the two
+    # shared slots are full even though business inflight is only one.
+    for name in router.instances:
+        router._inflight[name] = 1
+        router._probe_inflight[name] = 1
+
+    waiting = asyncio.create_task(router._select({
+        "model": model,
+        "messages": [{"role": "user", "content": "business"}],
+    }))
+    await _wait_until_queued(router, 1)
+    assert all(value == 1 for value in router._inflight.values())
+
+    # Releasing the probe frees the slot it held. The oldest waiter takes that
+    # exact slot, so the wrapper never receives a third concurrent request.
+    router._release_probe("kimi-k3.1-pro-ph01")
+    chosen, _ = await asyncio.wait_for(waiting, timeout=1)
+    assert chosen == "kimi-k3.1-pro-ph01"
+    assert router._inflight[chosen] == 2
+    assert router._probe_inflight[chosen] == 0
+    assert router._queued_now == 0
+
+
+@pytest.mark.asyncio
+async def test_business_routing_prefers_lower_business_load_with_probe_elsewhere(
+    tmp_path, monkeypatch,
+) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {})
+    now = time.monotonic()
+    router._health_cache = {
+        name: (True, now) for name in router.instances
+    }
+
+    async def cached_health(names):
+        return set(names)
+
+    monkeypatch.setattr(router, "_healthy_instances", cached_health)
+    # ph01 carries a probe reservation but no business; vietnam01 carries one
+    # business request and no probe. Both nodes are free (load 1 < capacity 2).
+    router._probe_inflight["kimi-k3.1-pro-ph01"] = 1
+    router._inflight["kimi-k3.1-pro-vietnam01"] = 1
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "business a"}],
+    }
+    chosen, _ = await router._select(body)
+    # Ordering ignores probe reservations: ph01 has the lower business load,
+    # so that is where the request lands.
+    assert chosen == "kimi-k3.1-pro-ph01"
+    assert router._inflight[chosen] == 1
+    # Swap the roles: with the probe on vietnam01 and ph01 ahead only by
+    # name, business ordering must still prefer the node with less business.
+    router._probe_inflight["kimi-k3.1-pro-ph01"] = 0
+    router._probe_inflight["kimi-k3.1-pro-vietnam01"] = 1
+    router._inflight["kimi-k3.1-pro-ph01"] = 1
+    router._inflight["kimi-k3.1-pro-vietnam01"] = 0
+    swapped = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "business b"}],
+    }
+    chosen, _ = await router._select(swapped)
+    assert chosen == "kimi-k3.1-pro-vietnam01"
+    assert router._inflight[chosen] == 1
+
+
+@pytest.mark.asyncio
+async def test_sticky_session_moves_when_sticky_node_is_probe_full(
+    tmp_path, monkeypatch,
+) -> None:
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    router = healthy_router(tmp_path, monkeypatch, {})
+    now = time.monotonic()
+    router._health_cache = {
+        name: (True, now) for name in router.instances
+    }
+
+    async def cached_health(names):
+        return set(names)
+
+    monkeypatch.setattr(router, "_healthy_instances", cached_health)
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "sticky"}],
+    }
+    key = (model, session_key(body))
+    router._affinity[key] = ("kimi-k3.1-pro-ph01", now)
+    # ph01 runs one business request and one probe: load 2, at capacity.
+    # vietnam01 is free, so the sticky session must overflow onto it.
+    router._inflight["kimi-k3.1-pro-ph01"] = 1
+    router._probe_inflight["kimi-k3.1-pro-ph01"] = 1
+    chosen, _ = await router._select(body)
+    assert chosen == "kimi-k3.1-pro-vietnam01"
+    assert router._overflow_routes == 1
+    assert router._affinity[key][0] == "kimi-k3.1-pro-vietnam01"
 
 
 @pytest.mark.asyncio

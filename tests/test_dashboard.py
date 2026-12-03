@@ -208,6 +208,28 @@ def test_api_stats_aggregates(dash) -> None:
     assert names == ["alpha", "beta"]
 
 
+def test_api_stats_playground_leaf_probe_inflight(dash) -> None:
+    dash.state["alpha"] = fake_entry("alpha")
+
+    def alpha_leaf():
+        stats = dash.api_stats()
+        playground = next(
+            p for p in stats["providers"] if p["id"] == "playground"
+        )
+        leaves = [leaf for model in playground["models"] for leaf in model["leaves"]]
+        return next(leaf for leaf in leaves if leaf["id"] == "alpha")
+
+    # Router reports probe slots for the wrapper: surfaced on the leaf.
+    dash.router_state["routing"] = {"probe_inflight": {"alpha": 2, "beta": 1}}
+    assert alpha_leaf()["probe_inflight"] == 2
+    # Router payload without the key: leaf defaults to 0, no crash.
+    dash.router_state["routing"] = {"overflow_routes": 0}
+    assert alpha_leaf()["probe_inflight"] == 0
+    # Legacy router (no routing payload at all): still safe.
+    dash.router_state["routing"] = None
+    assert alpha_leaf()["probe_inflight"] == 0
+
+
 def test_compact_stats_preserves_all_ui_metrics_without_duplicate_payload(dash) -> None:
     dash.state["alpha"] = fake_entry("alpha")
     dash.router_state["routing"] = {
@@ -1688,6 +1710,7 @@ def test_http_routes(dash) -> None:
             assert "probeRowHTML" in html and "updateProbeRow" in html
             assert "nodeIdlePresentation" in html and "nodeStatusHTML" in html
             assert "queueOf" in html and "queueBadge" in html
+            assert "effectiveOccupancy" in html and "probeBadge" in html
             assert "全满时在 router 排队" in html
             assert "已冻结" in html and "冻结未启用" in html
             assert "冻结功能已停用" in html and "状态未上报" in html
@@ -1878,6 +1901,15 @@ def test_node_status_shows_wrapper_queue(dash) -> None:
     script = page[begin:end] + r"""
 function esc(s) { return String(s); }
 function nodeIdlePresentation() { return {kind: "active", label: "活动", title: ""}; }
+if (typeof effectiveOccupancy !== "function") {
+  throw new Error("effectiveOccupancy helper missing");
+}
+if (effectiveOccupancy({metrics: {inflight: 1}, probe_inflight: 1}) !== 2) {
+  throw new Error("effectiveOccupancy must sum business inflight and probe_inflight");
+}
+if (effectiveOccupancy({metrics: {}}) !== 0 || effectiveOccupancy({}) !== 0) {
+  throw new Error("effectiveOccupancy must tolerate missing metrics/probe_inflight");
+}
 const full = nodeStatusHTML({
   up: true, active_cap: 2, metrics: {inflight: 2}, queue: {queued: 2},
 });
@@ -1886,6 +1918,21 @@ const idle = nodeStatusHTML({
   up: true, active_cap: 3, metrics: {inflight: 1}, queue: {queued: 0},
 });
 if (!idle.includes("可接收") || idle.includes("排队")) throw new Error(idle);
+const probed = nodeStatusHTML({
+  up: true, active_cap: 2, metrics: {inflight: 1}, probe_inflight: 1,
+});
+if (!probed.includes("已满") || !probed.includes("检测 1") || probed.includes("排队")) {
+  throw new Error(probed);
+}
+if (!probed.includes("已满 · 检测 1")) {
+  throw new Error(`probe badge must follow the load decision: ${probed}`);
+}
+const probeOnly = nodeStatusHTML({
+  up: true, active_cap: 2, metrics: {inflight: 0}, probe_inflight: 1,
+});
+if (!probeOnly.includes("可接收") || !probeOnly.includes("检测 1")) {
+  throw new Error(probeOnly);
+}
 const legacy = nodeStatusHTML({up: true, metrics: {inflight: 2}});
 if (!legacy.includes("已满") || legacy.includes("排队")) throw new Error(legacy);
 """
@@ -1980,6 +2027,16 @@ const cells=rowCellsHTML(leaf,true);
 if (!cells.includes('class="probe-tps">8.50</td>') ||
     !cells.includes('class="probe-ttft">1.25 s</td>')) {
   throw new Error(`real node lacks its business TPS/TTFT: ${cells}`);
+}
+const probedCells=rowCellsHTML({...leaf,probe_inflight:1},true);
+if (!probedCells.includes('<td class="active">1 / 2 条')) {
+  throw new Error(`active cell must keep the business count: ${probedCells}`);
+}
+if (probedCells.includes('2 / 2')) {
+  throw new Error(`probe slots must not inflate the business count: ${probedCells}`);
+}
+if (!probedCells.includes('<td class="active">1 / 2 条 · 检测 1</td>')) {
+  throw new Error(`probe badge must render after the 条 count in the active cell: ${probedCells}`);
 }
 const empty=rowCellsHTML({...leaf,metrics:{}},true);
 if (!empty.includes('class="probe-tps">–</td>') ||
