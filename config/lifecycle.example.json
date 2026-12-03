@@ -72,6 +72,21 @@
         "malaysia01": 7914,
         "thailand01": 7913
       }
+    },
+    {
+      "public_id": "playground/thinkingmachines/inkling-2-small",
+      "instance_slug": "inkling-2-small",
+      "label": "Inkling 2 Small",
+      "page_url": "https://build.nvidia.com/thinkingmachines/inkling-2-small/playground",
+      "page_url_substr": "build.nvidia.com/thinkingmachines/inkling-2-small",
+      "instance_style": "node_model",
+      "initial_enabled": false,
+      "ports": {
+        "ph01": 7921,
+        "vietnam01": 7922,
+        "malaysia01": 7924,
+        "thailand01": 7923
+      }
     }
   ]
 }

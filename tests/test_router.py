@@ -653,6 +653,7 @@ def test_nim_model_registry_maps_public_ids_to_upstream() -> None:
         "nim/google/gemma-4-31b-it",
         "nim/minimaxai/minimax-m3.1-flash",
         "nim/mistralai/mistral-large-4-1t-a52b",
+        "nim/thinkingmachines/inkling-2-small",
     }
     assert expected <= set(nim_pool.NIM_MODELS)
     assert set(nim_pool.NIM_UPSTREAM_MODELS) == set(nim_pool.NIM_MODELS)

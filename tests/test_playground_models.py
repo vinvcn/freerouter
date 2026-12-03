@@ -8,7 +8,7 @@ import pytest
 from nim_openai.__main__ import build_parser
 from nim_openai.backend import PlaygroundBackend
 from nim_openai.config import Config
-from nim_openai.models import PLAYGROUND_MODELS
+from nim_openai.models import PLAYGROUND_MODELS, model_by_public_id
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ph_chrome.py"
@@ -440,3 +440,22 @@ def test_controller_managed_empty_page_list_is_authoritative(
     chrome = load_chrome(monkeypatch)
     assert chrome.managed_page_list() is True
     assert chrome.enabled_models() == []
+
+
+def test_inkling_playground_registration_is_disabled_until_rollout() -> None:
+    model = model_by_public_id("playground/thinkingmachines/inkling-2-small")
+    assert model is not None
+    assert model.instance_slug == "inkling-2-small"
+    assert model.page_url == (
+        "https://build.nvidia.com/thinkingmachines/inkling-2-small/playground"
+    )
+    assert model.page_url_substr == (
+        "build.nvidia.com/thinkingmachines/inkling-2-small"
+    )
+    assert model.buildapi_url == (
+        "https://buildapi.ngc.nvidia.com/v2/predict/models/"
+        "qc69jvmznzxy/inkling-2-small"
+    )
+    assert model.function_id == "97c53807-9719-4603-83df-0c02300c98c5"
+    assert model.upstream_model == "thinkingmachines/inkling-2-small"
+    assert model.enabled is False
