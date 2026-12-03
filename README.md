@@ -417,8 +417,9 @@ isolated `ph01` request succeeds.
 Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
 `NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
 its own CDP connection, TokenBroker and two-request semaphore. Each active
-model adds 4 nodes × 2 in-flight slots; beyond that, requests queue inside
-wrappers rather than immediately returning 503.
+model adds 4 nodes × 2 in-flight slots; beyond that, automatic requests wait in
+the router queue, while pinned or direct clients can still queue inside one
+wrapper.
 
 Current Chrome-owning instances:
 
@@ -761,8 +762,8 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   all healthy configured wrappers. The initial system/user context and tools
   form a SHA-256 session key; the router stores only that hash and a node name.
   Repeated turns prefer the same node for prefix-cache locality while spare
-  active capacity remains. Automatic routing selects the least-loaded healthy
-  **active** node with a free slot (2 local in-flight requests); it wakes one
+  active capacity remains. Automatic routing selects the active node with
+  the least business traffic and a free slot (2 local in-flight requests); it wakes one
   healthy frozen node only when no active free slot remains, never in a batch.
   There is no round-robin distribution. A full active node spills to another
   active free node before considering frozen capacity. Affinity expires after
@@ -791,15 +792,26 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   returns `503 queue_timeout` when it expires. At most `NIM_ROUTER_QUEUE_MAX`
   requests may wait at once (default 64, `0` = unlimited); the next one gets
   `503 router_busy`. Pinned `@node` requests and monitor probes never wait
-  here: pins stay on their node and probes keep their existing behavior.
+  here: pins stay on their node and probes keep their existing dispatch
+  behavior, though a probe dispatched when every candidate is full may still
+  queue inside a wrapper. A running probe holds one of the shared wrapper
+  slots and is counted as occupied capacity for admission: business traffic
+  is diverted to another free node or waits here instead of overfilling
+  that wrapper.
   Each wrapper publishes a `queue` block in `/health` and `/metrics`
   (`max_concurrency`, `in_use`, `free`, `queued`, `queue_waits_total`,
   `queue_wait_samples_total`, `queue_wait_ms_avg`). The router reads
   `max_concurrency` for admission (older wrappers default to 2), and reserves
-  its own `_inflight` slots; direct wrapper clients still use the local
+  slots for both business traffic and its own monitor probes: a running probe
+  holds one of the shared wrapper slots, so business admission counts it and
+  sends the next request to another free node or to the router queue instead
+  of overfilling that wrapper. Direct wrapper clients still use the local
   semaphore, so cross-process admission is not a hard guarantee. Waiting
-  averages count only completed or cancelled waits. The dashboard shows
-  `排队 N` beside a full node and a queue card on the instance detail page.
+  averages count only completed or cancelled waits. `排队 N` therefore means
+  those waiters inside that wrapper — in practice pinned `@node` or direct
+  wrapper clients; probe-driven business queueing should no longer occur.
+  The dashboard shows `排队 N` beside a full node and a queue card on the
+  instance detail page.
   `active_streams` still counts
   accepted requests, so `3 / 2` means one request is waiting inside that
   wrapper (typically a pinned or direct client).
@@ -814,14 +826,15 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   TTFT is measured from dispatch to the first generated reasoning,
   content or tool-call delta. The selected target is reported with the
   result. Probe requests do not change affinity, route counters,
-  request/error totals or business TPS/TTFT. Valid samples have an independent
-  `probe_history`; dashboard probe TPS/TTFT use the selected window and the
-  same absolute-time buckets as business charts. Model results aggregate into
-  Provider results, and the global probe card aggregates those Provider
-  results only, with one global TPS series and one sample-weighted global TTFT
-  series. Missing usage or a failed probe leaves TPS/TTFT blank rather than
-  inserting zero, and results older than two probe cycles plus the 250 s
-  timeout are treated as unknown. Playground probes also carry
+  request/error totals or business TPS/TTFT, but their reserved wrapper slot
+  counts toward business admission while the probe runs. Valid samples have
+  an independent `probe_history`; dashboard probe TPS/TTFT use the selected
+  window and the same absolute-time buckets as business charts. Model results
+  aggregate into Provider results, and the global probe card aggregates those
+  Provider results only, with one global TPS series and one sample-weighted
+  global TTFT series. Missing usage or a failed probe leaves TPS/TTFT blank
+  rather than inserting zero, and results older than two probe cycles plus
+  the 250 s timeout are treated as unknown. Playground probes also carry
   raw stage timings from the wrapper (`x-nim-timings`): wake, queue,
   CAPTCHA mint and upstream response headers; the router adds response
   header and first-token stages. If headers never arrive, the router
@@ -933,10 +946,17 @@ curl -s http://127.0.0.1:8010/api/stats | python3 -m json.tool
   only output generated during that window, not the whole final response.
 - Per-instance columns: health, TPS over 1s/10s/60s, active streams,
   requests/errors in 60s, prompt/completion token totals, last error.
-  The active column reads `<in-flight> / <local cap> 条`; when the wrapper
-  reports waiters it appends ` · 排队 N`, and the status line shows the same
-  badge beside **已满**. A node without a `queue` block (older wrapper)
-  keeps the historical cap of 2.
+  For node rows the active column reads `<business in-flight> /
+  <local cap> 条` — the business in-flight count only, never probe
+  reservations — and appends ` · 排队 N` when the wrapper reports waiters
+  and ` · 检测 N` when N monitor probes hold slots (router-reported
+  `probe_inflight` from its `/metrics`; omitted when the router does not
+  send it). The status line repeats the same badges beside **已满**, which
+  is decided by business + probe occupancy against `active_cap`, not by
+  business alone. Older dashboards ignore the `probe_inflight` field;
+  routers without it display no `检测` badge and the **已满** check falls
+  back to business in-flight, as before. A node without a `queue` block
+  (older wrapper) keeps the historical cap of 2.
 - Provider hierarchy includes **OpenCode Go** as a separate single-credential
   provider whenever it has an active dashboard key and at least one enabled
   model. Its cards, probe,

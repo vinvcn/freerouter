@@ -614,11 +614,17 @@ class RouterBackend:
         key: tuple[str, str],
         now: float,
     ) -> str | None:
-        """Reserve one business slot; None means every candidate is full."""
+        """Reserve one business slot; None means every candidate is full.
+
+        Probe reservations count toward CAPACITY, so a wrapper cannot be
+        overfilled by admitting business traffic on top of a running probe.
+        Business selection ordering uses business inflight, so probes do not
+        skew where business is balanced; overflow accounting uses ``_load``.
+        """
         sticky = self._affinity.get(key, (None, 0.0))[0]
         free = [
             name for name in candidates
-            if self._inflight.get(name, 0) < self._capacity(name)
+            if self._load(name) < self._capacity(name)
         ]
         if not free:
             return None
@@ -635,7 +641,7 @@ class RouterBackend:
             )
             if (
                 sticky in candidates
-                and self._inflight.get(sticky, 0) >= self._capacity(sticky)
+                and self._load(sticky) >= self._capacity(sticky)
             ):
                 self._overflow_routes += 1
         self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
@@ -751,8 +757,10 @@ class RouterBackend:
                             code="no_healthy_instances",
                         )
                     if monitor_probe:
-                        # Probe load counts toward spare capacity, but never
-                        # toward business concurrency, affinity or counters.
+                        # Probe selection prefers genuinely spare wrappers.
+                        # The reservation below also counts toward business
+                        # admission because the semaphore is shared, but it
+                        # never affects business counters or affinity.
                         free = [
                             name for name in candidates
                             if self._load(name) < self._capacity(name)
@@ -1244,6 +1252,11 @@ class RouterBackend:
                     if model in self.opencode_go.public_models
                     and self.opencode_go.configured
                 },
+            },
+            "probe_inflight": {
+                name: count
+                for name, count in self._probe_inflight.items()
+                if count
             },
             "lifecycle": self.lifecycle_snapshot(),
             "instance_failures": self._failure_snapshot(),
