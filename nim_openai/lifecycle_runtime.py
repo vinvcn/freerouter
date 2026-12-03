@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,6 +159,7 @@ class LifecycleConfig:
             "NIM_PH_PROXY": node.proxy,
             "NIM_CDP_WS_FILE": str(self.ws_file(node)),
             "NIM_CHROME_INSTANCE": node.chrome_instance,
+            "NIM_PH_CHROME_PORT": str(node.cdp_port),
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
             "NIM_ALLOW_UNVERIFIED_MODEL": "1",
@@ -688,6 +690,48 @@ class LocalRuntime(BaseRuntime):
 class SystemdRuntime(BaseRuntime):
     """Drive the installed user units without touching any other model."""
 
+    def write_node_env(self, node: NodeSpec) -> Path:
+        """Initialize the Chrome unit env before its first systemd start."""
+        target = self.config.node_dir(node) / "env"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        values: dict[str, str] = {}
+        try:
+            for line in target.read_text(encoding="utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key and not key.startswith("#"):
+                    values[key.strip()] = value.strip()
+        except OSError:
+            pass
+        display = values.get("NIM_DISPLAY", ":99")
+        xauthority = values.get(
+            "NIM_XAUTHORITY",
+            str(self.config.data_root / "xvfb" / "Xauthority"),
+        )
+        values.update({
+            "NIM_INSTANCE": node.chrome_instance,
+            "NIM_INSTANCE_DIR": str(self.config.node_dir(node)),
+            "NIM_INSTANCE_LABEL": node.chrome_instance,
+            "NIM_PH_CHROME_PROFILE": str(self.config.chrome_profile(node)),
+            "NIM_PH_CHROME_PORT": str(node.cdp_port),
+            "NIM_PH_PROXY": node.proxy,
+            "NIM_NODE_LABEL": node.label,
+            "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
+            "NIM_DISPLAY": display,
+            "NIM_XAUTHORITY": xauthority,
+            "NIM_PLAYGROUND_PAGES_FILE": str(self.config.pages_file(node)),
+            "NIM_NEBULA_PAUSE": "1" if node.nebula_pause else "0",
+            "NIM_NEBULA_PAUSE_PAGES": (
+                ",".join(node.nebula_pause_models)
+                if node.nebula_pause_models is not None else ""
+            ),
+        })
+        body = "".join(f"{key}={value}\n" for key, value in sorted(values.items()))
+        tmp = target.with_name(f".env.{os.getpid()}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, target)
+        return target
+
     def _run(self, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             args,
@@ -739,6 +783,7 @@ class SystemdRuntime(BaseRuntime):
     def start_node_chrome(
         self, node: NodeSpec, models: list[ModelSpec],
     ) -> None:
+        self.write_node_env(node)
         self.write_node_pages(node, models)
         unit = self._chrome_unit(node)
         active = self._active(unit)
@@ -865,14 +910,65 @@ def load_config(path: str | Path) -> LifecycleConfig:
         )
         for item in raw.get("models") or []
     )
-    if len(nodes) != 4:
-        raise ValueError("lifecycle config must declare exactly four nodes")
+    if not nodes:
+        raise ValueError("lifecycle config must declare at least one node")
     node_ids = {node.id for node in nodes}
+    if len(node_ids) != len(nodes):
+        raise ValueError("lifecycle node ids must be unique")
+    for field in ("chrome_instance", "cdp_port", "proxy"):
+        values = [getattr(node, field) for node in nodes]
+        if len(set(values)) != len(values):
+            raise ValueError(f"lifecycle node {field} values must be unique")
+    model_ports: set[int] = set()
     for model in models:
         if set(model.ports) != node_ids:
             raise ValueError(
                 f"{model.public_id}: ports must cover exactly {sorted(node_ids)}"
             )
+        if len(set(model.ports.values())) != len(nodes):
+            raise ValueError(f"{model.public_id}: node ports must be unique")
+        overlap = model_ports.intersection(model.ports.values())
+        if overlap:
+            raise ValueError(f"model ports overlap: {sorted(overlap)}")
+        model_ports.update(model.ports.values())
+    listeners: dict[int, str] = {}
+    for node in nodes:
+        proxy = urllib.parse.urlsplit(node.proxy)
+        if (
+            proxy.scheme not in {"http", "https", "socks5", "socks5h"}
+            or proxy.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or proxy.path or proxy.query or proxy.fragment
+            or proxy.username or proxy.password
+        ):
+            raise ValueError(f"proxy for {node.id} must be a loopback URL without a path")
+        try:
+            proxy_port = proxy.port
+        except ValueError as exc:
+            raise ValueError(f"invalid proxy URL for {node.id}") from exc
+        if proxy_port is None:
+            raise ValueError(f"proxy URL for {node.id} must include a port")
+        for kind, port in (("CDP", node.cdp_port), ("proxy", proxy_port)):
+            if port in listeners:
+                raise ValueError(f"listening port {port} is shared by multiple resources")
+            listeners[port] = f"{node.id} {kind}"
+    for model in models:
+        for node_id, port in model.ports.items():
+            if port in listeners:
+                raise ValueError(f"listening port {port} is shared by multiple resources")
+            listeners[port] = f"{model.public_id} {node_id}"
+    service_ports = {"lifecycle control": raw.get("control_port") or 8012}
+    try:
+        router_port = urllib.parse.urlsplit(
+            str(raw.get("router_url") or "http://127.0.0.1:8011"),
+        ).port
+    except ValueError as exc:
+        raise ValueError("invalid router URL") from exc
+    if router_port is not None:
+        service_ports["router"] = router_port
+    for service, raw_port in service_ports.items():
+        port = int(raw_port)
+        if port in listeners:
+            raise ValueError(f"listening port {port} is shared with {service}")
     data_root = Path(
         str(raw.get("data_root") or "~/.local/share/nim-openai")
     ).expanduser()
