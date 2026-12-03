@@ -152,7 +152,15 @@ def test_probe_rejects_incomplete_resource_snapshot():
 @pytest.fixture
 def rendered_stack(tmp_path):
     unit_dir = tmp_path / "user-units"
-    runtime = tmp_path / "runtime"
+    runtime = tmp_path / "root/runtime/images"
+    config = tmp_path / "root/config"
+    logs = tmp_path / "root/logs"
+    release = tmp_path / "root/current/images"
+    release.mkdir(parents=True)
+    (release / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+    python = release / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
     source = tmp_path / "subscription.yaml"
     source.write_text(
         "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n",
@@ -163,9 +171,16 @@ def rendered_stack(tmp_path):
         cwd=ROOT,
         env={
             **os.environ,
-            "NIM_IMAGE_UNIT_DIR": str(unit_dir),
+            "FREEROUTER_ROOT": str(tmp_path / "root"),
+            "FREEROUTER_RELEASE": str(release),
+            "FREEROUTER_COMPONENT": "images",
+            "FREEROUTER_UNIT_DIR": str(unit_dir),
+            "FREEROUTER_CONFIG_DIR": str(config),
+            "FREEROUTER_LOGS_DIR": str(logs),
+            "NIM_IMAGE_UNIT_DIR": str(tmp_path / "old-image-units"),
+            "TTFT_MONITOR_UNIT_DIR": str(tmp_path / "old-monitor-units"),
             "NIM_IMAGE_RUNTIME_DIR": str(runtime),
-            "NIM_IMAGE_PYTHON": sys.executable,
+            "NIM_IMAGE_PYTHON": str(python),
             "NIM_IMAGE_PORT_BASE": "21240",
             "NIM_IMAGE_EGRESS_SOURCE": str(source),
         },
@@ -190,7 +205,8 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
         "nim-image-frontend.service",
     }
     for name, content in contents.items():
-        assert f"WorkingDirectory={ROOT}" in content
+        assert f"WorkingDirectory={runtime.parent.parent}/current/images" in content
+        assert ".pyenv" not in content
         assert "TimeoutStopSec=30" in content
         assert "KillMode=control-group" in content
         assert "SendSIGKILL=yes" in content
@@ -202,12 +218,12 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
         assert "NIM_IMAGE_API_KEY=" not in content
         if name != "nim-image-frontend.service":
             assert "PartOf=nim-image-frontend.service" in content
-        subprocess.run(
+        result = subprocess.run(
             ["systemd-analyze", "--user", "verify", str(unit_dir / name)],
-            check=True,
             capture_output=True,
             text=True,
         )
+        assert result.returncode == 0, result.stderr
     xvfb = contents["nim-image-xvfb.service"]
     assert "scripts/image-xvfb-prestart.sh" in xvfb
     assert "scripts/xvfb-prestart.sh" not in xvfb
@@ -244,7 +260,11 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
         assert f"wait-port --port {21240 + (index - 1) * 4 + 2}" in proxy
         assert "SuccessExitStatus=" not in proxy
         assert f"start --no-block nim-image-chrome@{index}.service" in proxy
-    assert stat.S_IMODE((runtime / "image-api-key").stat().st_mode) == 0o600
+    key = runtime.parent.parent / "config/image-api-key"
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert f"--key-file {key}" in frontend
+    assert not (runtime / "image-api-key").exists()
+    assert f"StandardOutput=append:{runtime.parent.parent}/logs/images.log" in frontend
     assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
     for index in (1, 2):
         egress = runtime / f"egress/worker-{index}/mihomo.yaml"
@@ -274,6 +294,49 @@ def test_render_refuses_real_user_unit_directory(rendered_stack):
     assert result.returncode != 0
     assert "refuses to write the real user unit directory" in result.stderr
     assert not real_unit_dir.exists()
+
+
+def test_default_images_render_uses_deployment_ports_and_current_root(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "freerouter"
+    config = root / "config"
+    logs = root / "logs"
+    units = root / "units/images/release-1"
+    source = tmp_path / "subscription.yaml"
+    source.write_text(
+        "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n"
+    )
+    result = subprocess.run(
+        ["bash", "scripts/image-systemd.sh", "--render-only"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "FREEROUTER_ROOT": str(root),
+            "FREEROUTER_RELEASE": str(ROOT),
+            "FREEROUTER_COMPONENT": "images",
+            "FREEROUTER_UNIT_DIR": str(units),
+            "FREEROUTER_CONFIG_DIR": str(config),
+            "FREEROUTER_LOGS_DIR": str(logs),
+            "NIM_IMAGE_UNIT_DIR": str(tmp_path / "old-images"),
+            "TTFT_MONITOR_UNIT_DIR": str(tmp_path / "old-monitor"),
+            "NIM_IMAGE_EGRESS_SOURCE": str(source),
+            "NIM_IMAGE_PYTHON": sys.executable,
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "rendered" in result.stdout
+    frontend = (units / "nim-image-frontend.service").read_text()
+    assert "--port 8300" in frontend
+    assert "8304" in frontend and "8305" in frontend
+    assert "8302" in (units / "nim-image-mihomo@1.service").read_text()
+    assert "8306" in (units / "nim-image-mihomo@2.service").read_text()
+    assert "8329" in (units / "nim-image-chrome@1.service").read_text()
+    assert "8327" in (units / "nim-image-chrome@2.service").read_text()
+    assert "21240" not in frontend
+    assert f"WorkingDirectory={ROOT}" in frontend
 
 
 def test_shared_production_xvfb_prestart_is_unchanged():

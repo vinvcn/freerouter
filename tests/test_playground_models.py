@@ -29,7 +29,29 @@ def test_cli_parser_has_no_kimi_only_route_default():
     assert args.model is None
     assert args.freeze_idle is True
     assert args.idle_freeze_after_s == 300
+    assert args.port == 8000
+    assert args.proxy is None  # playground default resolved in main()
     assert build_parser().parse_args(["--no-freeze-idle"]).freeze_idle is False
+
+
+def test_launcher_uses_deployment_ports_and_preserves_explicit_overrides(monkeypatch):
+    monkeypatch.delenv("NIM_INSTANCE", raising=False)
+    monkeypatch.delenv("NIM_PH_CHROME_PORT", raising=False)
+    monkeypatch.delenv("NIM_PH_PROXY", raising=False)
+    chrome = load_chrome(monkeypatch)
+    assert chrome.DEBUG_PORT == 8100
+    assert chrome.PROXY_URL == "http://127.0.0.1:8110"
+
+    monkeypatch.setenv("NIM_INSTANCE", "kimi-k3.1-pro-vietnam01")
+    chrome = load_chrome(monkeypatch)
+    assert chrome.DEBUG_PORT == 8102
+    assert chrome.PROXY_URL == "http://127.0.0.1:8111"
+
+    monkeypatch.setenv("NIM_PH_CHROME_PORT", "21001")
+    monkeypatch.setenv("NIM_PH_PROXY", "http://127.0.0.1:21002")
+    chrome = load_chrome(monkeypatch)
+    assert chrome.DEBUG_PORT == 21001
+    assert chrome.PROXY_URL == "http://127.0.0.1:21002"
 
 
 def test_launcher_only_enables_verified_models(monkeypatch):

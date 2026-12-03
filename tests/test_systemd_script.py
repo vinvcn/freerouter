@@ -16,7 +16,7 @@ SCRIPT = ROOT / "scripts" / "nim-systemd.sh"
 def fake_env(tmp_path: Path) -> tuple[Path, Path, Path]:
     home = tmp_path / "home"
     unit_dir = home / ".config" / "systemd" / "user"
-    instances = home / ".local" / "share" / "nim-openai" / "instances"
+    instances = tmp_path / "root" / "runtime" / "text" / "instances"
     unit_dir.mkdir(parents=True)
     instances.mkdir(parents=True)
     (instances / "kimi-k3.1-pro-ph01").mkdir()
@@ -47,7 +47,7 @@ def fake_env(tmp_path: Path) -> tuple[Path, Path, Path]:
     escape.write_text(
         "#!/usr/bin/env python3\n"
         "import sys\n"
-        "print(sys.argv[2].encode().decode('unicode_escape'))\n"
+        "print(sys.argv[-1].encode().decode('unicode_escape'))\n"
     )
     escape.chmod(0o755)
     return home, unit_dir, bin_dir
@@ -62,6 +62,12 @@ def run_script(
         "HOME": str(home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PYTHON_BIN": sys.executable,
+        "FREEROUTER_ROOT": str(tmp_path / "root"),
+        "FREEROUTER_RELEASE": str(tmp_path / "root" / "current" / "text"),
+        "FREEROUTER_COMPONENT": "text",
+        "FREEROUTER_UNIT_DIR": str(home / ".config" / "systemd" / "user"),
+        "TTFT_MONITOR_UNIT_DIR": str(home / ".config" / "systemd" / "user"),
+        "NIM_IMAGE_UNIT_DIR": str(tmp_path / "root" / "units" / "images" / "test"),
         "SYSTEMCTL_LOG": str(log),
     }
     result = subprocess.run(
@@ -85,6 +91,70 @@ def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
         assert '--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}' in text
         assert '${NIM_FREEZE_IDLE:-1}' in text
         assert "--no-freeze-idle" in text
+        assert ".pyenv" not in text
+        assert "WorkingDirectory=__RELEASE__" in text
+    assert "WantedBy=graphical-session.target" in (
+        ROOT / "systemd/nim-ph-chrome@.service"
+    ).read_text()
+
+
+def test_render_only_uses_release_layout_without_systemctl_or_probe_keys(
+    fake_env: tuple[Path, Path, Path], tmp_path: Path,
+) -> None:
+    home, _, bin_dir = fake_env
+    units = tmp_path / "staged/text/release-1"
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHON_BIN": sys.executable,
+        "FREEROUTER_ROOT": str(tmp_path / "root"),
+        "FREEROUTER_RELEASE": str(tmp_path / "root/current/text"),
+        "FREEROUTER_PYTHON": str(tmp_path / "root/current/text/.venv/bin/python"),
+        "FREEROUTER_COMPONENT": "text",
+        "FREEROUTER_UNIT_DIR": str(units),
+        "TTFT_MONITOR_UNIT_DIR": str(tmp_path / "old-monitor-units"),
+        "NIM_IMAGE_UNIT_DIR": str(tmp_path / "old-image-units"),
+        "SYSTEMCTL_LOG": str(tmp_path / "systemctl.log"),
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--render-only"],
+        cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "systemctl.log").exists()
+    for path in units.glob("*.service"):
+        content = path.read_text()
+        assert ".pyenv" not in content
+        assert "__ROOT__" not in content and "__PYTHON__" not in content
+        if path.name != "nim-playground@.service":
+            assert "__CHROME_INSTANCE__" not in content
+            assert "__INSTANCE_DIR__" not in content
+            assert "WorkingDirectory=" in content
+    assert "WorkingDirectory=" + str(tmp_path / "root/current/text") in (
+        units / "nim-router.service"
+    ).read_text()
+    router = (units / "nim-router.service").read_text()
+    assert "--port 8011" in router
+    assert "NIM_ROUTER_INSTANCES_DIR=" + str(tmp_path / "root/runtime/text/instances") in router
+    dashboard = (units / "nim-dashboard.service").read_text()
+    assert "NIM_IMAGE_URL=http://127.0.0.1:8300" in dashboard
+    assert "NIM_EGRESS_MONITOR_URL=http://127.0.0.1:8400" in dashboard
+    assert "NIM_MONITOR_PROBE_KEY" not in (
+        tmp_path / "root/runtime/text/instances/kimi-k3.1-pro-ph01/env"
+    ).read_text()
+
+
+def test_render_only_requires_isolated_unit_dir(
+    fake_env: tuple[Path, Path, Path], tmp_path: Path,
+) -> None:
+    home, unit_dir, bin_dir = fake_env
+    result, log = run_script(
+        ["--render-only"], home, bin_dir, tmp_path,
+    )
+    assert result.returncode != 0
+    assert "refuses to write the real user unit directory" in result.stderr
+    assert log == ""
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
@@ -158,7 +228,7 @@ def test_prune_keeps_lifecycle_managed_units(
 ) -> None:
     home, unit_dir, bin_dir = fake_env
     step_env = (
-        home / ".local/share/nim-openai/instances/ph01__step-5-preview/env"
+        tmp_path / "root/runtime/text/instances/ph01__step-5-preview/env"
     )
     step_env.write_text(
         step_env.read_text(encoding="utf-8")

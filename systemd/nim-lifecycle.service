@@ -4,9 +4,12 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+WorkingDirectory=__RELEASE__
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai.lifecycle --config %h/.local/share/nim-openai/lifecycle.json
+Environment=FREEROUTER_DEPLOYMENT_CONFIG=__CONFIG__/deployment.json
+ExecStart=__PYTHON__ -m nim_openai.lifecycle --config __CONFIG__/lifecycle.json
+StandardOutput=append:__LOGS__/lifecycle.log
+StandardError=append:__LOGS__/lifecycle.log
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

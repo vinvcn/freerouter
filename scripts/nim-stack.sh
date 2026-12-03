@@ -51,8 +51,10 @@ if [ -f "$INSTANCE_ENV" ]; then
   PORT=$(grep -E '^NIM_PORT=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
   PROXY=$(grep -E '^NIM_PH_PROXY=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
 fi
+DEFAULT_PROXY=$(python3 -c \
+  'from nim_openai.deploy_ports import text_proxy_url; print(text_proxy_url())')
 PORT="${PORT:-8000}"
-PROXY="${PROXY:-http://127.0.0.1:17897}"
+PROXY="${PROXY:-$DEFAULT_PROXY}"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 CHROME_UNIT="nim-ph-chrome@${NODE_INSTANCE}.service"
 if [[ "$INSTANCE" == *"__"* ]]; then

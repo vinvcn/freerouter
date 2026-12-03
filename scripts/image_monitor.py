@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 from image_systemd import private_directory, reject_symlink_path
-from image_node import ports_for_base
+from image_node import DEFAULT_PORT_BASE, ports_for_base
 
 UNITS = [
     "nim-image-frontend.service",
@@ -60,8 +60,16 @@ def listener_alive(port: int) -> bool:
         return False
 
 
-def check(base_url: str, key: str, *, port_base: int = 21240) -> dict:
-    ports, workers = ports_for_base(port_base)
+def check(
+    base_url: str,
+    key: str,
+    *,
+    port_base: int = DEFAULT_PORT_BASE,
+    allow_nonproduction: bool | None = None,
+) -> dict:
+    ports, workers = ports_for_base(
+        port_base, allow_nonproduction=allow_nonproduction
+    )
     report: dict = {"ts": time.time(), "healthy": True, "severity": "ok", "findings": []}
 
     # 1. Passive API probe
@@ -284,9 +292,9 @@ def apply_alert_policy(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://127.0.0.1:21240")
+    parser.add_argument("--base-url")
     parser.add_argument("--key-file", type=Path)
-    parser.add_argument("--port-base", type=int, default=21240)
+    parser.add_argument("--port-base", type=int)
     parser.add_argument("--state-file", type=Path)
     parser.add_argument("--required-failures", type=int, default=3)
     args = parser.parse_args()
@@ -300,7 +308,26 @@ def main() -> None:
     if not key:
         raise SystemExit("local API key is empty")
 
-    report = check(args.base_url, key, port_base=args.port_base)
+    env_base = os.environ.get("NIM_IMAGE_PORT_BASE")
+    if args.port_base is not None:
+        port_base = args.port_base
+        allow_nonproduction = True
+    elif env_base is not None:
+        try:
+            port_base = int(env_base)
+        except ValueError as exc:
+            raise SystemExit("NIM_IMAGE_PORT_BASE must be an integer") from exc
+        allow_nonproduction = True
+    else:
+        port_base = DEFAULT_PORT_BASE
+        allow_nonproduction = False
+    base_url = args.base_url or f"http://127.0.0.1:{port_base}"
+    report = check(
+        base_url,
+        key,
+        port_base=port_base,
+        allow_nonproduction=allow_nonproduction,
+    )
     if args.state_file is not None:
         reject_symlink_path(args.state_file.parent)
         private_directory(args.state_file.parent)

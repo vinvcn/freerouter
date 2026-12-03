@@ -1,33 +1,68 @@
 #!/usr/bin/env bash
-# Install systemd user units for instance(s).
+# Render or install FreeRouter text units for instance(s).
 # Usage:
-#   scripts/nim-systemd.sh                    # install all enabled instances
-#   scripts/nim-systemd.sh kimi-k3.1-pro-ph01 # install one instance
+#   scripts/nim-systemd.sh --render-only      # stage units without systemctl
+#   scripts/nim-systemd.sh --install [name]   # explicitly install and start
 #   scripts/nim-systemd.sh --prune-disabled   # prune manual disabled-model units
 # Node/model wrappers share the retained node Chrome unit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+RENDER_ONLY=0
 PRUNE_ONLY=0
-if [ "${1:-}" = "--prune-disabled" ]; then
-  PRUNE_ONLY=1
-  SELECTED=""
+INSTALL=0
+SELECTED=""
+case "${1:-}" in
+  --render-only)
+    [ "$#" -eq 1 ] || { echo "--render-only takes no instance" >&2; exit 1; }
+    RENDER_ONLY=1
+    ;;
+  --install)
+    INSTALL=1
+    [ "$#" -le 2 ] || { echo "usage: --install [instance]" >&2; exit 1; }
+    SELECTED="${2:-}"
+    ;;
+  --prune-disabled)
+    [ "$#" -eq 1 ] || { echo "--prune-disabled takes no instance" >&2; exit 1; }
+    PRUNE_ONLY=1
+    ;;
+  "")
+    ;;
+  *)
+    SELECTED="$1"
+    ;;
+esac
+
+ROOT=${FREEROUTER_ROOT:-"$HOME/services/freerouter"}
+RELEASE=${FREEROUTER_RELEASE:-"$ROOT/current/text"}
+COMPONENT=${FREEROUTER_COMPONENT:-text}
+[ "$COMPONENT" = text ] || { echo "text renderer requires FREEROUTER_COMPONENT=text" >&2; exit 1; }
+CURRENT=${FREEROUTER_CURRENT:-"$ROOT/current/text"}
+RUNTIME=${FREEROUTER_RUNTIME_DIR:-"$ROOT/runtime/text"}
+CONFIG=${FREEROUTER_CONFIG_DIR:-"$ROOT/config"}
+LOGS=${FREEROUTER_LOGS_DIR:-"$ROOT/logs"}
+STATE=${FREEROUTER_STATE_DIR:-"$ROOT/state/text"}
+UNIT_DIR=${FREEROUTER_UNIT_DIR:-${TTFT_MONITOR_UNIT_DIR:-"$HOME/.config/systemd/user"}}
+INSTANCES_DIR="$RUNTIME/instances"
+PYTHON_BIN=${FREEROUTER_PYTHON:-${PYTHON_BIN:-"$RELEASE/.venv/bin/python"}}
+RENDER_PYTHON=$PYTHON_BIN
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN=$(python3 -c 'import sys; print(sys.executable)')
+REAL_UNIT_DIR=$(python3 -c 'from pathlib import Path; print((Path.home()/".config/systemd/user").resolve())')
+if [ "$RENDER_ONLY" -eq 1 ]; then
+  RESOLVED_UNIT_DIR=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$UNIT_DIR")
+  case "$RESOLVED_UNIT_DIR" in
+    "$REAL_UNIT_DIR"|"$REAL_UNIT_DIR"/*)
+      echo "render-only refuses to write the real user unit directory" >&2
+      exit 1
+      ;;
+  esac
+  : "${FREEROUTER_UNIT_DIR:=${TTFT_MONITOR_UNIT_DIR:-}}"
+  : "${FREEROUTER_UNIT_DIR:?render-only requires an explicit isolated unit directory}"
+  export FREEROUTER_UNIT_DIR
 else
-  SELECTED="${1:-}"
-fi
-
-UNIT_DIR="$HOME/.config/systemd/user"
-INSTANCES_DIR="$HOME/.local/share/nim-openai/instances"
-PYTHON_BIN="${PYTHON_BIN:-/home/pc/.pyenv/versions/3.13.14/bin/python3}"
-mkdir -p "$UNIT_DIR" "$HOME/.local/share/nim-openai"
-
-systemctl --user show-environment >/dev/null 2>&1 || {
-  echo "systemd user manager is not available" >&2
-  exit 1
-}
-if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
-  echo "graphical-session.target not available" >&2
-  exit 1
+  if [ -z "${FREEROUTER_UNIT_DIR:-}" ]; then
+    UNIT_DIR=${TTFT_MONITOR_UNIT_DIR:-"$REAL_UNIT_DIR"}
+  fi
 fi
 
 model_disabled() {
@@ -67,6 +102,33 @@ prune_disabled_units() {
   PRUNED_UNITS=$pruned
 }
 
+render_unit() {
+  local source=$1 target=$2
+  sed -e "s|__ROOT__|$ROOT|g" \
+      -e "s|__RELEASE__|$CURRENT|g" \
+      -e "s|__PYTHON__|$RENDER_PYTHON|g" \
+      -e "s|__RUNTIME__|$RUNTIME|g" \
+      -e "s|__CONFIG__|$CONFIG|g" \
+      -e "s|__LOGS__|$LOGS|g" \
+      -e "s|__STATE__|$STATE|g" \
+      -e "s|__DASHBOARD_PORT__|$DASHBOARD_PORT|g" \
+      -e "s|__ROUTER_PORT__|$ROUTER_PORT|g" \
+      -e "s|__LIFECYCLE_PORT__|$LIFECYCLE_PORT|g" \
+      -e "s|__IMAGE_PORT__|$IMAGE_PORT|g" \
+      -e "s|__MONITOR_PORT__|$MONITOR_PORT|g" \
+      "$source" >"$target"
+  chmod 0644 "$target"
+}
+
+read -r DASHBOARD_PORT ROUTER_PORT LIFECYCLE_PORT IMAGE_PORT MONITOR_PORT <<EOF
+$("$PYTHON_BIN" - <<'PY'
+from nim_openai.deploy_ports import image_port_base, monitor_ports, text_port
+print(text_port("dashboard"), text_port("router"), text_port("lifecycle"),
+      image_port_base(), monitor_ports()["dashboard"])
+PY
+)
+EOF
+
 if [ "$PRUNE_ONLY" -eq 1 ]; then
   prune_disabled_units
   systemctl --user daemon-reload
@@ -74,30 +136,63 @@ if [ "$PRUNE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-prune_disabled_units
-if [ -n "$SELECTED" ] && model_disabled "$SELECTED"; then
-  echo "$SELECTED belongs to a disabled model and cannot be installed" >&2
-  exit 1
+if [ "$RENDER_ONLY" -eq 0 ]; then
+  mkdir -p "$UNIT_DIR" "$RUNTIME" "$LOGS"
+  systemctl --user show-environment >/dev/null 2>&1 || {
+    echo "systemd user manager is not available" >&2
+    exit 1
+  }
+  if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
+    echo "graphical-session.target not available" >&2
+    exit 1
+  fi
+  prune_disabled_units
+  if [ -n "$SELECTED" ] && model_disabled "$SELECTED"; then
+    echo "$SELECTED belongs to a disabled model and cannot be installed" >&2
+    exit 1
+  fi
+else
+  mkdir -p "$UNIT_DIR"
 fi
 
-install -m 0644 systemd/nim-xvfb.service \
-  "$UNIT_DIR/nim-xvfb.service"
-install -m 0644 systemd/nim-ph-chrome@.service \
-  "$UNIT_DIR/nim-ph-chrome@.service"
-install -m 0644 systemd/nim-openai@.service \
-  "$UNIT_DIR/nim-openai@.service"
-install -m 0644 systemd/nim-playground@.service \
-  "$UNIT_DIR/nim-playground@.service"
-install -m 0644 systemd/nim-dashboard.service \
-  "$UNIT_DIR/nim-dashboard.service"
-install -m 0644 systemd/nim-router.service \
-  "$UNIT_DIR/nim-router.service"
-install -m 0644 systemd/nim-lifecycle.service \
-  "$UNIT_DIR/nim-lifecycle.service"
+for unit in nim-xvfb.service nim-ph-chrome@.service nim-openai@.service \
+  nim-playground@.service nim-dashboard.service nim-router.service \
+  nim-lifecycle.service; do
+  render_unit "systemd/$unit" "$UNIT_DIR/$unit"
+done
 
-# Find all instances with env files
+# Render per-model links without creating probe credentials in render-only mode.
+for env_file in "$INSTANCES_DIR"/*__*/env; do
+  [ -f "$env_file" ] || continue
+  name=$(basename "$(dirname "$env_file")")
+  if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
+    continue
+  fi
+  if [ "$RENDER_ONLY" -eq 0 ] && model_disabled "$name"; then
+    echo "skipping disabled model instance: $name"
+    continue
+  fi
+  escaped=$(systemd-escape "$name")
+  chrome_instance=$(sed -n 's/^NIM_CHROME_INSTANCE=//p' "$env_file" | tail -1)
+  if [ -z "$chrome_instance" ]; then
+    echo "$name: NIM_CHROME_INSTANCE is required" >&2
+    exit 1
+  fi
+  unit="nim-playground@${escaped}.service"
+  instance_dir=$(dirname "$env_file")
+  render_unit "$UNIT_DIR/nim-playground@.service" "$UNIT_DIR/$unit"
+  sed -i -e "s|__CHROME_INSTANCE__|$chrome_instance|g" \
+         -e "s|__INSTANCE_DIR__|$instance_dir|g" "$UNIT_DIR/$unit"
+  echo "linked $unit -> nim-ph-chrome@${chrome_instance}.service"
+done
+if [ "$RENDER_ONLY" -eq 1 ]; then
+  echo "rendered text units in $UNIT_DIR"
+  exit 0
+fi
+
+# Find all instances with env files.
 INSTANCES=()
-for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+for env_file in "$INSTANCES_DIR"/*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
@@ -114,7 +209,7 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   echo "found Chrome instance: $env_file"
 done
 
-for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
+for env_file in "$INSTANCES_DIR"/*__*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
@@ -125,17 +220,7 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*__*/env; do
     continue
   fi
   escaped=$(systemd-escape "$name")
-  chrome_instance=$(sed -n 's/^NIM_CHROME_INSTANCE=//p' "$env_file" | tail -1)
-  if [ -z "$chrome_instance" ]; then
-    echo "$name: NIM_CHROME_INSTANCE is required" >&2
-    exit 1
-  fi
   unit="nim-playground@${escaped}.service"
-  instance_dir=$(dirname "$env_file")
-  sed -e "s|__CHROME_INSTANCE__|$chrome_instance|g" \
-      -e "s|__INSTANCE_DIR__|$instance_dir|g" \
-      systemd/nim-playground@.service >"$UNIT_DIR/$unit"
-  echo "linked $unit -> nim-ph-chrome@${chrome_instance}.service"
   if [ -n "$SELECTED" ]; then
     echo "enabling explicitly selected $name"
     systemctl --user enable "$unit"
@@ -148,8 +233,8 @@ systemctl --user daemon-reload
 systemctl --user enable nim-xvfb.service
 systemctl --user start nim-xvfb.service
 
-# Enable all instances
-for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+# Enable all instances.
+for env_file in "$INSTANCES_DIR"/*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
@@ -176,9 +261,9 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   systemctl --user enable "nim-ph-chrome@${name}.service" "nim-openai@${name}.service"
 done
 
-# Restart all instances
+# Restart all instances.
 systemctl --user daemon-reload
-for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
+for env_file in "$INSTANCES_DIR"/*/env; do
   name=$(basename "$(dirname "$env_file")")
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
     continue
@@ -210,7 +295,7 @@ systemctl --user start nim-dashboard.service 2>/dev/null || true
 systemctl --user enable nim-router.service >/dev/null 2>&1 || true
 systemctl --user start nim-router.service 2>/dev/null || true
 
-LIFECYCLE_CONFIG="$HOME/.local/share/nim-openai/lifecycle.json"
+LIFECYCLE_CONFIG="$CONFIG/lifecycle.json"
 if [ -f "$LIFECYCLE_CONFIG" ]; then
   systemctl --user enable --now nim-lifecycle.service
   echo "lifecycle controller enabled with $LIFECYCLE_CONFIG"

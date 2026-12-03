@@ -1,9 +1,9 @@
 {
   "version": 1,
   "runtime": "systemd",
-  "data_root": "~/.local/share/nim-openai",
-  "runtime_root": "~/.local/share/nim-openai",
-  "repo_root": "/home/pc/projects/intercept_nvidia_nim_web",
+  "data_root": "/home/pc/services/freerouter/state/text",
+  "runtime_root": "/home/pc/services/freerouter/runtime/text",
+  "repo_root": "/home/pc/services/freerouter/current/text",
   "router_url": "http://127.0.0.1:8011",
   "control_host": "127.0.0.1",
   "control_port": 8012,
@@ -17,29 +17,29 @@
       "id": "ph01",
       "label": "PH-01",
       "chrome_instance": "kimi-k3.1-pro-ph01",
-      "cdp_port": 9333,
-      "proxy": "http://127.0.0.1:17897"
+      "cdp_port": 8100,
+      "proxy": "http://127.0.0.1:8110"
     },
     {
       "id": "vietnam01",
       "label": "Vietnam-01",
       "chrome_instance": "kimi-k3.1-pro-vietnam01",
-      "cdp_port": 9334,
-      "proxy": "http://127.0.0.1:17898"
+      "cdp_port": 8102,
+      "proxy": "http://127.0.0.1:8111"
     },
     {
       "id": "malaysia01",
       "label": "Malaysia-01",
       "chrome_instance": "kimi-k3.1-pro-malaysia01",
-      "cdp_port": 9335,
-      "proxy": "http://127.0.0.1:17899"
+      "cdp_port": 8103,
+      "proxy": "http://127.0.0.1:8112"
     },
     {
       "id": "thailand01",
       "label": "Thailand-01",
       "chrome_instance": "kimi-k3.1-pro-thailand01",
-      "cdp_port": 9336,
-      "proxy": "http://127.0.0.1:17900"
+      "cdp_port": 8104,
+      "proxy": "http://127.0.0.1:8113"
     }
   ],
   "models": [
@@ -67,10 +67,10 @@
       "instance_style": "node_model",
       "initial_enabled": false,
       "ports": {
-        "ph01": 7911,
-        "vietnam01": 7912,
-        "malaysia01": 7914,
-        "thailand01": 7913
+        "ph01": 8201,
+        "vietnam01": 8202,
+        "malaysia01": 8203,
+        "thailand01": 8204
       }
     },
     {
@@ -82,10 +82,10 @@
       "instance_style": "node_model",
       "initial_enabled": false,
       "ports": {
-        "ph01": 7921,
-        "vietnam01": 7922,
-        "malaysia01": 7924,
-        "thailand01": 7923
+        "ph01": 8211,
+        "vietnam01": 8212,
+        "malaysia01": 8213,
+        "thailand01": 8214
       }
     }
   ]

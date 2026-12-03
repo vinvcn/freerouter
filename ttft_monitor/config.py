@@ -2,21 +2,49 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
 import yaml
 
-LAB = Path.home() / ".local/share/nim-openai-lab/ttft-lab/continuous"
-SOURCE = Path.home() / (
-    ".local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
+from nim_openai.deploy_ports import monitor_ports
+
+
+def _path_env(name: str, default: Path) -> Path:
+    return Path(os.environ.get(name, str(default))).expanduser()
+
+
+def _port_env(name: str, default: int) -> int:
+    return int(os.environ.get(name, str(default)))
+
+
+def _ports_env(name: str, defaults: tuple[int, ...]) -> tuple[int, ...]:
+    configured = os.environ.get(name)
+    if configured is None:
+        return defaults
+    return tuple(int(port.strip()) for port in configured.split(",") if port.strip())
+
+
+LAB = _path_env(
+    "TTFT_MONITOR_LAB",
+    Path.home() / ".local/share/nim-openai-lab/ttft-lab/continuous",
 )
-DASHBOARD_PORT = 21043
-API_PORT = 21044
-PROXY_PORTS = (21045, 21046, 21047)
-CHROME_PORTS = (21048, 21049, 21050)
+SOURCE = _path_env(
+    "TTFT_MONITOR_SOURCE",
+    Path.home()
+    / ".local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+)
+_MONITOR_PORTS = monitor_ports()
+DASHBOARD_PORT = _port_env("TTFT_MONITOR_DASHBOARD_PORT", _MONITOR_PORTS["dashboard"])
+API_PORT = _port_env("TTFT_MONITOR_API_PORT", _MONITOR_PORTS["api"])
+PROXY_PORTS = _ports_env("TTFT_MONITOR_PROXY_PORTS", tuple(_MONITOR_PORTS["proxy"]))
+CHROME_PORTS = _ports_env("TTFT_MONITOR_CHROME_PORTS", tuple(_MONITOR_PORTS["cdp"]))
 DISPLAY = ":99"
-XAUTHORITY = Path.home() / ".local/share/nim-openai/xvfb/Xauthority"
+XAUTHORITY = _path_env(
+    "TTFT_MONITOR_XAUTHORITY",
+    Path.home() / ".local/share/nim-openai/xvfb/Xauthority",
+)
 CYCLE_SECONDS = 1800
 SLOT_SECONDS = CYCLE_SECONDS / 36
 PROBE_TIMEOUT = 90.0

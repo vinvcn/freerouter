@@ -5,11 +5,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+WorkingDirectory=__RELEASE__
+Environment=FREEROUTER_DEPLOYMENT_CONFIG=__CONFIG__/deployment.json
+Environment=NIM_ROUTER_INSTANCES_DIR=__RUNTIME__/instances
+Environment=NIM_ROUTER_API_KEYS_FILE=__CONFIG__/router.env
+Environment=NIM_ROUTER_LIFECYCLE_STATE=__STATE__/lifecycle/router-state.json
+Environment=NIM_RATE_LIMIT_STATE_FILE=__STATE__/nim-rate-limit-state.json
+Environment=NIM_OPENCODE_GO_SETTINGS_FILE=__CONFIG__/opencode-go-settings.json
 # Cap the NIM cooldown backoff schedule: a limited account is re-probed at
 # most every 15 minutes instead of slipping to the 12h/6h checkpoint tail.
 Environment=NIM_RECOVERY_PROBE_MAX_INTERVAL_S=900
-ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend router --host 127.0.0.1 --port 8011 --max-concurrency 8
+ExecStart=__PYTHON__ -m nim_openai --backend router --host 127.0.0.1 --port __ROUTER_PORT__ --max-concurrency 8
+StandardOutput=append:__LOGS__/router.log
+StandardError=append:__LOGS__/router.log
 Restart=on-failure
 RestartSec=5
 

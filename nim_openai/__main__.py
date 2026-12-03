@@ -8,10 +8,12 @@ import uvicorn
 
 from .config import (
     DEFAULT_MAX_TOKENS,
+    DEFAULT_PORT,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_SEED,
     Config,
 )
+from .deploy_ports import DEFAULT_NODE, text_proxy_url
 from .models import model_by_public_id
 from .nim_provider_settings import DEFAULT_SETTINGS_FILE
 from .server import create_app
@@ -24,7 +26,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--backend", choices=["playground", "nim", "router"], default="playground")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("NIM_PORT", str(DEFAULT_PORT)))
+    )
     r = parser.add_argument_group("router backend")
     r.add_argument("--router-instances-dir", default=os.environ.get("NIM_ROUTER_INSTANCES_DIR", "~/.local/share/nim-openai/instances"))
     r.add_argument(
@@ -113,8 +117,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--proxy",
         default=None,
         help=(
-            "HTTP proxy for upstream NVIDIA requests only, e.g. "
-            "http://127.0.0.1:17897"
+            "HTTP proxy for upstream Playground requests only, e.g. "
+            + text_proxy_url(DEFAULT_NODE)
+            + ". Defaults to NIM_PH_PROXY or the deployment's ph01 listener; "
+            "the official NIM backend keeps its direct/environment-proxy behavior."
         ),
     )
     s.add_argument("--connect-timeout", type=float, default=15.0)
@@ -192,7 +198,11 @@ def main() -> None:
         allow_unverified_model=args.allow_unverified_model,
         nim_monitor_probe_key=args.monitor_probe_key,
         max_concurrency=args.max_concurrency,
-        proxy=args.proxy,
+        proxy=(
+            os.environ.get("NIM_PH_PROXY", text_proxy_url(DEFAULT_NODE))
+            if args.backend == "playground"
+            else None
+        ) if args.proxy is None else args.proxy,
         connect_timeout=args.connect_timeout,
         read_timeout=args.read_timeout,
         mint_timeout=args.mint_timeout,

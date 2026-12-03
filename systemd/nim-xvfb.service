@@ -4,11 +4,12 @@ After=basic.target
 
 [Service]
 Type=simple
+WorkingDirectory=__RELEASE__
 Environment=HOME=%h
 Environment=NIM_DISPLAY=:99
-Environment=NIM_XVFB_DIR=%h/.local/share/nim-openai/xvfb
-ExecStartPre=/home/pc/projects/intercept_nvidia_nim_web/scripts/xvfb-prestart.sh
-ExecStart=/usr/bin/Xvfb :99 -screen 0 1440x900x24 -nolisten tcp -auth %h/.local/share/nim-openai/xvfb/Xauthority -noreset
+Environment=NIM_XVFB_DIR=__RUNTIME__/xvfb
+ExecStartPre=__RELEASE__/scripts/xvfb-prestart.sh
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1440x900x24 -nolisten tcp -auth __RUNTIME__/xvfb/Xauthority -noreset
 Restart=always
 RestartSec=5
 

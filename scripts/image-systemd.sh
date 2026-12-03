@@ -3,25 +3,34 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ROOT=$PWD
-UNIT_DIR=${NIM_IMAGE_UNIT_DIR:-"$ROOT/.tmp/systemd/user"}
-PORT_BASE=${NIM_IMAGE_PORT_BASE:-21240}
-RUNTIME=${NIM_IMAGE_RUNTIME_DIR:-"$ROOT/.tmp"}
-PYTHON=${NIM_IMAGE_SYSTEMD_PYTHON:-${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}}
-
 if [ "${1:-}" != "--render-only" ] || [ "$#" -ne 1 ]; then
     printf 'only --render-only is supported; installation requires a separate review\n' >&2
     exit 1
 fi
 
+ROOT=${FREEROUTER_ROOT:-$PWD}
+RELEASE=${FREEROUTER_RELEASE:-${NIM_IMAGE_RELEASE_DIR:-"$ROOT/current/images"}}
+COMPONENT=${FREEROUTER_COMPONENT:-images}
+[ "$COMPONENT" = images ] || { printf 'images renderer requires FREEROUTER_COMPONENT=images\n' >&2; exit 1; }
+UNIT_DIR=${FREEROUTER_UNIT_DIR:-${NIM_IMAGE_UNIT_DIR:-${TTFT_MONITOR_UNIT_DIR:-"$ROOT/.tmp/systemd/user"}}}
+RUNTIME=${FREEROUTER_RUNTIME_DIR:-${NIM_IMAGE_RUNTIME_DIR:-"$ROOT/runtime/images"}}
+CONFIG=${FREEROUTER_CONFIG_DIR:-"$ROOT/config"}
+LOGS=${FREEROUTER_LOGS_DIR:-"$ROOT/logs"}
+PORT_BASE=${FREEROUTER_IMAGE_PORT_BASE:-${NIM_IMAGE_PORT_BASE:-}}
+PYTHON=${FREEROUTER_PYTHON:-${NIM_IMAGE_SYSTEMD_PYTHON:-${NIM_IMAGE_PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}}}
+
 args=(
-    --root "$ROOT"
+    --root "$RELEASE"
     --runtime "$RUNTIME"
+    --config "$CONFIG"
+    --logs "$LOGS"
     --unit-dir "$UNIT_DIR"
     --python "$PYTHON"
-    --port-base "$PORT_BASE"
     --display "${NIM_IMAGE_DISPLAY:-:13}"
 )
+if [ -n "$PORT_BASE" ]; then
+    args+=(--port-base "$PORT_BASE")
+fi
 if [ -n "${NIM_IMAGE_EGRESS_SOURCE:-}" ]; then
     args+=(--egress-source "$NIM_IMAGE_EGRESS_SOURCE")
 fi

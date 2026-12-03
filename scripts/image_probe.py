@@ -16,7 +16,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from nim_openai.image_models import IMAGE_MODELS
-from scripts.image_node import ports_for_base
+from scripts.image_node import DEFAULT_PORT_BASE, ports_for_base
 
 
 def probe(
@@ -110,8 +110,11 @@ def main() -> None:
         parser.error("--require-frozen requires --require-idle")
     base_url = args.base_url
     if base_url is None:
-        base = int(os.environ.get("NIM_IMAGE_PORT_BASE", "21240"))
-        port = args.port or ports_for_base(base)[0]["provider"]
+        override = os.environ.get("NIM_IMAGE_PORT_BASE")
+        base = int(override) if override is not None else DEFAULT_PORT_BASE
+        port = args.port or ports_for_base(
+            base, allow_nonproduction=override is not None
+        )[0]["provider"]
         base_url = f"http://127.0.0.1:{port}"
     key_path = args.key_file or Path(os.environ.get(
         "NIM_IMAGE_API_KEY_FILE", str(ROOT / ".tmp/image-api-key")
