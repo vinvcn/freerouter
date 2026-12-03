@@ -58,6 +58,7 @@ NEBULA_POLL_INTERVAL_S = float(os.environ.get("NIM_NEBULA_POLL_INTERVAL_S", "30"
 NEBULA_CHECK_TIMEOUT_S = float(os.environ.get("NIM_NEBULA_CHECK_TIMEOUT_S", "5"))
 NEBULA_KNOWN_CHUNKS = (
     "chunks/2byb0u2k1gvgd.js",
+    "chunks/0zm327vdmyxvy.js",
     "chunks/2pu-5ges11duc.js",
 )
 
@@ -1426,16 +1427,22 @@ def classify_nebula(state: dict | None) -> dict:
 class NebulaPageCDP:
     """One bounded read-only page connection; never a browser-level session."""
 
-    def __init__(self, ws_url: str) -> None:
+    def __init__(self, ws_url: str, *, deadline: float | None = None) -> None:
+        self.deadline = (
+            time.monotonic() + NEBULA_CHECK_TIMEOUT_S + 3
+            if deadline is None else deadline
+        )
         self.ws = websocket.create_connection(
             ws_url, timeout=NEBULA_CHECK_TIMEOUT_S, suppress_origin=True,
         )
-        # The page connection is short-lived; never wait indefinitely to close.
-        self.ws.sock.settimeout(1)
         self.ids = itertools.count(1)
         self.scripts: dict[str, str] = {}
 
     def call(self, method: str, params: dict | None = None) -> dict:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Nebula page read exceeded its total deadline")
+        self.ws.sock.settimeout(min(1, remaining))
         request_id = next(self.ids)
         self.ws.send(json.dumps({"id": request_id, "method": method,
                                  "params": params or {}}))
@@ -1510,17 +1517,21 @@ class NebulaPageCDP:
 
 
 def read_nebula_state(cfg: dict, model: str) -> dict:
-    """Bound one page read without involving the wrapper's request threads."""
-    future = _nebula_executor.submit(_read_nebula_state, cfg, model)
-    return future.result(timeout=NEBULA_CHECK_TIMEOUT_S + 3)
+    """Read on the caller's bounded poller thread, never re-queue to its pool."""
+    return _read_nebula_state(cfg, model)
 
 
 def _read_nebula_state(cfg: dict, model: str) -> dict:
-    """Read an existing page through its own endpoint, then disconnect.
+    """Read a page on the poller thread with a bounded total wait.
+
+    Each socket operation has a timeout; this deadline prevents many page
+    reads from exceeding one poll interval. ``read_nebula_state`` must never
+    submit this function back to the same pool that is waiting for it.
 
     This never shares or replaces the wrapper's browser-level CDP connection.
     No call installs code, schedules a frame or sends a model request.
     """
+    deadline = time.monotonic() + NEBULA_CHECK_TIMEOUT_S + 3
     public_model = model_by_public_id(model)
     if public_model is None:
         raise ValueError(f"Unknown Playground model: {model}")
@@ -1536,7 +1547,7 @@ def _read_nebula_state(cfg: dict, model: str) -> dict:
     ws_url = page.get("webSocketDebuggerUrl")
     if not ws_url:
         raise ValueError("Playground 页面没有 CDP 地址")
-    cdp = NebulaPageCDP(ws_url)
+    cdp = NebulaPageCDP(ws_url, deadline=deadline)
     try:
         state = cdp.evaluate(NEBULA_RAF_STATE_JS).get("value")
         result = state if isinstance(state, dict) else {"installed": False}
@@ -1570,12 +1581,25 @@ def check_nebula(cfg: dict, health: dict | None) -> dict:
         else:
             result.update(status="unverified", reason="页面冻结，尚无有效验证")
     else:
+        verified = {
+            key: previous[key]
+            for key in ("status", "reason", "chunk", "verified_ts")
+            if key in previous
+        } if previous.get("status") in {
+            "ok", "missing", "unknown_chunk", "resumed", "callbacks",
+        } else None
         try:
             result = classify_nebula(read_nebula_state(cfg, key[1]))
         except Exception as exc:  # one CDP failure never blocks other nodes
-            result = {"status": "unverified",
-                      "reason": f"只读检测失败：{type(exc).__name__}"}
-        if result["status"] == "ok":
+            if verified is not None:
+                result = {
+                    **verified,
+                    "reason": f"{verified['reason']}（本轮只读检测超时，保留上次结果）",
+                }
+            else:
+                result = {"status": "unverified",
+                          "reason": f"只读检测失败：{type(exc).__name__}"}
+        if result["status"] == "ok" and verified is None:
             result["verified_ts"] = now
         elif previous.get("status") == "ok":
             result["verified_ts"] = previous.get("verified_ts")

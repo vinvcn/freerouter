@@ -20,6 +20,7 @@ NEBULA_RAF_INSTALL_JS = r"""(() => {
   // Any other source still fails open; never infer Nebula from minified names.
   const chunkSources = [
     'chunks/2byb0u2k1gvgd.js',
+    'chunks/0zm327vdmyxvy.js',
     'chunks/2pu-5ges11duc.js',
   ];
   const chunkSource = chunkSources[0];

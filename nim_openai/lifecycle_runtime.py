@@ -688,6 +688,48 @@ class LocalRuntime(BaseRuntime):
 class SystemdRuntime(BaseRuntime):
     """Drive the installed user units without touching any other model."""
 
+    def write_node_env(self, node: NodeSpec) -> Path:
+        """Initialize the Chrome unit env before its first systemd start."""
+        target = self.config.node_dir(node) / "env"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        values: dict[str, str] = {}
+        try:
+            for line in target.read_text(encoding="utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key and not key.startswith("#"):
+                    values[key.strip()] = value.strip()
+        except OSError:
+            pass
+        display = values.get("NIM_DISPLAY", ":99")
+        xauthority = values.get(
+            "NIM_XAUTHORITY",
+            str(self.config.data_root / "xvfb" / "Xauthority"),
+        )
+        values.update({
+            "NIM_INSTANCE": node.chrome_instance,
+            "NIM_INSTANCE_DIR": str(self.config.node_dir(node)),
+            "NIM_INSTANCE_LABEL": node.chrome_instance,
+            "NIM_PH_CHROME_PROFILE": str(self.config.chrome_profile(node)),
+            "NIM_PH_CHROME_PORT": str(node.cdp_port),
+            "NIM_PH_PROXY": node.proxy,
+            "NIM_NODE_LABEL": node.label,
+            "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
+            "NIM_DISPLAY": display,
+            "NIM_XAUTHORITY": xauthority,
+            "NIM_PLAYGROUND_PAGES_FILE": str(self.config.pages_file(node)),
+            "NIM_NEBULA_PAUSE": "1" if node.nebula_pause else "0",
+            "NIM_NEBULA_PAUSE_PAGES": (
+                ",".join(node.nebula_pause_models)
+                if node.nebula_pause_models is not None else ""
+            ),
+        })
+        body = "".join(f"{key}={value}\n" for key, value in sorted(values.items()))
+        tmp = target.with_name(f".env.{os.getpid()}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        tmp.chmod(0o600)
+        os.replace(tmp, target)
+        return target
+
     def _run(self, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             args,
@@ -739,6 +781,7 @@ class SystemdRuntime(BaseRuntime):
     def start_node_chrome(
         self, node: NodeSpec, models: list[ModelSpec],
     ) -> None:
+        self.write_node_env(node)
         self.write_node_pages(node, models)
         unit = self._chrome_unit(node)
         active = self._active(unit)
@@ -865,9 +908,11 @@ def load_config(path: str | Path) -> LifecycleConfig:
         )
         for item in raw.get("models") or []
     )
-    if len(nodes) != 4:
-        raise ValueError("lifecycle config must declare exactly four nodes")
+    if not nodes:
+        raise ValueError("lifecycle config must declare at least one node")
     node_ids = {node.id for node in nodes}
+    if len(node_ids) != len(nodes):
+        raise ValueError("lifecycle node ids must be unique")
     for model in models:
         if set(model.ports) != node_ids:
             raise ValueError(

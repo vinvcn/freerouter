@@ -17,6 +17,7 @@ from nim_openai.lifecycle_runtime import (
     LocalRuntime,
     ModelSpec,
     NodeSpec,
+    SystemdRuntime,
     load_config,
 )
 
@@ -505,6 +506,63 @@ def test_load_config_validates_port_coverage(tmp_path) -> None:
         load_config(path)
 
 
+def test_load_config_accepts_ten_nodes_and_preserves_existing_state(
+    tmp_path,
+) -> None:
+    node_ids = [*NODE_IDS, *(f"hk{index:02d}" for index in range(1, 6)), "jp01"]
+    raw = {
+        "runtime": "local",
+        "data_root": str(tmp_path / "data"),
+        "runtime_root": str(tmp_path / "runtime"),
+        "nodes": [
+            {
+                "id": node,
+                "label": node.upper(),
+                "chrome_instance": f"kimi-k3.1-pro-{node}",
+                "cdp_port": 9333 + index,
+                "proxy": f"http://127.0.0.1:{17897 + index}",
+            }
+            for index, node in enumerate(node_ids)
+        ],
+        "models": [
+            {
+                "public_id": KIMI,
+                "instance_slug": "kimi-k3.1-pro",
+                "page_url": "https://example/playground",
+                "page_url_substr": "example",
+                "instance_style": "retained",
+                "initial_enabled": True,
+                "ports": {node: 8000 + index for index, node in enumerate(node_ids)},
+            }
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    expanded = load_config(path)
+    assert len(expanded.nodes) == 10
+    assert set(expanded.models[0].ports) == set(node_ids)
+
+    store = LifecycleStore(expanded)
+    for node in expanded.nodes:
+        store.models[KIMI]["nodes"][node.id]["phase"] = "ready"
+    store.models[KIMI]["phase"] = "ready"
+    store.models[KIMI]["ever_ready"] = True
+    store.save_status()
+
+    raw["nodes"] = raw["nodes"][:4]
+    raw["models"][0]["ports"] = {
+        node: port for node, port in raw["models"][0]["ports"].items()
+        if node in NODE_IDS
+    }
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    contracted = load_config(path)
+    restored = LifecycleStore(contracted)
+    assert len(restored.models[KIMI]["nodes"]) == 4
+    assert restored.models[KIMI]["phase"] == "ready"
+    assert restored.models[KIMI]["ever_ready"] is True
+
+
 def test_controller_restart_preserves_ready_data_plane(tmp_path, monkeypatch) -> None:
     config = make_config(tmp_path)
     runtime = FakeRuntime(config)
@@ -769,6 +827,31 @@ def test_restart_requires_ready_model(tmp_path) -> None:
     manager = LifecycleManager(config, runtime=FakeRuntime(config))
     with pytest.raises(ValueError, match="enable"):
         manager.restart(KIMI)
+
+
+def test_systemd_initializes_new_node_chrome_env(tmp_path) -> None:
+    config = make_config(tmp_path)
+    runtime = SystemdRuntime(config)
+    node = config.nodes[0]
+
+    path = runtime.write_node_env(node)
+    values = dict(
+        line.split("=", 1)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert path == config.node_dir(node) / "env"
+    assert values["NIM_INSTANCE"] == node.chrome_instance
+    assert values["NIM_PH_CHROME_PORT"] == str(node.cdp_port)
+    assert values["NIM_PH_PROXY"] == node.proxy
+    assert values["NIM_DISPLAY"] == ":99"
+    assert values["NIM_XAUTHORITY"] == str(config.data_root / "xvfb" / "Xauthority")
+    assert values["NIM_PH_CHROME_PROFILE"] == str(config.chrome_profile(node))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    path.write_text(path.read_text() + "NIM_MONITOR_PROBE_KEY=private-test-key\n")
+    runtime.write_node_env(node)
+    assert "NIM_MONITOR_PROBE_KEY=private-test-key\n" in path.read_text()
 
 
 def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> None:

@@ -41,6 +41,11 @@ function requestLegacy(callback) {
   try { return context.requestAnimationFrame(callback); }
   finally { context.requestSource = ''; }
 }
+function requestCurrent(callback) {
+  context.requestSource = 'at https://build.nvidia.com/_next/static/chunks/0zm327vdmyxvy.js:1:8000';
+  try { return context.requestAnimationFrame(callback); }
+  finally { context.requestSource = ''; }
+}
 function requestOther(callback) {
   context.requestSource = 'at https://example.invalid/other.js:1:1';
   try { return context.requestAnimationFrame(callback); }
@@ -111,6 +116,19 @@ assert.equal(native.has(cancelledId), false);
 context.__nebulaRafControl.pause();
 context.__nebulaRafControl.resume();
 assert.equal(cancelledFrames, 0);
+
+// The current compact Nebula build has the same rAF/cancel ownership. Pause it
+// without affecting unrelated callbacks that must stay native.
+let currentFrames = 0;
+requestCurrent(() => { currentFrames++; });
+const beforeCurrentPause = state().otherCallbacks;
+context.__nebulaRafControl.pause();
+for (const id of [...native.keys()]) step(id);
+assert.equal(currentFrames, 0);
+requestOther(() => {});
+for (const id of [...native.keys()]) step(id);
+assert(state().otherCallbacks > beforeCurrentPause);
+context.__nebulaRafControl.resume();
 
 // Unknown chunks fail open and are never retained by the targeted pause.
 const beforeUnknownPause = state().otherCallbacks;

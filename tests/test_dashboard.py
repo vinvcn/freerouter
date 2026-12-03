@@ -2138,6 +2138,36 @@ def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
     assert dash.nebula_state[("beta", dash.DEFAULT_MODEL)]["status"] == "ok"
 
 
+def test_nebula_read_does_not_requeue_to_polling_pool(dash, monkeypatch) -> None:
+    expected = {"installed": True, "paused": True}
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda cfg, model: expected)
+    monkeypatch.setattr(dash._nebula_executor, "submit", lambda *_: (_ for _ in ()).throw(
+        AssertionError("poller work must not be submitted to its own pool")
+    ))
+    assert dash.read_nebula_state({}, dash.DEFAULT_MODEL) is expected
+
+
+def test_nebula_read_timeout_preserves_last_verified_state(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {
+        "status": "ok", "reason": "Nebula 回调为 0",
+        "chunk": "chunks/known.js", "verified_ts": 99.0,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+        TimeoutError("CDP read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert result["chunk"] == "chunks/known.js"
+    assert result["verified_ts"] == 99.0
+    assert "本轮只读检测超时" in result["reason"]
+
+    dash.nebula_state[key]["status"] = "unknown_chunk"
+    dash.nebula_state[key]["reason"] = "站点更新，优化未生效"
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unknown_chunk"
+
+
 def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
     step = "playground/stepfun-ai/step-5-preview"
     assert dash.nebula_enabled({"nebula_pause": False}, step) is False
@@ -2160,7 +2190,8 @@ def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None
     calls = []
 
     class FakePageCDP:
-        def __init__(self, url):
+        def __init__(self, url, *, deadline=None):
+            assert deadline is not None
             calls.append(url)
         def evaluate(self, expression):
             assert expression == dash.NEBULA_RAF_STATE_JS
