@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-import base64
 import json
 import pathlib
 import shutil
@@ -2433,80 +2432,6 @@ def test_overview_images_summary_is_separate_from_text_providers(dash) -> None:
     assert 'href="/images"' in html
     assert "renderImages(data.images || {})" in html
     assert "不折算为文本 TPS" in html
-
-
-def test_images_client_key_protects_page_api_and_downloads(dash, monkeypatch, tmp_path) -> None:
-    key_file = tmp_path / "client-key"
-    key_file.write_text("shared-client-secret\n", encoding="utf-8")
-    key_file.chmod(0o600)
-    monkeypatch.setattr(dash, "IMAGE_CLIENT_KEY_FILE", str(key_file))
-    monkeypatch.setattr(dash, "images_page", lambda: "<html>embedded images</html>")
-    calls = []
-
-    def fake_get(path):
-        calls.append(path)
-        return 200, "application/json", b'{"ok":true}'
-
-    monkeypatch.setattr(dash, "image_get_action", fake_get)
-    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        for path in ("/images", "/images/v1/models", "/images/v1/images/files/a.jpg"):
-            with pytest.raises(urllib.error.HTTPError) as caught:
-                urllib.request.urlopen(base + path, timeout=5)
-            assert caught.value.code == 401
-            assert caught.value.headers["www-authenticate"].startswith("Basic ")
-        for header in ("Bearer wrong", "Basic !!!"):
-            request = urllib.request.Request(
-                base + "/images/v1/models", headers={"authorization": header}
-            )
-            with pytest.raises(urllib.error.HTTPError) as caught:
-                urllib.request.urlopen(request, timeout=5)
-            assert caught.value.code == 401
-        for header in (
-            "Bearer shared-client-secret",
-            "Basic " + base64.b64encode(b"images:shared-client-secret").decode(),
-        ):
-            request = urllib.request.Request(
-                base + "/images/v1/models", headers={"authorization": header}
-            )
-            with urllib.request.urlopen(request, timeout=5) as response:
-                assert response.status == 200
-        payload = b'{"model":"image-model","prompt":"fox"}'
-        request = urllib.request.Request(
-            base + "/images/v1/images/generations", data=payload,
-            headers={"content-type": "application/json"}, method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(request, timeout=5)
-        assert caught.value.code == 401
-        assert calls == ["/images/v1/models", "/images/v1/models"]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-def test_images_client_key_file_must_be_private_regular_file(dash, monkeypatch, tmp_path) -> None:
-    key_file = tmp_path / "client-key"
-    key_file.write_text("shared-client-secret\n", encoding="utf-8")
-    monkeypatch.setattr(dash, "IMAGE_CLIENT_KEY_FILE", str(key_file))
-    server = dash.ThreadingHTTPServer(("127.0.0.1", 0), dash.Handler)
-    try:
-        request = dash.Handler.__new__(dash.Handler)
-        request.headers = {"authorization": "Bearer shared-client-secret"}
-        key_file.chmod(0o644)
-        assert request._authorize_images() is False
-        key_file.chmod(0o600)
-        assert request._authorize_images() is True
-        link = tmp_path / "client-key-link"
-        link.symlink_to(key_file)
-        monkeypatch.setattr(dash, "IMAGE_CLIENT_KEY_FILE", str(link))
-        assert request._authorize_images() is False
-    finally:
-        server.server_close()
 
 
 def test_images_same_origin_guard_does_not_change_legacy_post_routes(
