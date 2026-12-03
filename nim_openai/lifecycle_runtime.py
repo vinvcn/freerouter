@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,6 +159,7 @@ class LifecycleConfig:
             "NIM_PH_PROXY": node.proxy,
             "NIM_CDP_WS_FILE": str(self.ws_file(node)),
             "NIM_CHROME_INSTANCE": node.chrome_instance,
+            "NIM_PH_CHROME_PORT": str(node.cdp_port),
             "NIM_TAB_LABEL": f"{model.public_id} | {node.label}",
             "NIM_PLAYGROUND_PAGES_FILE": str(self.pages_file(node)),
             "NIM_ALLOW_UNVERIFIED_MODEL": "1",
@@ -929,6 +931,23 @@ def load_config(path: str | Path) -> LifecycleConfig:
         if overlap:
             raise ValueError(f"model ports overlap: {sorted(overlap)}")
         model_ports.update(model.ports.values())
+    listeners: dict[int, str] = {}
+    for node in nodes:
+        try:
+            proxy_port = urllib.parse.urlsplit(node.proxy).port
+        except ValueError as exc:
+            raise ValueError(f"invalid proxy URL for {node.id}") from exc
+        if proxy_port is None:
+            raise ValueError(f"proxy URL for {node.id} must include a port")
+        for kind, port in (("CDP", node.cdp_port), ("proxy", proxy_port)):
+            if port in listeners:
+                raise ValueError(f"listening port {port} is shared by multiple resources")
+            listeners[port] = f"{node.id} {kind}"
+    for model in models:
+        for node_id, port in model.ports.items():
+            if port in listeners:
+                raise ValueError(f"listening port {port} is shared by multiple resources")
+            listeners[port] = f"{model.public_id} {node_id}"
     data_root = Path(
         str(raw.get("data_root") or "~/.local/share/nim-openai")
     ).expanduser()

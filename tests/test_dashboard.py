@@ -167,6 +167,35 @@ def test_discover_reads_instance_envs(dash) -> None:
     assert by_name["beta"]["freeze_enabled"] is True
 
 
+def test_managed_wrapper_env_exposes_cdp_port_to_dashboard(
+    dash, tmp_path,
+) -> None:
+    from nim_openai.lifecycle_runtime import LifecycleConfig, ModelSpec, NodeSpec
+    from scripts.nim_dashboard import discover
+
+    root = tmp_path / "expanded"
+    node = NodeSpec(
+        id="hk01", label="Hong Kong-01", chrome_instance="kimi-k3.1-pro-hk01",
+        cdp_port=9337, proxy="http://127.0.0.1:17901",
+    )
+    model = ModelSpec(
+        public_id=dash.DEFAULT_MODEL, instance_slug="kimi-k3.1-pro", label="Kimi",
+        page_url="https://example", page_url_substr="example",
+        ports={"hk01": 8004}, instance_style="retained",
+    )
+    config = LifecycleConfig(
+        data_root=root, runtime_root=root, repo_root=ROOT, runtime="systemd",
+        nodes=(node,), models=(model,),
+    )
+    from nim_openai.lifecycle_runtime import BaseRuntime
+
+    BaseRuntime(config).write_env(model, node)
+    dash.INSTANCES_DIR = str(root / "instances")
+    discovered = next(item for item in discover() if item["name"].endswith("hk01"))
+    assert discovered["cdp_port"] == "9337"
+    assert discovered["chrome_instance"] == node.chrome_instance
+
+
 def test_discover_honors_explicit_freeze_opt_out(dash) -> None:
     instance = pathlib.Path(dash.INSTANCES_DIR) / "gamma"
     instance.mkdir()
@@ -2213,6 +2242,14 @@ def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
     assert result["status"] == "ok"
     assert "ConnectionRefusedError" in result["reason"]
     assert "超时" not in result["reason"]
+
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    first = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    second = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert first["reason"] == second["reason"]
+    assert second["reason"].count("本轮只读检测失败") == 1
 
 
 def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:

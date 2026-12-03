@@ -568,6 +568,30 @@ def test_load_config_rejects_wrapper_port_shared_between_models(tmp_path) -> Non
         load_config(path)
 
 
+def test_load_config_rejects_cross_resource_port_collision(tmp_path) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": "http://127.0.0.1:17897",
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi",
+            "page_url": "https://example", "page_url_substr": "example",
+            "ports": {"ph01": 9333},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared by multiple resources"):
+        load_config(path)
+
+    raw["models"][0]["ports"]["ph01"] = 17897
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared by multiple resources"):
+        load_config(path)
+
+
 def test_load_config_accepts_ten_nodes_and_preserves_existing_state(
     tmp_path,
 ) -> None:
@@ -1006,6 +1030,7 @@ def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> Non
     )
     assert values["NIM_ALLOW_UNVERIFIED_MODEL"] == "1"
     assert values["NIM_LIFECYCLE_MANAGED"] == "1"
+    assert values["NIM_PH_CHROME_PORT"] == str(node.cdp_port)
     key = values["NIM_MONITOR_PROBE_KEY"]
     assert len(key) == 64
     assert path.stat().st_mode & 0o777 == 0o600

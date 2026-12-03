@@ -1597,6 +1597,10 @@ def check_nebula(cfg: dict, health: dict | None) -> dict:
         } if previous.get("status") in {
             "ok", "missing", "unknown_chunk", "resumed", "callbacks",
         } else None
+        if verified is not None:
+            verified["reason"] = previous.get(
+                "verified_reason", verified["reason"],
+            )
         try:
             result = classify_nebula(read_nebula_state(cfg, key[1]))
             if result["status"] == "ok":
@@ -1605,6 +1609,7 @@ def check_nebula(cfg: dict, health: dict | None) -> dict:
             if verified is not None:
                 result = {
                     **verified,
+                    "verified_reason": verified["reason"],
                     "reason": (
                         f"{verified['reason']}（本轮只读检测失败："
                         f"{type(exc).__name__}，保留上次结果）"
