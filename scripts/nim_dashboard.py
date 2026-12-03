@@ -1432,8 +1432,10 @@ class NebulaPageCDP:
             time.monotonic() + NEBULA_CHECK_TIMEOUT_S + 3
             if deadline is None else deadline
         )
+        remaining = max(0.001, self.deadline - time.monotonic())
         self.ws = websocket.create_connection(
-            ws_url, timeout=NEBULA_CHECK_TIMEOUT_S, suppress_origin=True,
+            ws_url, timeout=min(NEBULA_CHECK_TIMEOUT_S, remaining),
+            suppress_origin=True,
         )
         self.ids = itertools.count(1)
         self.scripts: dict[str, str] = {}
@@ -1447,6 +1449,10 @@ class NebulaPageCDP:
         self.ws.send(json.dumps({"id": request_id, "method": method,
                                  "params": params or {}}))
         while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Nebula page read exceeded its total deadline")
+            self.ws.sock.settimeout(min(1, remaining))
             message = json.loads(self.ws.recv())
             if message.get("method") == "Debugger.scriptParsed":
                 script = message.get("params") or {}
@@ -1538,7 +1544,10 @@ def _read_nebula_state(cfg: dict, model: str) -> dict:
     port = _nebula_cdp_ports.get(cfg.get("chrome_instance") or cfg["name"])
     if port is None:
         raise ValueError("共享 Chrome 的 CDP 端口尚未发现")
-    targets = _fetch_json(f"http://127.0.0.1:{port}/json/list")
+    remaining = max(0.001, deadline - time.monotonic())
+    targets = _fetch_json(
+        f"http://127.0.0.1:{port}/json/list", timeout=min(2.0, remaining),
+    )
     page = next((target for target in targets
                  if target.get("type") == "page"
                  and public_model.page_url_substr in (target.get("url") or "")), None)
@@ -1590,19 +1599,20 @@ def check_nebula(cfg: dict, health: dict | None) -> dict:
         } else None
         try:
             result = classify_nebula(read_nebula_state(cfg, key[1]))
+            if result["status"] == "ok":
+                result["verified_ts"] = now
         except Exception as exc:  # one CDP failure never blocks other nodes
             if verified is not None:
                 result = {
                     **verified,
-                    "reason": f"{verified['reason']}（本轮只读检测超时，保留上次结果）",
+                    "reason": (
+                        f"{verified['reason']}（本轮只读检测失败："
+                        f"{type(exc).__name__}，保留上次结果）"
+                    ),
                 }
             else:
                 result = {"status": "unverified",
                           "reason": f"只读检测失败：{type(exc).__name__}"}
-        if result["status"] == "ok" and verified is None:
-            result["verified_ts"] = now
-        elif previous.get("status") == "ok":
-            result["verified_ts"] = previous.get("verified_ts")
         result["frozen"] = False
     result.update(checked_ts=now, frozen=frozen)
     nebula_state[key] = result

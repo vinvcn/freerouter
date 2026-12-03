@@ -154,21 +154,22 @@ def test_node_selection_defaults_on_for_all_playgrounds_with_legacy_override():
 
 def test_lifecycle_passes_only_the_selected_node_model(monkeypatch, tmp_path):
     nodes = tuple(NodeSpec(
-        id=node, label=node, chrome_instance=node, cdp_port=1,
-        proxy="http://proxy", nebula_pause_models=(KIMI.public_id,) if index == 0 else (),
+        id=node, label=node, chrome_instance=node, cdp_port=23000 + index,
+        proxy=f"http://proxy:{24000 + index}",
+        nebula_pause_models=(KIMI.public_id,) if index == 0 else (),
     ) for index, node in enumerate(("ph01", "vietnam01", "malaysia01", "thailand01")))
     raw = {
         "runtime": "local", "data_root": str(tmp_path / "data"),
         "nodes": [
             {"id": node.id, "label": node.label, "chrome_instance": node.id,
-             "cdp_port": 1, "proxy": "http://proxy",
+             "cdp_port": node.cdp_port, "proxy": node.proxy,
              "nebula_pause_models": list(node.nebula_pause_models)}
             for node in nodes
         ],
         "models": [
             {"public_id": KIMI.public_id, "instance_slug": "kimi",
              "page_url": KIMI.page_url, "page_url_substr": KIMI.page_url_substr,
-             "ports": {node.id: 1 for node in nodes}}
+             "ports": {node.id: 25000 + index for index, node in enumerate(nodes)}}
         ],
     }
     path = tmp_path / "config.json"
@@ -194,13 +195,13 @@ def test_lifecycle_defaults_on_for_new_and_future_playground_models(monkeypatch,
         "runtime": "local", "data_root": str(tmp_path / "data"),
         "nodes": [
             {"id": node, "label": node, "chrome_instance": node,
-             "cdp_port": 1, "proxy": "http://proxy"}
-            for node in ("ph01", "vietnam01", "malaysia01", "thailand01")
+             "cdp_port": 23000 + index, "proxy": f"http://proxy:{24000 + index}"}
+            for index, node in enumerate(("ph01", "vietnam01", "malaysia01", "thailand01"))
         ],
         "models": [
             {"public_id": KIMI.public_id, "instance_slug": "kimi",
              "page_url": KIMI.page_url, "page_url_substr": KIMI.page_url_substr,
-             "ports": {node: 1 for node in ("ph01", "vietnam01", "malaysia01", "thailand01")}}
+             "ports": {node: 25000 + index for index, node in enumerate(("ph01", "vietnam01", "malaysia01", "thailand01"))}}
         ],
     }
     path = tmp_path / "config.json"

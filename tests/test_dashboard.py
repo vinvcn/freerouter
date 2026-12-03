@@ -2147,25 +2147,72 @@ def test_nebula_read_does_not_requeue_to_polling_pool(dash, monkeypatch) -> None
     assert dash.read_nebula_state({}, dash.DEFAULT_MODEL) is expected
 
 
+def test_nebula_event_flood_cannot_exceed_total_deadline(dash, monkeypatch) -> None:
+    class FloodingSocket:
+        def __init__(self):
+            self.timeouts = []
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+        @property
+        def sock(self):
+            return self
+        def send(self, _message):
+            pass
+        def recv(self):
+            time.sleep(0.005)
+            return json.dumps({"method": "Runtime.consoleAPICalled", "params": {}})
+
+    socket = FloodingSocket()
+    monkeypatch.setattr(dash.websocket, "create_connection", lambda *args, **kwargs: socket)
+    cdp = dash.NebulaPageCDP("ws://isolated", deadline=time.monotonic() + 0.02)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="total deadline"):
+        cdp.call("Runtime.evaluate")
+    assert time.monotonic() - started < 0.2
+    assert len(socket.timeouts) > 1
+
+
 def test_nebula_read_timeout_preserves_last_verified_state(dash, monkeypatch) -> None:
     key = ("alpha", dash.DEFAULT_MODEL)
     dash.nebula_state[key] = {
         "status": "ok", "reason": "Nebula 回调为 0",
         "chunk": "chunks/known.js", "verified_ts": 99.0,
     }
-    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_: (_ for _ in ()).throw(
         TimeoutError("CDP read timed out")
     ))
     result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
     assert result["status"] == "ok"
     assert result["chunk"] == "chunks/known.js"
     assert result["verified_ts"] == 99.0
-    assert "本轮只读检测超时" in result["reason"]
+    assert "TimeoutError" in result["reason"]
 
     dash.nebula_state[key]["status"] = "unknown_chunk"
     dash.nebula_state[key]["reason"] = "站点更新，优化未生效"
     result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
     assert result["status"] == "unknown_chunk"
+
+
+def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
+    dash, monkeypatch,
+) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {"status": "missing", "reason": "控制器丢失"}
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: {
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 1,
+    })
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert result["verified_ts"] is not None
+
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+        ConnectionRefusedError("connection refused")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert "ConnectionRefusedError" in result["reason"]
+    assert "超时" not in result["reason"]
 
 
 def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
@@ -2203,7 +2250,7 @@ def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None
             calls.append("closed")
 
     monkeypatch.setattr(dash, "NebulaPageCDP", FakePageCDP)
-    monkeypatch.setattr(dash, "_fetch_json", lambda url: [
+    monkeypatch.setattr(dash, "_fetch_json", lambda url, timeout=2.0: [
         {"type": "page", "url": "https://build.nvidia.com/stepfun-ai/step-5-preview/playground",
          "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/step"},
     ])

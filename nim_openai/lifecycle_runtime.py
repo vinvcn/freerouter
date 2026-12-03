@@ -913,11 +913,22 @@ def load_config(path: str | Path) -> LifecycleConfig:
     node_ids = {node.id for node in nodes}
     if len(node_ids) != len(nodes):
         raise ValueError("lifecycle node ids must be unique")
+    for field in ("chrome_instance", "cdp_port", "proxy"):
+        values = [getattr(node, field) for node in nodes]
+        if len(set(values)) != len(values):
+            raise ValueError(f"lifecycle node {field} values must be unique")
+    model_ports: set[int] = set()
     for model in models:
         if set(model.ports) != node_ids:
             raise ValueError(
                 f"{model.public_id}: ports must cover exactly {sorted(node_ids)}"
             )
+        if len(set(model.ports.values())) != len(nodes):
+            raise ValueError(f"{model.public_id}: node ports must be unique")
+        overlap = model_ports.intersection(model.ports.values())
+        if overlap:
+            raise ValueError(f"model ports overlap: {sorted(overlap)}")
+        model_ports.update(model.ports.values())
     data_root = Path(
         str(raw.get("data_root") or "~/.local/share/nim-openai")
     ).expanduser()
