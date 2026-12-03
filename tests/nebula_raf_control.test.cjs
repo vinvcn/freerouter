@@ -74,6 +74,7 @@ let legacyFrames = 0;
 const legacyId = requestLegacy(() => { legacyFrames++; });
 step(legacyId);
 assert.equal(legacyFrames, 1);
+assert.equal(state().chunkSource, 'chunks/2pu-5ges11duc.js');
 assert.equal(state().legacyNebulaRequests, 1);
 assert.equal(state().legacyNebulaCallbacks, 1);
 
@@ -125,6 +126,8 @@ const beforeCurrentPause = state().otherCallbacks;
 context.__nebulaRafControl.pause();
 for (const id of [...native.keys()]) step(id);
 assert.equal(currentFrames, 0);
+assert.equal(state().chunkSource, 'chunks/0zm327vdmyxvy.js');
+assert.equal(state().legacyNebulaRequests, 1);
 requestOther(() => {});
 for (const id of [...native.keys()]) step(id);
 assert(state().otherCallbacks > beforeCurrentPause);

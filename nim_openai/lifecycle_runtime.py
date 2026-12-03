@@ -933,8 +933,16 @@ def load_config(path: str | Path) -> LifecycleConfig:
         model_ports.update(model.ports.values())
     listeners: dict[int, str] = {}
     for node in nodes:
+        proxy = urllib.parse.urlsplit(node.proxy)
+        if (
+            proxy.scheme not in {"http", "https", "socks5", "socks5h"}
+            or proxy.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or proxy.path or proxy.query or proxy.fragment
+            or proxy.username or proxy.password
+        ):
+            raise ValueError(f"proxy for {node.id} must be a loopback URL without a path")
         try:
-            proxy_port = urllib.parse.urlsplit(node.proxy).port
+            proxy_port = proxy.port
         except ValueError as exc:
             raise ValueError(f"invalid proxy URL for {node.id}") from exc
         if proxy_port is None:
@@ -948,6 +956,19 @@ def load_config(path: str | Path) -> LifecycleConfig:
             if port in listeners:
                 raise ValueError(f"listening port {port} is shared by multiple resources")
             listeners[port] = f"{model.public_id} {node_id}"
+    service_ports = {"lifecycle control": raw.get("control_port") or 8012}
+    try:
+        router_port = urllib.parse.urlsplit(
+            str(raw.get("router_url") or "http://127.0.0.1:8011"),
+        ).port
+    except ValueError as exc:
+        raise ValueError("invalid router URL") from exc
+    if router_port is not None:
+        service_ports["router"] = router_port
+    for service, raw_port in service_ports.items():
+        port = int(raw_port)
+        if port in listeners:
+            raise ValueError(f"listening port {port} is shared with {service}")
     data_root = Path(
         str(raw.get("data_root") or "~/.local/share/nim-openai")
     ).expanduser()

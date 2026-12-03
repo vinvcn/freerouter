@@ -592,6 +592,53 @@ def test_load_config_rejects_cross_resource_port_collision(tmp_path) -> None:
         load_config(path)
 
 
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "http://127.0.0.1:17901/",
+        "http://127.0.0.1:17901/path",
+        "http://example.com:17901",
+        "http://user@127.0.0.1:17901",
+        "http://:secret@127.0.0.1:17901",
+    ],
+)
+def test_load_config_rejects_invalid_proxy_endpoint(tmp_path, proxy) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": proxy,
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi", "page_url": "https://example",
+            "page_url_substr": "example", "ports": {"ph01": 8000},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="loopback URL"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(("port", "service"), [(8011, "router"), (8012, "control")])
+def test_load_config_rejects_service_port_collision(tmp_path, port, service) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": "http://127.0.0.1:17897",
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi", "page_url": "https://example",
+            "page_url_substr": "example", "ports": {"ph01": port},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=service):
+        load_config(path)
+
+
 def test_load_config_accepts_ten_nodes_and_preserves_existing_state(
     tmp_path,
 ) -> None:

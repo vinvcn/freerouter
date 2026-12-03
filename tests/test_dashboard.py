@@ -2155,7 +2155,7 @@ def test_nebula_frozen_uses_last_verified_without_cdp(dash, monkeypatch) -> None
 
 
 def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
-    def fake_read(cfg, model):
+    def fake_read(cfg, model, *, deadline=None):
         if cfg["name"] == "alpha":
             raise OSError("CDP unavailable")
         return {"installed": True, "paused": True, "nebulaCallbacks": 0,
@@ -2169,7 +2169,7 @@ def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
 
 def test_nebula_read_does_not_requeue_to_polling_pool(dash, monkeypatch) -> None:
     expected = {"installed": True, "paused": True}
-    monkeypatch.setattr(dash, "_read_nebula_state", lambda cfg, model: expected)
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda cfg, model, **kwargs: expected)
     monkeypatch.setattr(dash._nebula_executor, "submit", lambda *_: (_ for _ in ()).throw(
         AssertionError("poller work must not be submitted to its own pool")
     ))
@@ -2203,17 +2203,18 @@ def test_nebula_event_flood_cannot_exceed_total_deadline(dash, monkeypatch) -> N
 
 def test_nebula_read_timeout_preserves_last_verified_state(dash, monkeypatch) -> None:
     key = ("alpha", dash.DEFAULT_MODEL)
+    verified_ts = time.time()
     dash.nebula_state[key] = {
         "status": "ok", "reason": "Nebula 回调为 0",
-        "chunk": "chunks/known.js", "verified_ts": 99.0,
+        "chunk": "chunks/known.js", "verified_ts": verified_ts,
     }
-    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_: (_ for _ in ()).throw(
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
         TimeoutError("CDP read timed out")
     ))
     result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
     assert result["status"] == "ok"
     assert result["chunk"] == "chunks/known.js"
-    assert result["verified_ts"] == 99.0
+    assert result["verified_ts"] == verified_ts
     assert "TimeoutError" in result["reason"]
 
     dash.nebula_state[key]["status"] = "unknown_chunk"
@@ -2227,7 +2228,7 @@ def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
 ) -> None:
     key = ("alpha", dash.DEFAULT_MODEL)
     dash.nebula_state[key] = {"status": "missing", "reason": "控制器丢失"}
-    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: {
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: {
         "installed": True, "paused": True, "nebulaCallbacks": 0,
         "nebulaRequests": 1,
     })
@@ -2235,7 +2236,7 @@ def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
     assert result["status"] == "ok"
     assert result["verified_ts"] is not None
 
-    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
         ConnectionRefusedError("connection refused")
     ))
     result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
@@ -2243,13 +2244,63 @@ def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
     assert "ConnectionRefusedError" in result["reason"]
     assert "超时" not in result["reason"]
 
-    monkeypatch.setattr(dash, "read_nebula_state", lambda *_: (_ for _ in ()).throw(
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
         TimeoutError("read timed out")
     ))
     first = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
     second = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
     assert first["reason"] == second["reason"]
     assert second["reason"].count("本轮只读检测失败") == 1
+
+
+def test_nebula_non_ok_evidence_also_expires(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {
+        "status": "missing", "reason": "控制器丢失",
+        "observed_ts": time.time() - dash.NEBULA_VERIFIED_MAX_AGE_S - 1,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unverified"
+    assert "已过期" in result["reason"]
+
+
+def test_nebula_stale_evidence_becomes_unverified(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    now = time.time()
+    dash.nebula_state[key] = {
+        "status": "ok", "reason": "Nebula 回调为 0",
+        "verified_ts": now - dash.NEBULA_VERIFIED_MAX_AGE_S - 1,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unverified"
+    assert "已过期" in result["reason"]
+    assert "verified_ts" not in result
+
+
+def test_nebula_poll_cycle_shares_one_deadline(dash, monkeypatch) -> None:
+    configs = [
+        {"name": f"node-{index}", "model": dash.DEFAULT_MODEL, "cdp_port": str(9333 + index)}
+        for index in range(18)
+    ]
+    monkeypatch.setattr(dash, "discover", lambda: configs)
+    monkeypatch.setattr(dash, "NEBULA_POLL_INTERVAL_S", 0.02)
+    deadlines = []
+    def stalled(cfg, health, *, deadline):
+        deadlines.append(deadline)
+        time.sleep(0.05)
+        raise TimeoutError("cycle deadline")
+    monkeypatch.setattr(dash, "check_nebula", stalled)
+    started = time.monotonic()
+    dash.nebula_poll_once()
+    assert time.monotonic() - started < 0.2
+    assert len(set(deadlines)) == 1
+    assert deadlines[0] - started <= 0.03
 
 
 def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:

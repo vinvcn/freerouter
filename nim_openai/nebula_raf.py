@@ -23,7 +23,7 @@ NEBULA_RAF_INSTALL_JS = r"""(() => {
     'chunks/0zm327vdmyxvy.js',
     'chunks/2pu-5ges11duc.js',
   ];
-  const chunkSource = chunkSources[0];
+  let chunkSource = null;
   const pending = new Map();
   const counts = {
     requests: 0, callbacks: 0, cancels: 0,
@@ -43,6 +43,7 @@ NEBULA_RAF_INSTALL_JS = r"""(() => {
       record.nativeId = null;
       counts.callbacks++;
       counts.nebulaCallbacks++;
+      chunkSource = record.chunkSource;
       if (record.legacy) counts.legacyNebulaCallbacks++;
       return record.callback(timestamp);
     });
@@ -119,10 +120,12 @@ NEBULA_RAF_INSTALL_JS = r"""(() => {
       });
     }
     counts.nebulaRequests++;
-    const legacy = matchedChunk !== chunkSource;
+    chunkSource = matchedChunk;
+    const legacy = matchedChunk === 'chunks/2pu-5ges11duc.js';
     if (legacy) counts.legacyNebulaRequests++;
     const record = {
-      key: ++sequence, callback, nativeId: null, legacy
+      key: ++sequence, callback, nativeId: null, legacy,
+      chunkSource: matchedChunk
     };
     if (paused) {
       counts.pausedRequests++;

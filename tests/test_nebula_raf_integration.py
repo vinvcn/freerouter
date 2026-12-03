@@ -143,7 +143,7 @@ async def test_existing_tab_is_adopted_without_early_injection(monkeypatch):
 
 
 def test_node_selection_defaults_on_for_all_playgrounds_with_legacy_override():
-    kwargs = dict(id="node", label="Node", chrome_instance="node", cdp_port=1, proxy="http://proxy")
+    kwargs = dict(id="node", label="Node", chrome_instance="node", cdp_port=1, proxy="http://127.0.0.1:17901")
     assert NodeSpec(**kwargs).pauses_nebula(KIMI.public_id)
     assert NodeSpec(**kwargs).pauses_nebula("playground/other/model")
     assert NodeSpec(**kwargs, nebula_pause=False).pauses_nebula(KIMI.public_id) is False
@@ -155,7 +155,7 @@ def test_node_selection_defaults_on_for_all_playgrounds_with_legacy_override():
 def test_lifecycle_passes_only_the_selected_node_model(monkeypatch, tmp_path):
     nodes = tuple(NodeSpec(
         id=node, label=node, chrome_instance=node, cdp_port=23000 + index,
-        proxy=f"http://proxy:{24000 + index}",
+        proxy=f"http://127.0.0.1:{24000 + index}",
         nebula_pause_models=(KIMI.public_id,) if index == 0 else (),
     ) for index, node in enumerate(("ph01", "vietnam01", "malaysia01", "thailand01")))
     raw = {
@@ -195,7 +195,7 @@ def test_lifecycle_defaults_on_for_new_and_future_playground_models(monkeypatch,
         "runtime": "local", "data_root": str(tmp_path / "data"),
         "nodes": [
             {"id": node, "label": node, "chrome_instance": node,
-             "cdp_port": 23000 + index, "proxy": f"http://proxy:{24000 + index}"}
+             "cdp_port": 23000 + index, "proxy": f"http://127.0.0.1:{24000 + index}"}
             for index, node in enumerate(("ph01", "vietnam01", "malaysia01", "thailand01"))
         ],
         "models": [
