@@ -205,7 +205,12 @@ cross-node/model failover. Long reasoning can delay response headers for
 minutes, so retain the provider's 600-second `headerTimeout` rather than
 lowering it to a short smoke-test timeout.
 
-## Route upstream through Clash Verge (PH 01)
+## Optional single-node egress override
+
+Lifecycle-managed pool nodes use the host's default router path and do not
+require individual Clash listeners. The optional `NIM_PH_PROXY` setting below
+is only for a manually managed single-node deployment. Keep it unset for the
+4–20 node pool.
 
 The wrapper can send its upstream NVIDIA calls through a specific Clash node.
 This setup uses a dedicated Clash listener pinned to
@@ -254,7 +259,7 @@ It launches a separate Chrome with:
 
 - `--user-data-dir=~/.local/share/nim-openai/chrome-ph-profile`
 - `--remote-debugging-port=9333`
-- `--proxy-server=http://127.0.0.1:17897`
+- `--proxy-server=http://127.0.0.1:17897` only when `NIM_PH_PROXY` is explicitly set
 
 Tabs are labeled with their public model and node. `NIM_PLAYGROUND_PAGES`
 selects enabled registry models; unverified models stay disabled. `start`
@@ -336,8 +341,10 @@ to `:0` before restarting that node.
 
 ### systemd user units (multi-instance, autostart on graphical login)
 
-Each node = one headed Chrome (profile, CDP port, tab labels), one Clash
-listener, and up to three independent model wrappers. Runtime directories
+Each node = one headed Chrome (profile, CDP port, tab labels) and up to three
+independent model wrappers. Pool nodes share the default router path; a
+per-node Clash listener is optional only for a manual single-node override.
+Runtime directories
 are under `~/.local/share/nim-openai/instances/<name>/`. Retained Kimi
 directories own the Chrome process; new `node__model` wrappers share it.
 
@@ -350,7 +357,7 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_INSTANCE` | instance name, `<model>-<proxy-node>` |
 | `NIM_PORT` | wrapper listen port (`8000`, `8001`, …) |
 | `NIM_PH_CHROME_PORT` | Chrome CDP port (`9333`, `9334`, …) |
-| `NIM_PH_PROXY` | proxy URL for this instance's Chrome and wrapper |
+| `NIM_PH_PROXY` | optional manual single-node proxy override; unset in the managed pool |
 | `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
 | `NIM_TAB_LABEL` | Playground tab title |
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |
@@ -511,16 +518,35 @@ scripts/ph_chrome.py recreate-tabs
 
 ### Declarative Playground model lifecycle
 
-`nim-lifecycle.service` owns a model-level desired state and reconciles all
-four nodes. The dashboard only sets desired state; the controller is the sole
+`nim-lifecycle.service` owns a model-level desired state and reconciles an
+ordered pool of 4–20 nodes per enabled Playground model. The dashboard only
+sets desired state; the controller is the sole
 component allowed to start/stop wrappers, rebuild model tabs, restart a node
 Chrome, or drain before release.
 
 Rules:
 
-- The router does not list a model until all four nodes pass a real streamed
-  request after enabling. A later single-node failure degrades the model; an
-  all-node outage takes it offline until four nodes recover again.
+- Each model starts with four resident nodes (two business slots per node) and
+  can grow to 20. The router does not list a model until every currently
+  targeted node passes a real streamed request after enabling. A later
+  single-node failure degrades the model; an all-node outage takes it offline
+  until one targeted node recovers.
+- Aggregate ready-node load is `(in_use + queued) / max_concurrency`. At least
+  80% utilization, or any queue, immediately adds two nodes. Sustained overload
+  may add another pair after a 30-second startup guard; failed-node replacement
+  is immediate and does not use that guard.
+- If utilization remains below 80% for 900 continuous seconds and more than
+  four nodes are active, one selected pair is removed from routing and drained
+  concurrently. A node still busy after 120s stays offline with an error; it
+  is never force-killed by autoscaling. Load at 80%, a queue, or missing
+  metrics resets/cancels scale down. Withdrawal must be acknowledged by the
+  router; missing activity metrics preserve the wrapper. A final aggregate
+  load and per-node activity check occurs after drain and before stopping.
+- A failed resident is removed from routing and exchanged for a warm or cold
+  spare immediately. The original recovers in the background (60s cadence after
+  replacement) and remains a spare. Authentication errors keep the failed node
+  blocked until manual retry, but do not block spare replacement. Pool order and target size
+  survive controller restarts.
 - Startable failures recover in the smallest scope: wrapper, one model
   context/tab, then shared Chrome only when CDP itself is broken.
 - Request-response failure is the final health signal. Three consecutive
@@ -537,13 +563,17 @@ Rules:
   nodes to satisfy one switch.
 - Disable removes the model from routing first, waits for all in-flight
   requests (120s cap), then stops wrappers and closes only that model's tabs.
-  Shared Chrome stops only when no desired model remains on that node.
+  Shared Chrome stops only when no desired model remains on that node. Models
+  scale independently and can share a physical elastic Chrome node. The sample
+  declares 20 nodes; available host CPU/RAM must be checked before production
+  rollout, and 20 simultaneous browsers are not a capacity guarantee.
 - Restart is a model-level drain → disable → enable cycle. It is accepted
   only for a `ready` or `degraded` model with no active operation and has a
   30-second cooldown. The dashboard freezes restart and enable/disable
   controls while an operation is running.
 - Goal state, the current operation and retry state are persisted under
-  `~/.local/share/nim-openai/lifecycle/`. The router keeps only runtime state;
+  `~/.local/share/nim-openai/lifecycle/`; `pool.json` preserves the ordered
+  active/spare assignment. The router keeps only runtime state;
   if the controller is offline, the data plane continues on its last state.
 - Control-plane requests carry `x-nim-control-probe: 1` and are excluded from
   business request counts, errors, tokens, TPS and affinity. Wrappers expose
@@ -561,9 +591,10 @@ systemctl --user status nim-lifecycle.service
 curl http://127.0.0.1:8012/api/models
 ```
 
-A bulk install only enables the retained Kimi units. Additional
-`node__model` units are generated but left disabled; enabling them remains
-the lifecycle controller's job unless a single instance is explicitly
+A bulk install leaves every lifecycle-managed unit stopped/enabled-state
+unchanged, including elastic standby nodes; it never pre-starts all 20.
+Additional `node__model` units are generated but left disabled; enabling them
+remains the lifecycle controller's job unless a single instance is explicitly
 selected on the command line.
 
 Step 5 keeps its registry default `enabled=False`. A controller-managed
@@ -577,7 +608,7 @@ The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/models` | desired state, actual phase, four node states and errors |
+| `GET` | `/api/models` | desired state, actual phase, pool capacity/target/ready counts, scale-down timer, node states and errors |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "enable"\|"disable"}` |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "restart"}` |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "retry", "node": "ph01"}` |

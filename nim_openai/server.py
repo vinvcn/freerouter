@@ -328,10 +328,32 @@ async def lifecycle_control_endpoint(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "object required"}, 400)
     try:
         backend.apply_lifecycle(payload)
+        # Let requests already selecting a route finish before acknowledging
+        # the new allow-list. Existing streams continue; later selections use
+        # this state, independent of wrapper-discovery/health caches.
+        await asyncio.sleep(0)
+        applied = backend.lifecycle_snapshot()
+        for public_id, model in (payload.get("models") or {}).items():
+            if not isinstance(model, dict):
+                continue
+            expected = {
+                name for name, value in (model.get("nodes") or {}).items()
+                if value == "ready" or value is True
+            }
+            actual = {
+                name for name, value in (
+                    (applied.get(public_id) or {}).get("nodes") or {}
+                ).items() if value is True
+            }
+            if actual != expected:
+                return JSONResponse(
+                    {"ok": False, "error": "lifecycle routes not confirmed"},
+                    status_code=503,
+                )
     except (TypeError, ValueError) as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, 400)
     return JSONResponse(
-        {"ok": True, "lifecycle": backend.lifecycle_snapshot()},
+        {"ok": True, "lifecycle": applied},
         headers={"cache-control": "no-store"},
     )
 

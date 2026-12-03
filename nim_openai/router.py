@@ -393,6 +393,11 @@ class RouterBackend:
                     # A validated/recovered node starts with a clean streak.
                     self._failure_state.pop(instance, None)
         self._lifecycle = clean
+        if clean != previous:
+            # Lifecycle has already validated these nodes. Discover their
+            # wrapper endpoints now instead of leaving queued traffic behind
+            # the ordinary 15-second scan while old wrappers keep filling.
+            self._last_scan = 0.0
         # Enabled/ready nodes are new candidates; re-check queued requests.
         self._wake_waiter()
 

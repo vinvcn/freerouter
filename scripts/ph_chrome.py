@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Dedicated Chrome for the NVIDIA Playground token factory.
 
-This browser is intentionally separate from the normal desktop browser.  All of
-its traffic goes through a Clash Verge listener pinned to the Philippines node,
-so the Playground page, hCaptcha traffic, and the wrapper's upstream API calls
-share the same egress IP.
+This browser is intentionally separate from the normal desktop browser. Set
+NIM_PH_PROXY only for a manually managed single-node egress override. The
+lifecycle-managed pool leaves it unset so Chrome and wrappers use the router's
+normal network path.
 
 Commands:
     python3 scripts/ph_chrome.py start
@@ -76,11 +76,9 @@ PROFILE_DIR = Path(
 ).expanduser()
 DATA_DIR = PROFILE_DIR.parent
 DEBUG_PORT = int(os.environ.get("NIM_PH_CHROME_PORT", "9333"))
-PROXY_URL = os.environ.get(
-    "NIM_PH_PROXY", "http://127.0.0.1:17897"
-)
+PROXY_URL = os.environ.get("NIM_PH_PROXY", "").strip()
 PROXY_HOST = "127.0.0.1"
-PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1])
+PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1]) if PROXY_URL else None
 INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")
 NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
 HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
@@ -220,7 +218,7 @@ def wait_for_ws(timeout: float = 30.0) -> str:
 
 
 def check_proxy_listener() -> None:
-    if not port_open(PROXY_PORT):
+    if PROXY_URL and PROXY_PORT is not None and not port_open(PROXY_PORT):
         raise RuntimeError(
             f"Clash listener {PROXY_URL} is not reachable. "
             "Start the nim-openai-out listener first."
@@ -241,7 +239,7 @@ def launch_chrome() -> None:
         CHROME_BIN,
         f"--user-data-dir={PROFILE_DIR}",
         f"--remote-debugging-port={DEBUG_PORT}",
-        f"--proxy-server={PROXY_URL}",
+        *([f"--proxy-server={PROXY_URL}"] if PROXY_URL else []),
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -429,7 +427,7 @@ def cmd_start() -> None:
             f"{DEBUG_PORT} is closed. Run `stop` first."
         )
     if not pids:
-        print(f"launching Chrome with proxy {PROXY_URL} ...")
+        print(f"launching Chrome via {PROXY_URL or 'default router'} ...")
         launch_chrome()
     else:
         # Adopt an already-running Chrome when migrating to systemd.
@@ -454,7 +452,7 @@ def cmd_start() -> None:
         json.dumps(
             {
                 "ws": ws_url,
-                "proxy": PROXY_URL,
+                "proxy": PROXY_URL or "default",
                 "node": NODE_LABEL,
                 "debug_port": DEBUG_PORT,
                 "profile": str(PROFILE_DIR),
@@ -470,14 +468,17 @@ def cmd_start() -> None:
     print(f"WS URL saved to {WS_FILE}")
     print()
     print("Start the wrapper with:")
-    print(f"  --cdp-transport ws --cdp-ws {ws_url} --proxy {PROXY_URL}")
+    proxy_arg = f" --proxy {PROXY_URL}" if PROXY_URL else ""
+    print(f"  --cdp-transport ws --cdp-ws {ws_url}{proxy_arg}")
 
 
 def cmd_status() -> None:
     pids = chrome_pids()
     print(f"chrome pids: {pids or 'none'}")
     print(f"debug port {DEBUG_PORT}: {'open' if port_open(DEBUG_PORT) else 'closed'}")
-    print(f"proxy {PROXY_URL}: {'open' if port_open(PROXY_PORT) else 'closed'}")
+    print(f"proxy: {PROXY_URL or 'default router'}")
+    if PROXY_URL and PROXY_PORT is not None:
+        print(f"proxy listener: {'open' if port_open(PROXY_PORT) else 'closed'}")
     if STATE_FILE.exists():
         print(STATE_FILE.read_text(encoding="utf-8").strip())
     else:

@@ -106,6 +106,10 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   if [[ "$name" == *"__"* ]]; then
     continue
   fi
+  if lifecycle_managed "$env_file"; then
+    # The controller owns all pool nodes, including elastic standby nodes.
+    continue
+  fi
   if model_disabled "$name"; then
     echo "skipping disabled model instance: $name"
     continue
@@ -167,9 +171,9 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
     (umask 077; printf '\nNIM_MONITOR_PROBE_KEY=%s\n' "$probe_key" >>"$env_file")
   fi
   chmod 0600 "$env_file"
-  if [[ "$name" == *"__"* ]]; then
-    # Additional models are enabled only by the lifecycle controller (or an
-    # explicit single-instance install), never by a bulk reinstall.
+  if [[ "$name" == *"__"* ]] || { lifecycle_managed "$env_file" && [ -z "$SELECTED" ]; }; then
+    # Lifecycle-managed Chrome/wrappers (including elastic standby nodes) are
+    # never enabled or restarted by a bulk install.
     continue
   fi
   echo "enabling $name"
@@ -183,7 +187,7 @@ for env_file in "$HOME/.local/share/nim-openai/instances"/*/env; do
   if [ -n "$SELECTED" ] && [ "$name" != "$SELECTED" ]; then
     continue
   fi
-  if [[ "$name" == *"__"* ]] && [ -z "$SELECTED" ]; then
+  if { [[ "$name" == *"__"* ]] || lifecycle_managed "$env_file"; } && [ -z "$SELECTED" ]; then
     continue
   fi
   if model_disabled "$name"; then
