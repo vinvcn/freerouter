@@ -217,11 +217,13 @@ NIM_MODEL_LABELS = {
     "nim/minimaxai/minimax-m3.1-flash": "MiniMax M3.1 Flash",
     "nim/mistralai/mistral-large-4-1t-a52b": "Mistral Large 4 1T A52B",
     "nim/stepfun-ai/step-5-preview": "Step 5 Preview · NIM",
+    "nim/thinkingmachines/inkling-2-small": "Inkling 2 Small · NIM",
 }
 PLAYGROUND_MODEL_LABELS = {
     "playground/moonshotai/kimi-k3.1-pro": "Kimi K3.1 Pro",
     "playground/z-ai/glm-5-3-flash": "GLM 5.3 Flash Playground",
     "playground/stepfun-ai/step-5-preview": "Step 5 Preview",
+    "playground/thinkingmachines/inkling-2-small": "Inkling 2 Small",
 }
 DAY_S = 86400
 HOUR_S = 3600

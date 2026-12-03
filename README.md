@@ -383,6 +383,7 @@ legacy model aliases or cross-model/provider failover are retained.
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
 | `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
 | `playground/stepfun-ai/step-5-preview` | disabled by default; controller opt-in | 7911 / 7912 / 7913 / 7914 |
+| `playground/thinkingmachines/inkling-2-small` | disabled by default; controller opt-in | reserved 7921 / 7922 / 7923 / 7924 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 | `nim/moonshotai/kimi-k3.1-pro` | official NIM API pool | router only |
 | `nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | official NIM API pool | router only |
@@ -393,12 +394,14 @@ legacy model aliases or cross-model/provider failover are retained.
 | `nim/minimaxai/minimax-m3.1-flash` | official NIM API pool | router only |
 | `nim/mistralai/mistral-large-4-1t-a52b` | official NIM API pool | router only |
 | `nim/stepfun-ai/step-5-preview` | official NIM API pool | router only |
+| `nim/thinkingmachines/inkling-2-small` | official NIM API pool | router only |
 | `opencode-go/<upstream-model-id>` | dashboard-selected official Chat Completions models | router only |
 
-The Step and GLM endpoints and function ids come from each page's public
-`/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded in
-`nim_openai/models.py`. Step was previously verified but is disabled in the
-registry by default. A controller-managed Step wrapper opts in with
+The Step, GLM, and Inkling endpoints and function ids come from each page's
+public `/v2/endpoints/qc69jvmznzxy/<artifact>/spec` response and are recorded
+in `nim_openai/models.py`. Inkling reserves ports but remains disabled until a
+lifecycle rollout verifies it. Step was previously verified but is disabled in
+the registry by default. A controller-managed Step wrapper opts in with
 `NIM_ALLOW_UNVERIFIED_MODEL=1`; its env also carries
 `NIM_LIFECYCLE_MANAGED=1`, so bulk installers prune only unmanaged Step units.
 Each model page must use a dedicated browser context, including when the

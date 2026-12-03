@@ -64,6 +64,20 @@ PLAYGROUND_MODELS: tuple[PlaygroundModel, ...] = (
         upstream_model="stepfun-ai/step-5-preview",
         enabled=False,
     ),
+    PlaygroundModel(
+        public_id="playground/thinkingmachines/inkling-2-small",
+        instance_slug="inkling-2-small",
+        label="Inkling 2 Small",
+        page_url="https://build.nvidia.com/thinkingmachines/inkling-2-small/playground",
+        page_url_substr="build.nvidia.com/thinkingmachines/inkling-2-small",
+        buildapi_url=(
+            "https://buildapi.ngc.nvidia.com/v2/predict/models/"
+            "qc69jvmznzxy/inkling-2-small"
+        ),
+        function_id="97c53807-9719-4603-83df-0c02300c98c5",
+        upstream_model="thinkingmachines/inkling-2-small",
+        enabled=False,
+    ),
 )
 
 
