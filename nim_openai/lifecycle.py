@@ -341,6 +341,9 @@ class LifecycleManager:
         # A later busy candidate must not make reconciliation select another
         # ready node and accidentally reduce the pool below its target.
         self._draining_nodes: dict[tuple[str, int], set[str]] = {}
+        self._draining_results: dict[tuple[str, int], dict[str, str]] = {}
+        self._draining_previous: dict[tuple[str, int], int] = {}
+        self._draining_lock = threading.Lock()
         # Wrapper health is transiently slow when the host is busy; only a
         # repeated miss demotes a ready node. Keyed by (model, node).
         self._health_misses: dict[tuple[str, str], int] = {}
@@ -427,7 +430,7 @@ class LifecycleManager:
                     "low_load_since": state["low_load_since"],
                     "scale_down_remaining_s": (
                         round(max(0.0, self.config.scale_down_window_s - (
-                            scaling_time() - state["low_load_since"]
+                            time.time() - state["low_load_since"]
                         )), 1)
                         if state["low_load_since"] is not None else None
                     ),
@@ -463,6 +466,10 @@ class LifecycleManager:
                     "message": "already enabled" if enabled else "already disabled",
                 }
             state["desired"] = bool(enabled)
+            # Invalidate in-flight scaling before changing the desired target.
+            # An old drain may finish waiting but cannot restore or stop under
+            # the new enable/disable operation.
+            state["pool_generation"] += 1
             state["target_nodes"] = (
                 state["restart_target_nodes"]
                 if enabled and was_restarting
@@ -539,6 +546,7 @@ class LifecycleManager:
             state["restart_target_nodes"] = state["target_nodes"]
             state["last_restart_ts"] = now
             state["desired"] = False
+            state["pool_generation"] += 1
             state["target_nodes"] = 0
             state["phase"] = "draining"
             state["ever_ready"] = False
@@ -579,8 +587,11 @@ class LifecycleManager:
                 if target not in state["nodes"]:
                     raise KeyError(target)
                 node_state = state["nodes"][target]
+                active = self.nodes[target] in self._active_nodes(public_id)
                 node_state.update({
-                    "phase": "waiting",
+                    # A replaced original is not currently routed, but manual
+                    # retry must still perform its recovery and stream check.
+                    "phase": "waiting" if active else "recovery_wait",
                     "attempts": 0,
                     "signature": None,
                     "category": None,
@@ -599,6 +610,13 @@ class LifecycleManager:
             state["operation"] = operation
             state["updated_ts"] = time.time()
             self.store.save_status()
+        with self._router_lock:
+            # Manual retry supersedes the failures that authorized the block.
+            # Expire the whole short cache and refresh it now, rather than
+            # replaying a stale auth record after the recovery stream passes.
+            self._router_failures = {}
+            self._router_failures_at = 0.0
+        self._read_router_failures()
         self._sync_router()
         self._events[public_id].set()
         return operation
@@ -641,13 +659,11 @@ class LifecycleManager:
     def _sync_router(self) -> bool:
         payload = self._router_payload()
         with self._lifecycle_lock:
-            previous_payload = self._last_router_payload
             if payload != self._last_router_payload:
                 _atomic_json(
                     self.config.state_dir / "router-state.json",
                     payload,
                 )
-                self._last_router_payload = payload
             try:
                 response = http_json(
                     self.config.router_url + "/control/lifecycle",
@@ -664,23 +680,27 @@ class LifecycleManager:
             if not isinstance(applied, dict):
                 # Backward-compatible router: apply_lifecycle is synchronous
                 # and its existing response is the acknowledgement.
+                self._last_router_payload = payload
                 return True
             for public_id, model in payload["models"].items():
-                before = previous_payload or {}
-                old_nodes = (
-                    (before.get("models") or {}).get(public_id) or {}
-                ).get("nodes") or {}
                 current_nodes = model.get("nodes") or {}
                 applied_nodes = (
                     (applied.get(public_id) or {}).get("nodes") or {}
                 )
-                for name, was_ready in old_nodes.items():
-                    if was_ready == "ready" and current_nodes.get(name) != "ready":
-                        if applied_nodes.get(name) is not False:
-                            return False
-                for name, is_ready in current_nodes.items():
-                    if is_ready == "ready" and applied_nodes.get(name) is not True:
-                        return False
+                # Detailed acknowledgements must agree exactly, including
+                # withdrawals after a controller restart when no previous
+                # payload exists. Extra applied-ready routes are never safe.
+                expected = {
+                    name for name, value in current_nodes.items()
+                    if value == "ready"
+                }
+                actual = {
+                    name for name, value in applied_nodes.items()
+                    if value is True
+                }
+                if actual != expected:
+                    return False
+            self._last_router_payload = payload
             return True
 
     def _read_router_failures(self) -> dict[str, dict[str, Any]]:
@@ -905,6 +925,7 @@ class LifecycleManager:
         now = time.time()
         with self.store.lock:
             node_state = self._node_state(public_id, node.id)
+            was_active = node in self._active_nodes(public_id)
             spare = next(
                 (
                     candidate for candidate in self._pool_nodes(public_id)
@@ -916,7 +937,7 @@ class LifecycleManager:
             )
             if (
                 spare is not None
-                and node in self._active_nodes(public_id)
+                and was_active
                 and failure.category != "capacity"
             ):
                 state = self.store.models[public_id]
@@ -965,7 +986,7 @@ class LifecycleManager:
                 "error": failure.detail,
                 "last_validation_ts": now,
             })
-            if failure.category == "auth" and node in self._active_nodes(public_id):
+            if failure.category == "auth":
                 node_state["phase"] = "blocked"
                 node_state["next_retry_ts"] = None
             elif attempts >= 3:
@@ -977,18 +998,19 @@ class LifecycleManager:
                     now + self.config.recovery_poll_interval_s if replaced else None
                 )
             else:
+                recovering = (
+                    not was_active
+                    or node_state.get("phase") == "recovery_wait"
+                )
                 delay = (
                     self.config.recovery_poll_interval_s
-                    if node_state.get("phase") == "recovery_wait"
+                    if recovering
                     else self.config.retry_delays_s[
                         min(attempts - 1, len(self.config.retry_delays_s) - 1)
                     ]
                 )
-                if node_state.get("phase") == "recovery_wait":
-                    node_state["next_retry_ts"] = now + delay
-                else:
-                    node_state["phase"] = "retry_wait"
-                    node_state["next_retry_ts"] = now + delay
+                node_state["phase"] = "recovery_wait" if recovering else "retry_wait"
+                node_state["next_retry_ts"] = now + delay
             if preserve_tab:
                 node_state["preserve_tab"] = True
             self.store.models[public_id]["updated_ts"] = now
@@ -1197,32 +1219,38 @@ class LifecycleManager:
         )
         with self.store.lock:
             blocked = failure.category == "auth"
+            # Only an actual resident can be exchanged for a spare; an
+            # inactive warm spare recovers in place.
+            was_active = node in self._active_nodes(public_id)
             spare = next(
                 (
                     candidate for candidate in self._pool_nodes(public_id)
-                    if candidate not in self._active_nodes(public_id)
+                    if candidate.id != node.id
+                    and candidate not in self._active_nodes(public_id)
                     and self._node_state(public_id, candidate.id).get("phase")
                     in {"standby", "ready"}
                 ),
                 None,
-            )
+            ) if was_active else None
             if spare is not None:
                 self._activate_spare(public_id, node, spare)
-                node_state["phase"] = "recovery_wait"
                 log.warning("replacing failed %s/%s with spare %s", public_id, node.id, spare.id)
             node_state.update({
                 "phase": (
-                    "blocked" if blocked and spare is None
-                    else "recovery_wait" if spare is not None else "retry_wait"
+                    "blocked" if blocked
+                    else "recovery_wait" if not was_active or spare is not None
+                    else "retry_wait"
                 ),
                 "attempts": 3 if blocked else 0,
                 "signature": failure.signature,
                 "category": failure.category,
                 "error": failure.detail,
                 "next_retry_ts": (
-                    time.time() + self.config.recovery_poll_interval_s
-                    if spare is not None
-                    else None if blocked else time.time() + self.config.retry_delays_s[0]
+                    None if blocked else time.time() + (
+                        self.config.recovery_poll_interval_s
+                        if not was_active or spare is not None
+                        else self.config.retry_delays_s[0]
+                    )
                 ),
                 "preserve_tab": is_external_failure(failure),
             })
@@ -1241,10 +1269,10 @@ class LifecycleManager:
         if not samples:
             self._capacity_cache[public_id] = None
             return None
-        # Health failures are already demoted by _check_ready_node. Do not
-        # discard the whole capacity sample just because a node was replaced.
-        samples = [sample for sample in samples if sample[1].get("ok") is True]
-        if not samples:
+        # Every targeted ready node must contribute a complete sample. A
+        # surviving subset can look artificially busy or idle and must not
+        # drive either expansion or the continuous low-load window.
+        if any(sample.get("ok") is not True for _, sample in samples):
             self._capacity_cache[public_id] = None
             return None
         used = queued = capacity = 0
@@ -1293,6 +1321,12 @@ class LifecycleManager:
                 "ts": time.time(),
             }
             state["updated_ts"] = time.time()
+            if reason == "scale_down":
+                generation = state["pool_generation"]
+                with self._draining_lock:
+                    self._draining_nodes[(public_id, generation)] = set(nodes)
+                    self._draining_results[(public_id, generation)] = {}
+                    self._draining_previous[(public_id, generation)] = previous
             if target > previous and not all(
                 self._node_state(public_id, node_id).get("phase") == "ready"
                 for node_id in [
@@ -1301,14 +1335,21 @@ class LifecycleManager:
             ):
                 for node in self._pool_nodes(public_id)[previous:target]:
                     node_state = self._node_state(public_id, node.id)
-                    if node_state.get("phase") != "ready":
+                    if node_state.get("phase") != "ready" or any(
+                        node_state.get(key) for key in (
+                            "attempts", "capacity_retries", "signature",
+                            "category", "error", "last_validation_ts",
+                        )
+                    ):
                         node_state.update({
                             "phase": "waiting",
                             "attempts": 0,
+                            "capacity_retries": 0,
                             "signature": None,
                             "category": None,
                             "error": None,
                             "next_retry_ts": None,
+                            "last_validation_ts": None,
                             "preserve_tab": False,
                         })
             if reason == "scale_up":
@@ -1322,11 +1363,6 @@ class LifecycleManager:
             state = self.store.models[public_id]
             target = state["target_nodes"]
             nodes = list(self._active_nodes(public_id))
-            pending = any(
-                self._node_state(public_id, node.id).get("phase")
-                not in {"ready", "standby"}
-                for node in nodes
-            )
             ready = self.store._ready_count(state, self.config)
         capacity = self._sample_capacity(public_id)
         now = scaling_time()
@@ -1340,19 +1376,27 @@ class LifecycleManager:
                 )
             )
             if busy:
+                # Busy work clears the continuous-idle epoch. Its replacement
+                # starts at the last expansion in this burst (if any), rather
+                # than at a partial-capacity sample from nodes still starting.
+                # This keeps a later comparison-clock adjustment from reviving
+                # the cancelled epoch while leaving the real cooldown intact.
                 state["low_load_since"] = None
-                if target < len(self._pool_nodes(public_id)) and (
-                    not pending
-                    or now - float(state["last_scale_up_ts"] or 0)
+                node_limit = min(
+                    self.config.max_nodes, len(self._pool_nodes(public_id)),
+                )
+                if target < node_limit and (
+                    not state["last_scale_up_ts"]
+                    or now - float(state["last_scale_up_ts"])
                     >= self.config.scale_up_cooldown_s
                 ):
-                    new_target = min(
-                        len(self._pool_nodes(public_id)), target + self.config.scale_step,
-                    )
+                    new_target = min(node_limit, target + self.config.scale_step)
                     additions = [
                         node.id for node in self._pool_nodes(public_id)[target:new_target]
                     ]
                     self._scale(public_id, new_target, "scale_up", additions)
+                state["low_load_since"] = scaling_time()
+                self.store.save_status()
                 return
             if (
                 capacity is None
@@ -1386,7 +1430,7 @@ class LifecycleManager:
                 return
             # A request may arrive after the zero sample but before selection.
             # Revalidate once so the pair is only withdrawn while both are idle.
-            if self.runtime.active_requests(self.models[public_id], node):
+            if self.runtime.active_requests(self.models[public_id], node) != 0:
                 with self.store.lock:
                     state["low_load_since"] = None
                 return
@@ -1398,9 +1442,6 @@ class LifecycleManager:
         new_target = target - self.config.scale_step
         self._scale(public_id, new_target, "scale_down", [node.id for node in candidates])
         generation = self._pool_generation(public_id)
-        self._draining_nodes[(public_id, generation)] = {
-            node.id for node in candidates
-        }
         # Both routes are withdrawn together; drain the selected pair in
         # parallel so one active request cannot starve the other candidate.
         drains = [
@@ -1415,6 +1456,7 @@ class LifecycleManager:
             drain.start()
         for drain in drains:
             drain.join()
+        self._settle_scaled_nodes(public_id, generation)
 
     def _reconcile_enabled(self, public_id: str) -> None:
         spec = self.models[public_id]
@@ -1435,11 +1477,13 @@ class LifecycleManager:
             phase = node_state.get("phase")
             now = time.time()
             active = node in self._active_nodes(public_id)
-            if (
-                not active and phase in {"ready", "observing"}
-                and node.id in self._draining_nodes.get(
+            with self._draining_lock:
+                selected_for_drain = node.id in self._draining_nodes.get(
                     (public_id, self._pool_generation(public_id)), set(),
                 )
+            if (
+                not active and phase in {"ready", "observing"}
+                and selected_for_drain
             ):
                 phase = "draining"
             if not active and phase in {"ready", "observing"}:
@@ -1448,9 +1492,11 @@ class LifecycleManager:
                 continue
             if not active and phase not in {"standby", "blocked", "recovery_wait"}:
                 if phase in {"drain_wait", "retry_wait"}:
+                    generation = self._pool_generation(public_id)
                     self._stop_scaled_node(
-                        public_id, spec, node, self._pool_generation(public_id),
+                        public_id, spec, node, generation,
                     )
+                    self._settle_scaled_nodes(public_id, generation)
                 else:
                     node_state.update({"phase": "standby", "next_retry_ts": None})
                     node_state["recovery_pending"] = True
@@ -1511,14 +1557,143 @@ class LifecycleManager:
         self._sync_router()
         self._reconcile_scaling(public_id)
 
+    def _clear_draining(self, key: tuple[str, int]) -> None:
+        with self._draining_lock:
+            self._draining_nodes.pop(key, None)
+            self._draining_results.pop(key, None)
+            self._draining_previous.pop(key, None)
+
+    def _settle_scaled_nodes(self, public_id: str, generation: int) -> None:
+        """Commit or roll back a scale-down only after its pair has settled."""
+        key = (public_id, generation)
+        with self._draining_lock:
+            selected = self._draining_nodes.get(key)
+            outcomes = dict(self._draining_results.get(key, {}))
+            previous = self._draining_previous.get(key)
+        if selected is None:
+            with self.store.lock:
+                state = self.store.models[public_id]
+                selected = {
+                    candidate.id for candidate in self._pool_nodes(public_id)[
+                        state["target_nodes"]:
+                        state["target_nodes"] + self.config.scale_step
+                    ]
+                }
+        # Normal reconciliation joins both drain threads before calling this.
+        # A sequential direct recovery call must likewise have both outcomes;
+        # peer readiness is not a substitute for the other thread finishing.
+        if not selected or selected != set(outcomes):
+            return
+        spec = self.models[public_id]
+        invalid = False
+        with self.store.lock:
+            state = self.store.models[public_id]
+            invalid = (
+                not state["desired"]
+                or self._pool_generation(public_id) != generation
+            )
+        if invalid:
+            self._clear_draining(key)
+            return
+        if previous is None:
+            previous = min(
+                self.config.max_nodes,
+                state["target_nodes"] + self.config.scale_step,
+            )
+        previous = min(
+            self.config.max_nodes, len(self._pool_nodes(public_id)), previous,
+        )
+        with self.store.lock:
+            state = self.store.models[public_id]
+            invalid = (
+                not state["desired"]
+                or self._pool_generation(public_id) != generation
+                or state["target_nodes"] != previous - len(selected)
+            )
+        if invalid:
+            self._clear_draining(key)
+            return
+        failed = [
+            node_id for node_id in sorted(selected)
+            if outcomes[node_id] != "stopped"
+        ]
+        if not failed:
+            self._clear_draining(key)
+            return
+        # Health is external I/O and must not run under the global store lock.
+        healthy = {
+            node_id: outcomes[node_id] != "stopped"
+            and self.runtime.wrapper_health(
+                spec, self.nodes[node_id],
+            ).get("ok") is True
+            for node_id in selected
+        }
+        with self.store.lock:
+            state = self.store.models[public_id]
+            if (
+                not state["desired"]
+                or self._pool_generation(public_id) != generation
+            ):
+                invalid = True
+            if not invalid:
+                state["target_nodes"] = previous
+                state["pool_generation"] += 1
+                state["low_load_since"] = None
+                state["updated_ts"] = time.time()
+                state["last_scaling"] = {
+                    "reason": "scale_down_cancelled",
+                    "nodes": sorted(selected),
+                    "previous_nodes": previous - len(selected),
+                    "target_nodes": state["target_nodes"],
+                    "ts": time.time(),
+                }
+                # Publish only healthy survivors. A stopped or unhealthy sibling
+                # must complete normal start-and-validation before becoming ready.
+                for node in self._active_nodes(public_id):
+                    if node.id not in selected:
+                        continue
+                    node_state = self._node_state(public_id, node.id)
+                    node_state.update({
+                        "phase": "ready" if healthy[node.id] else "waiting",
+                        "attempts": 0, "capacity_retries": 0, "signature": None,
+                        "category": None, "error": None,
+                        "next_retry_ts": None, "observe_until": None,
+                        "preserve_tab": False,
+                    })
+                self.store.save_status()
+        if invalid:
+            self._clear_draining(key)
+            return
+        self._clear_draining(key)
+        self._refresh_model_phase(public_id)
+        # Waiting nodes are deliberately absent from the route allow-list.
+        # Restart and stream-validate them before publishing restored capacity.
+        self._sync_router()
+        for node_id in sorted(selected):
+            if not healthy[node_id]:
+                self._repair_node(public_id, spec, self.nodes[node_id])
+        self._refresh_model_phase(public_id)
+        self._sync_router()
+
     def _stop_scaled_node(
         self, public_id: str, spec: ModelSpec, node: NodeSpec, generation: int,
     ) -> None:
         """Withdraw, drain, then revalidate before releasing resources."""
         generation_key = (public_id, generation)
-        if node.id not in self._draining_nodes.setdefault(
-            generation_key, {node.id},
-        ):
+        result = "busy"
+        try:
+            self._stop_scaled_node_once(public_id, spec, node, generation)
+            if self._node_state(public_id, node.id).get("phase") == "standby":
+                result = "stopped"
+        finally:
+            with self._draining_lock:
+                results = self._draining_results.setdefault(generation_key, {})
+                results[node.id] = result
+
+    def _stop_scaled_node_once(
+        self, public_id: str, spec: ModelSpec, node: NodeSpec, generation: int,
+    ) -> None:
+        if not self._is_desired(public_id):
             return
         if not self._sync_router():
             # Keep the target/router desired state intact, but never stop a
@@ -1549,7 +1724,10 @@ class LifecycleManager:
             )
             return
         with self._locks[node.id]:
-            if self._pool_generation(public_id) != generation:
+            if (
+                not self._is_desired(public_id)
+                or self._pool_generation(public_id) != generation
+            ):
                 return
             capacity = self._sample_capacity(public_id)
             if (
@@ -1558,10 +1736,10 @@ class LifecycleManager:
                 or capacity["utilization"] >= self.config.scale_down_threshold
             ):
                 return
-            if self.runtime.active_requests(spec, node):
+            if self.runtime.active_requests(spec, node) != 0:
                 self._set_node(
                     public_id, node.id, phase="drain_wait",
-                    error="request arrived during scale-down; wrapper retained",
+                    error="request arrived or activity metrics unavailable; wrapper retained",
                 )
                 return
             try:
@@ -1580,14 +1758,7 @@ class LifecycleManager:
                 next_retry_ts=None, observe_until=None, preserve_tab=False,
             )
             if not self._models_for_node(node.id):
-                if self._models_for_node(node.id):
-                    return
                 self.runtime.stop_node_chrome(node)
-            remaining = self._draining_nodes.get(generation_key)
-            if remaining is not None:
-                remaining.discard(node.id)
-                if not remaining:
-                    self._draining_nodes.pop(generation_key, None)
 
     def _wait_drain(
         self,

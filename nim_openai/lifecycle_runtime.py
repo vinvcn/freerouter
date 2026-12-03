@@ -7,6 +7,7 @@ retries, health classification) lives in ``nim_openai.lifecycle``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import signal
@@ -348,9 +349,20 @@ class BaseRuntime:
         metrics = self.wrapper_metrics(model, node)
         if metrics.get("ok") is not True:
             return None
-        if "active_requests" in metrics:
-            return max(0, int(metrics.get("active_requests") or 0))
-        return max(0, int(metrics.get("active_streams") or 0))
+        if "active_requests" not in metrics:
+            # active_streams excludes accepted non-streaming/control requests;
+            # absence of the complete counter is not evidence of idleness.
+            return None
+        value = metrics.get("active_requests")
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(parsed) or parsed < 0 or not parsed.is_integer():
+            return None
+        return int(parsed)
 
     def validate_wrapper(self, model: ModelSpec, node: NodeSpec) -> dict[str, Any]:
         url = self.wrapper_url(model, node) + "/v1/chat/completions"
