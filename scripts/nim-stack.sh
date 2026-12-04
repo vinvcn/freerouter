@@ -58,7 +58,7 @@ PROXY="${PROXY:-$DEFAULT_PROXY}"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 CHROME_UNIT="nim-ph-chrome@${NODE_INSTANCE}.service"
 if [[ "$INSTANCE" == *"__"* ]]; then
-  WRAPPER_UNIT="nim-playground@$(systemd-escape --mangle "$INSTANCE").service"
+  WRAPPER_UNIT="nim-playground@$(systemd-escape --mangle "$INSTANCE")"
 else
   WRAPPER_UNIT="nim-openai@${INSTANCE}.service"
 fi
@@ -178,7 +178,7 @@ list_instances() {
     if [[ "$name" == *"__"* ]]; then
       node_name="kimi-k3.1-pro-${name%%__*}"
       chrome_st=$(systemctl --user is-active "nim-ph-chrome@${node_name}.service" 2>/dev/null || echo "-")
-      wrapper_st=$(systemctl --user is-active "nim-playground@$(systemd-escape --mangle "$name").service" 2>/dev/null || echo "-")
+      wrapper_st=$(systemctl --user is-active "nim-playground@$(systemd-escape --mangle "$name")" 2>/dev/null || echo "-")
     else
       chrome_st=$(systemctl --user is-active "nim-ph-chrome@${name}.service" 2>/dev/null || echo "-")
       wrapper_st=$(systemctl --user is-active "nim-openai@${name}.service" 2>/dev/null || echo "-")

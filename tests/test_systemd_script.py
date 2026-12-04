@@ -220,6 +220,18 @@ def test_migration_production_interlock_remains_fail_closed(tmp_path: Path) -> N
     assert not Path("/home/pc/services/freerouter").exists()
 
 
+def test_real_systemd_mangle_has_single_service_suffix() -> None:
+    if shutil.which("systemd-escape") is None:
+        pytest.skip("systemd-escape is required")
+    for raw in ("kimi-k3.1-pro-ph01", "ph01__step-5-preview"):
+        escaped = subprocess.check_output(
+            ["systemd-escape", "--mangle", raw], text=True
+        ).strip()
+        assert escaped.endswith(".service")
+        assert not escaped.endswith(".service.service")
+        assert "\\x2d" not in escaped
+
+
 def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
     for name in (
         "nim-openai.service",

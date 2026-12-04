@@ -281,7 +281,7 @@ def _binary_is_metadata_only(data: bytes) -> bool:
                     if not separator or not keyword:
                         return False
                 elif kind == b"zTXt":
-                    keyword, separator, compressed = payload.split(b"\0", 1)
+                    keyword, compressed = payload.split(b"\0", 1)
                     if not keyword or len(compressed) < 2 or compressed[0] != 0:
                         return False
                     text = zlib.decompress(compressed[1:])
@@ -303,7 +303,14 @@ def _binary_is_metadata_only(data: bytes) -> bool:
                         text = zlib.decompress(text)
             except (ValueError, zlib.error):
                 return False
-            if content_rules(text, "metadata.txt"):
+            # tEXt/zTXt are Latin-1 by specification; iTXt is UTF-8.
+            normalized = text.decode("latin-1").encode("utf-8") if kind != b"iTXt" else text
+            if kind == b"iTXt":
+                try:
+                    normalized.decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+            if content_rules(normalized, "metadata.txt"):
                 return False
         elif kind not in allowed or kind.startswith(b"prVt") or kind.startswith(b"caNv"):
             return False

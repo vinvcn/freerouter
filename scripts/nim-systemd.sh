@@ -178,7 +178,7 @@ for env_file in "$INSTANCES_DIR"/*__*/env; do
     echo "$name: NIM_CHROME_INSTANCE is required" >&2
     exit 1
   fi
-  unit="nim-playground@${escaped}.service"
+  unit="nim-playground@${escaped%.service}.service"
   instance_dir=$(dirname "$env_file")
   render_unit "$UNIT_DIR/nim-playground@.service" "$UNIT_DIR/$unit"
   sed -i -e "s|__CHROME_INSTANCE__|$chrome_instance|g" \
@@ -195,7 +195,7 @@ for env_file in "$INSTANCES_DIR"/*/env; do
   [[ "$name" == *"__"* ]] && continue
   escaped=$(systemd-escape --mangle "$name")
   for template in nim-ph-chrome@.service nim-openai@.service; do
-    unit=${template/@.service/@${escaped}.service}
+    unit=${template/@.service/@${escaped%.service}.service}
     render_unit "$UNIT_DIR/$template" "$UNIT_DIR/$unit"
   done
 done
@@ -234,7 +234,7 @@ for env_file in "$INSTANCES_DIR"/*__*/env; do
     continue
   fi
   escaped=$(systemd-escape --mangle "$name")
-  unit="nim-playground@${escaped}.service"
+  unit="nim-playground@${escaped%.service}.service"
   if [ -n "$SELECTED" ]; then
     echo "enabling explicitly selected $name"
     systemctl --user enable "$unit"
@@ -291,7 +291,7 @@ for env_file in "$INSTANCES_DIR"/*/env; do
   fi
   echo "restarting $name"
   if [[ "$name" == *"__"* ]]; then
-    systemctl --user restart "nim-playground@$(systemd-escape --mangle "$name").service" 2>/dev/null || true
+    systemctl --user restart "nim-playground@$(systemd-escape --mangle "$name")" 2>/dev/null || true
   else
     systemctl --user restart "nim-ph-chrome@${name}.service" 2>/dev/null || true
     systemctl --user restart "nim-openai@${name}.service" 2>/dev/null || true

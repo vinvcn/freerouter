@@ -527,6 +527,13 @@ def test_verify_fails_closed_for_unknown_monitor_and_wrong_process(tmp_path, mon
     monkeypatch.setattr(verifier.observer, "unit_processes", lambda units: {})
     assert verifier.verify(RELEASE_ID)["ownership_errors"]
     runner.unit_states[("is-active", "nim-router.service")] = "inactive"
+    runner.unit_states[("is-active", "nim-xvfb.service")] = "active"
+    monkeypatch.setattr(verifier.observer, "unit_processes", lambda units: {
+        "nim-xvfb.service": {"pid": 43, "cwd": "/home/pc", "exe": "/usr/bin/Xvfb"}
+    })
+    report = verifier.verify(RELEASE_ID)
+    assert report["ownership_errors"] == []
+    runner.unit_states[("is-active", "nim-xvfb.service")] = "inactive"
     runner.unit_states[("is-active", "ttft-egress-monitor.service")] = "unknown"
     report = verifier.verify(RELEASE_ID)
     assert report["ok"] is False

@@ -80,12 +80,22 @@ class Verifier:
             for unit, record in records.items():
                 cwd = Path(record["cwd"]) if record.get("cwd") else None
                 exe = Path(record["exe"]) if record.get("exe") else None
-                if (
-                    cwd is None or exe is None
-                    or expected_root not in cwd.parents and cwd != expected_root
-                    or current_root not in exe.parents and expected_root not in exe.parents
-                    and exe != current_root and exe != expected_root
+                release_owned = (
+                    unit.startswith(("nim-openai@", "nim-playground@"))
+                    or unit in {"nim-router.service", "nim-dashboard.service", "nim-lifecycle.service"}
+                    or component == "images" and unit == "nim-image-frontend.service"
+                )
+                if cwd is None or exe is None:
+                    ownership_errors.append({"component": component, "unit": unit, **record})
+                elif release_owned and (
+                    expected_root not in cwd.parents and cwd != expected_root
+                    or expected_root not in exe.parents and current_root not in exe.parents
+                    and exe != expected_root and exe != current_root
                 ):
+                    # Python services must resolve to this exact release/current
+                    # chain. System executables (Xvfb/Chrome/mihomo) are covered
+                    # by their installed unit hashes and active unit identity,
+                    # not an impossible requirement to live inside a Release.
                     ownership_errors.append({"component": component, "unit": unit, **record})
         # After deployment, a configured listener is desired, not a conflict.
         # Pre-deploy collision checks run before any pointer/unit mutation.

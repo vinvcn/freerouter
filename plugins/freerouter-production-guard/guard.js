@@ -415,7 +415,7 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
     if (name === "scp") return deny("unresolved-suspicious", "scp destinations are not statically safe to classify.");
     const sources = [];
     const destinations = [];
-    const directoryMode = name === "install" && args.includes("-d");
+    const directoryMode = name === "install" && args.some((token) => ["-d", "--directory"].includes(token));
     for (let index = 1; index < args.length; index += 1) {
       const token = args[index];
       if (token === "--") {
@@ -431,6 +431,8 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
       }
       if (token.startsWith("--target-directory=")) {
         destinations.push(valueAfterEquals(token));
+      } else if (name === "cp" && token.startsWith("-t") && token.length > 2) {
+        destinations.push(token.slice(2));
       } else if (!token.startsWith("-")) {
         sources.push(token);
       }
@@ -509,7 +511,7 @@ function scanSegment(segment, cwd, fsApi, inheritedIndirect = false) {
           return deny("unresolved-suspicious", "env -C has no statically resolvable directory.");
         }
         effectiveCwd = path.resolve(effectiveCwd, target);
-        break;
+        continue;
       }
       if (token.startsWith("--chdir=")) {
         const target = valueAfterEquals(token);
@@ -517,11 +519,15 @@ function scanSegment(segment, cwd, fsApi, inheritedIndirect = false) {
           return deny("unresolved-suspicious", "env --chdir has no statically resolvable directory.");
         }
         effectiveCwd = path.resolve(effectiveCwd, target);
-        break;
+        continue;
       }
       if (token === "--") break;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+      if (["-u", "--unset", "-S", "--split-string"].includes(token)) {
+        index += 1; // consume the option value, then keep scanning for -C
+        continue;
+      }
       if (token.startsWith("-")) continue;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
       break;
     }
   }

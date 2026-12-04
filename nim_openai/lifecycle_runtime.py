@@ -763,7 +763,7 @@ class SystemdRuntime(BaseRuntime):
         instance = self.config.instance_name(model, node)
         if model.instance_style == "retained":
             return f"nim-openai@{instance}.service"
-        return f"nim-playground@{self._escape(instance)}.service"
+        return f"nim-playground@{self._escape(instance).removesuffix('.service')}.service"
 
     def _chrome_unit(self, node: NodeSpec) -> str:
         return f"nim-ph-chrome@{node.chrome_instance}.service"

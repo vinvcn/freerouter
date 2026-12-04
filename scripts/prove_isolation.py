@@ -390,7 +390,18 @@ def compare_snapshots(before: dict, after: dict) -> dict:
                 "after": after.get("production_root"),
             }
         )
+    required_sections = (
+        "format_version", "captured_at", "mode", "config_path", "config_sha256",
+        "unit_dir", "declared_units", "expanded_units", "units", "unit_files",
+        "current_links", "production_root", "discovery_errors", "coverage", "limitations",
+    )
     for side, snapshot in (("before", before), ("after", after)):
+        missing_sections = [field for field in required_sections if field not in snapshot]
+        if missing_sections:
+            changes.append({
+                "kind": "incomplete_snapshot", "side": side,
+                "missing": missing_sections,
+            })
         if snapshot.get("discovery_errors"):
             changes.append(
                 {

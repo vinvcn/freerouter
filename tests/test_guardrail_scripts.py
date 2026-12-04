@@ -192,6 +192,13 @@ def test_png_metadata_credentials_and_unknown_chunks_fail_closed() -> None:
     assert secret_gate._binary_is_metadata_only(
         b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"eXIf", secret) + end
     ) is False
+    latin1_secret = b"NVIDIA_API_KEY=" + b"not-a-real-latin1-value\n caf\xe9"
+    assert secret_gate._binary_is_metadata_only(
+        b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"tEXt", b"comment\0" + latin1_secret) + end
+    ) is False
+    assert secret_gate._binary_is_metadata_only(
+        b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"zTXt", b"comment\0\0" + zlib.compress(b"ordinary metadata")) + end
+    ) is True
 
 
 def test_index_flags_and_submodules_cannot_hide_or_crash_scan(tmp_path: Path) -> None:
@@ -298,6 +305,13 @@ def test_private_key_content_never_printed(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "not-real-key-material" not in result.stderr
     assert "tls.txt" in result.stderr
+
+
+def test_compare_rejects_incomplete_snapshot_envelopes() -> None:
+    empty = {"format": "freerouter-isolation-snapshot"}
+    report = isolation.compare_snapshots(empty, empty)
+    assert report["status"] == "FAIL"
+    assert any(change["kind"] == "incomplete_snapshot" for change in report["changes"])
 
 
 def test_snapshot_expands_templates_and_hashes_links_without_a_service(
