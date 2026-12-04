@@ -1182,6 +1182,36 @@ def test_scale_up_guard_applies_after_pending_nodes_become_ready(
     assert manager.store.models[KIMI]["target_nodes"] == 8
 
 
+def test_scale_up_waits_for_pending_pair_after_cooldown(tmp_path, monkeypatch) -> None:
+    config = replace(make_pool_config(tmp_path), scale_up_cooldown_s=30)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    model = manager.models[KIMI]
+    for node in manager._active_nodes(KIMI):
+        manager._repair_node(KIMI, model, node)
+        runtime.active[runtime.key(model, node)] = 2
+    manager._reconcile_scaling(KIMI)
+    assert manager.store.models[KIMI]["target_nodes"] == 6
+
+    # Reproduce the real anonymous-upstream sequence: old ready nodes remain
+    # 7/8 busy, cooldown expires, but the newly selected pair is still waiting.
+    with manager.store.lock:
+        manager.store.models[KIMI]["last_scale_up_ts"] = lifecycle.scaling_time() - 31
+    manager._reconcile_scaling(KIMI)
+    assert manager.store.models[KIMI]["target_nodes"] == 6
+    assert manager.snapshot()["models"][0]["ready_nodes"] == 4
+
+    # Once both additions are genuinely ready, the next real busy sample may
+    # select exactly the next pair; it must not skip a readiness generation.
+    for node in manager._active_nodes(KIMI):
+        manager._repair_node(KIMI, model, node)
+        runtime.active[runtime.key(model, node)] = 2
+    manager._reconcile_scaling(KIMI)
+    assert manager.store.models[KIMI]["target_nodes"] == 8
+
+
 def test_scale_down_requires_continuous_low_load(tmp_path, monkeypatch) -> None:
     manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
     try:

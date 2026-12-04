@@ -1388,6 +1388,16 @@ class LifecycleManager:
                 # This keeps a later comparison-clock adjustment from reviving
                 # the cancelled epoch while leaving the real cooldown intact.
                 state["low_load_since"] = None
+                if ready < target:
+                    # Capacity intentionally samples ready nodes only. While a
+                    # selected pair is still starting, the previous pair can
+                    # stay saturated and otherwise authorize another expansion
+                    # after every cooldown, bypassing pairwise readiness gates.
+                    # Do not expand the pending operation; the normal repair
+                    # loop keeps bringing the already-selected nodes ready.
+                    state["low_load_since"] = scaling_time()
+                    self.store.save_status()
+                    return
                 node_limit = min(
                     self.config.max_nodes, len(self._pool_nodes(public_id)),
                 )
