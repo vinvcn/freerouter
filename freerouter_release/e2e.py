@@ -302,7 +302,12 @@ def _rendered_names(config: DeploymentConfig, release_id: str, component: str) -
 
 
 def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
-    port_pattern = re.compile(r"(?<![0-9])(?:8[0-9]{3}|2[0-9]{4})(?![0-9])")
+    # Match listener/URL/flag values, not hexadecimal-looking temporary path
+    # segments such as freerouter-e2e-26599c1l.
+    port_pattern = re.compile(
+        r"(?:--port(?:-base)?\s+|=|:)(?:http://[^\s/]+:)?"
+        r"(?P<port>8[0-9]{3}|2[0-9]{4})(?![0-9A-Za-z])"
+    )
     unit_count = 0
     for component in COMPONENTS:
         for name in _rendered_names(config, previous_id, component):
@@ -331,10 +336,10 @@ def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
                 if line.startswith(
                     ("ExecStart=", "ExecStartPre=", "ExecStartPost=", "ExecStop=")
                 ):
-                    for match in port_pattern.findall(line):
+                    for match in port_pattern.finditer(line):
                         require(
-                            SANDBOX_PORTS[0] <= int(match) <= SANDBOX_PORTS[1],
-                            f"production/out-of-claim port in {unit}: {match}",
+                            SANDBOX_PORTS[0] <= int(match["port"]) <= SANDBOX_PORTS[1],
+                            f"production/out-of-claim port in {unit}: {match['port']}",
                         )
             unit_count += 1
     expected_count = sum(len(_rendered_names(config, previous_id, component)) for component in COMPONENTS)
