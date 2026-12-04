@@ -300,7 +300,7 @@ def main() -> None:
     parser.add_argument("--read-timeout", type=float, default=90)
     parser.add_argument("--concurrency", type=int, default=1)
     args = parser.parse_args()
-    if args.concurrency > 1:
+    if not args.smoke:
         async def concurrent_probe():
             clients = [CDPClient(args.ws_file.read_text().strip(), timeout=30) for _ in range(args.concurrency)]
             results = await asyncio.gather(*(

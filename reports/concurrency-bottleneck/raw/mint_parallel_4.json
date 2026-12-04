@@ -1,0 +1,26 @@
+{
+  "model": "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground",
+  "concurrency": 4,
+  "results": [
+    {
+      "token_length": 1946,
+      "token_fingerprint": "42141ed67690",
+      "elapsed_s": 4.66
+    },
+    {
+      "token_length": 1906,
+      "token_fingerprint": "f489421f12f7",
+      "elapsed_s": 5.17
+    },
+    {
+      "token_length": 1903,
+      "token_fingerprint": "c4ca9f959918",
+      "elapsed_s": 4.7
+    },
+    {
+      "token_length": 1915,
+      "token_fingerprint": "0f5caef2a252",
+      "elapsed_s": 4.61
+    }
+  ]
+}
