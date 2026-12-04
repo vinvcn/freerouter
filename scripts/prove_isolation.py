@@ -361,27 +361,21 @@ def _compare_dicts(
 
 def compare_snapshots(before: dict, after: dict) -> dict:
     changes: list[dict] = []
-    for name in sorted(set(before.get("units", {})) | set(after.get("units", {}))):
-        old = before.get("units", {}).get(name)
-        new = after.get("units", {}).get(name)
+    before_units = before.get("units") if isinstance(before.get("units"), dict) else {}
+    after_units = after.get("units") if isinstance(after.get("units"), dict) else {}
+    for name in sorted(set(before_units) | set(after_units)):
+        old = before_units.get(name)
+        new = after_units.get(name)
         if old is None:
             changes.append({"kind": "unit_added", "unit": name, "after": new})
         elif new is None:
             changes.append({"kind": "unit_removed", "unit": name, "before": old})
         elif old != new:
             changes.append({"kind": "unit_changed", "unit": name, "before": old, "after": new})
-    _compare_dicts(
-        before.get("unit_files", {}),
-        after.get("unit_files", {}),
-        "unit_files",
-        changes,
-    )
-    _compare_dicts(
-        before.get("current_links", {}),
-        after.get("current_links", {}),
-        "current_links",
-        changes,
-    )
+    for section in ("unit_files", "current_links"):
+        old_section = before.get(section) if isinstance(before.get(section), dict) else {}
+        new_section = after.get(section) if isinstance(after.get(section), dict) else {}
+        _compare_dicts(old_section, new_section, section, changes)
     if before.get("production_root") != after.get("production_root"):
         changes.append(
             {
@@ -396,12 +390,40 @@ def compare_snapshots(before: dict, after: dict) -> dict:
         "current_links", "production_root", "discovery_errors", "coverage", "limitations",
     )
     for side, snapshot in (("before", before), ("after", after)):
+        if not isinstance(snapshot, dict):
+            changes.append({"kind": "invalid_snapshot", "side": side})
+            continue
         missing_sections = [field for field in required_sections if field not in snapshot]
         if missing_sections:
             changes.append({
                 "kind": "incomplete_snapshot", "side": side,
                 "missing": missing_sections,
             })
+        if snapshot.get("format_version") != FORMAT_VERSION or snapshot.get("mode") != "read-only":
+            changes.append({
+                "kind": "invalid_snapshot_contract", "side": side,
+                "format_version": snapshot.get("format_version"), "mode": snapshot.get("mode"),
+            })
+        expected_types = {
+            "units": dict, "unit_files": dict, "current_links": dict,
+            "declared_units": dict, "expanded_units": dict, "coverage": dict,
+            "limitations": list, "discovery_errors": list, "production_root": dict,
+        }
+        invalid_types = [
+            field for field, expected in expected_types.items()
+            if not isinstance(snapshot.get(field), expected)
+        ]
+        for section in ("units", "unit_files", "current_links"):
+            records = snapshot.get(section)
+            if isinstance(records, dict):
+                invalid_types.extend(
+                    f"{section}.{name}" for name, record in records.items()
+                    if not isinstance(record, dict)
+                )
+        if invalid_types:
+            changes.append({"kind": "invalid_snapshot_sections", "side": side, "fields": invalid_types})
+        if not isinstance(snapshot.get("captured_at"), str) or not snapshot.get("captured_at"):
+            changes.append({"kind": "invalid_snapshot_timestamp", "side": side})
         if snapshot.get("discovery_errors"):
             changes.append(
                 {
@@ -412,7 +434,9 @@ def compare_snapshots(before: dict, after: dict) -> dict:
             )
         if snapshot.get("format") != "freerouter-isolation-snapshot":
             changes.append({"kind": "invalid_snapshot", "side": side})
-        for unit, record in snapshot.get("units", {}).items():
+        for unit, record in (snapshot.get("units") or {}).items() if isinstance(snapshot.get("units"), dict) else ():
+            if not isinstance(record, dict):
+                continue
             properties = record.get("properties") or {}
             missing = [field for field in FIELDS if properties.get(field) is None]
             if missing:
@@ -430,7 +454,10 @@ def compare_snapshots(before: dict, after: dict) -> dict:
                     }
                 )
         for section in ("unit_files", "current_links"):
-            for name, record in snapshot.get(section, {}).items():
+            records = snapshot.get(section) if isinstance(snapshot.get(section), dict) else {}
+            for name, record in records.items():
+                if not isinstance(record, dict):
+                    continue
                 if (
                     record.get("type") in {"unreadable", "other"}
                     or record.get("type") == "file" and not record.get("sha256")
@@ -444,7 +471,7 @@ def compare_snapshots(before: dict, after: dict) -> dict:
                             "error": record.get("error"),
                         }
                     )
-        if snapshot.get("production_root", {}).get("type") in {"unreadable", "other"}:
+        if isinstance(snapshot.get("production_root"), dict) and snapshot.get("production_root", {}).get("type") in {"unreadable", "other"}:
             changes.append(
                 {
                     "kind": "inconclusive_production_root",
@@ -468,7 +495,7 @@ def compare_snapshots(before: dict, after: dict) -> dict:
         "scope": {
             "before": before.get("captured_at"),
             "after": after.get("captured_at"),
-            "units": sorted(set(before.get("units", {})) | set(after.get("units", {}))),
+            "units": sorted(set(before_units) | set(after_units)),
         },
         "limitations": [
             "PASS means no difference in captured unit identity, state metadata, unit-file hashes, symlinks, current links and production-root presence.",

@@ -314,6 +314,18 @@ def test_compare_rejects_incomplete_snapshot_envelopes() -> None:
     assert any(change["kind"] == "incomplete_snapshot" for change in report["changes"])
 
 
+def test_compare_rejects_invalid_snapshot_contract_and_types(tmp_path) -> None:
+    snapshot = _snapshot(tmp_path, FakeSystem())
+    for field, value in (("mode", "mutating"), ("format_version", 999), ("units", None), ("unit_files", [])):
+        changed = deepcopy(snapshot)
+        changed[field] = value
+        report = isolation.compare_snapshots(snapshot, changed)
+        assert report["status"] == "FAIL"
+    broken = deepcopy(snapshot)
+    broken["units"] = {"nim-router.service": None}
+    assert isolation.compare_snapshots(snapshot, broken)["status"] == "FAIL"
+
+
 def test_snapshot_expands_templates_and_hashes_links_without_a_service(
     tmp_path: Path,
 ) -> None:

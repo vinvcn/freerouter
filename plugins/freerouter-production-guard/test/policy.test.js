@@ -187,6 +187,9 @@ test("env -C and git -C use command semantics without blocking source reads", as
   const production = "/home/pc/services/freerouter";
   assert.equal(await shell(`env -C ${production} sh -c 'printf changed > current/text'`), "deny");
   assert.equal(await shell(`env --chdir=${production} printf changed > relative-output`), "deny");
+  assert.equal(await shell(`env env -C ${production} touch relative-output`), "deny");
+  assert.equal(await shell(`env -u UNUSED env -C ${production} cp /tmp/opencode/source relative-output`), "deny");
+  assert.equal(await shell(`install -t${production}/config /tmp/opencode/source`), "deny");
   assert.equal(await shell(`env -u UNUSED -C ${production} touch relative-output`), "deny");
   assert.equal(await shell(`env -u UNUSED -C ${production} sh -c 'printf changed > current/text'`), "deny");
   assert.equal(await shell(`cp -t${production}/config /tmp/opencode/inspection.json`), "deny");

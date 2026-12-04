@@ -213,6 +213,7 @@ function commandSegments(tokens) {
 }
 
 function unwrap(tokens) {
+  let effectiveCwd;
   let args = tokens.filter((token) => !["!", "time", "command", "builtin", "exec", "do", "then"].includes(token));
   if (["if", "while", "until"].includes(args[0])) args = args.slice(1);
   // VAR=value is a shell command prefix even without the `env` executable.
@@ -221,27 +222,32 @@ function unwrap(tokens) {
   for (let rounds = 0; rounds < 5; rounds += 1) {
     if (SHELLS.has(executable(args[0] ?? ""))) {
       const index = args.findIndex((arg, i) => i > 0 && arg === "-c");
-      if (index < 0 || !args[index + 1]) return { args, nested: [], suspicious: true };
-      return { args, nested: [args[index + 1]], suspicious: false };
+      if (index < 0 || !args[index + 1]) return { args, nested: [], suspicious: true, effectiveCwd };
+      return { args, nested: [args[index + 1]], suspicious: false, effectiveCwd };
     }
     const name = executable(args[0] ?? "");
-    if (name === "sudo" || name === "doas" || name === "pkexec") return { args, nested: [], suspicious: true };
+    if (name === "sudo" || name === "doas" || name === "pkexec") return { args, nested: [], suspicious: true, effectiveCwd };
     if (!WRAPPERS.has(name)) break;
     args = args.slice(1);
     while (args.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(args[0]) || /^-/.test(args[0]))) {
       const flag = args[0];
+      if (name === "env" && ["-C", "--chdir"].includes(flag)) {
+        effectiveCwd = args[1];
+      } else if (name === "env" && flag.startsWith("--chdir=")) {
+        effectiveCwd = flag.slice(flag.indexOf("=") + 1);
+      }
       // Value-taking options must consume their operand, or the operand becomes
       // a fake executable and the real dangerous payload is skipped.
       const takesValue = (name === "env" && ["-C", "--chdir", "-u", "--unset", "-S", "--split-string"].includes(flag)) ||
         (["timeout", "stdbuf", "nice", "ionice"].includes(name) && /^-[a-zA-Z]$/.test(flag));
       args = args.slice(1);
       if (takesValue) {
-        if (!args.length) return { args, nested: [], suspicious: true };
+        if (!args.length) return { args, nested: [], suspicious: true, effectiveCwd };
         args = args.slice(1);
       }
     }
   }
-  return { args, nested: [], suspicious };
+  return { args, nested: [], suspicious, effectiveCwd };
 }
 
 function valueAfterEquals(token) {
@@ -431,7 +437,7 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
       }
       if (token.startsWith("--target-directory=")) {
         destinations.push(valueAfterEquals(token));
-      } else if (name === "cp" && token.startsWith("-t") && token.length > 2) {
+      } else if (["cp", "install"].includes(name) && token.startsWith("-t") && token.length > 2) {
         destinations.push(token.slice(2));
       } else if (!token.startsWith("-")) {
         sources.push(token);
@@ -500,6 +506,12 @@ function scanSegment(segment, cwd, fsApi, inheritedIndirect = false) {
   const unwrapped = unwrap(segment);
   let { args } = unwrapped;
   const { nested, suspicious } = unwrapped;
+  if (unwrapped.effectiveCwd !== undefined) {
+    if (!unwrapped.effectiveCwd || /[$`]/.test(unwrapped.effectiveCwd)) {
+      return deny("unresolved-suspicious", "env working directory cannot be resolved safely.");
+    }
+    effectiveCwd = path.resolve(cwd, unwrapped.effectiveCwd);
+  }
   // GNU env can change directory before executing its payload. Inspect the raw
   // prefix too: unwrap() intentionally removes wrapper options from its args.
   if (executable(segment[0] ?? "") === "env") {
