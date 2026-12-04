@@ -719,6 +719,54 @@ def test_disable_waits_for_active_requests_before_stopping_wrapper(
         manager.stop()
 
 
+def test_disable_preserves_busy_wrapper_after_drain_deadline(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    key = "kimi-k3.1-pro-ph01"
+    runtime.active[key] = 1
+
+    manager.set_desired(KIMI, False)
+    manager._reconcile_disabled(KIMI)
+
+    node = manager.snapshot()["models"][0]["nodes"][0]
+    assert key in runtime.wrappers
+    assert node["phase"] == "waiting"
+    assert node["error"] == "disable drain timeout with 1 active requests"
+    assert manager.snapshot()["models"][0]["phase"] == "draining"
+
+    runtime.active[key] = 0
+    manager._reconcile_disabled(KIMI)
+    assert key not in runtime.wrappers
+    assert manager.snapshot()["models"][0]["phase"] == "disabled"
+
+
+def test_disable_does_not_treat_missing_activity_as_idle(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    key = "kimi-k3.1-pro-ph01"
+    monkeypatch.setattr(runtime, "active_requests", lambda spec, node: None)
+
+    manager.set_desired(KIMI, False)
+    manager._reconcile_disabled(KIMI)
+
+    node = manager.snapshot()["models"][0]["nodes"][0]
+    assert key in runtime.wrappers
+    assert node["phase"] == "waiting"
+    assert node["error"] == "disable activity metrics unavailable; wrapper retained"
+
+
 def test_router_payload_is_versioned_and_authoritative(tmp_path) -> None:
     config = make_config(tmp_path)
     manager = LifecycleManager(config, runtime=FakeRuntime(config))

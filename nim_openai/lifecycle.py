@@ -1766,12 +1766,12 @@ class LifecycleManager:
         spec: ModelSpec,
         node: NodeSpec,
         deadline: float,
-    ) -> int:
+    ) -> int | None:
         last = 0
         while time.time() < deadline:
             active = self.runtime.active_requests(spec, node)
             if active is None:
-                return last
+                return None
             last = active
             if active == 0:
                 return 0
@@ -1817,11 +1817,26 @@ class LifecycleManager:
             )
             if self._is_desired(public_id):
                 return
-            if active:
-                log.warning(
-                    "drain timeout for %s/%s with %d requests",
-                    spec.public_id, node.id, active,
+            if active is None or active:
+                error = (
+                    "disable activity metrics unavailable; wrapper retained"
+                    if active is None else
+                    f"disable drain timeout with {active} active requests"
                 )
+                log.warning("%s/%s", spec.public_id, error)
+                # A disabled model must never stop a busy or unmeasurable
+                # wrapper. ``waiting`` keeps it out of ready routes while the
+                # disabled worker retries the drain; drain_wait/retry_wait
+                # belong to enabled scale-down recovery and could restart it.
+                self._set_node(
+                    public_id, node.id, phase="waiting", error=error,
+                    next_retry_ts=None,
+                )
+                with self.store.lock:
+                    operation = self.store.models[public_id].get("operation")
+                    if isinstance(operation, dict):
+                        operation["message"] = error
+                continue
             lock = self._locks[node.id]
             with lock:
                 if self._is_desired(public_id):
