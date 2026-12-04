@@ -868,6 +868,13 @@ def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
     assert glm["leaves"][1]["state"]["rate_limit_state"] == "cooling"
     assert glm["leaves"][1]["state"]["rate_limit_age_s"] == 240.0
     assert glm["leaves"][1]["state"]["next_recovery_probe_in_s"] == 600.0
+    # Model-level health rollup: 1 of 2 accounts cooling, pool not exhausted.
+    assert glm["health"] == {
+        "total_accounts": 2,
+        "cooling_accounts": 1,
+        "pool_exhausted": False,
+        "next_recovery_in_s": 600.0,
+    }
     assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
     assert glm["probe"]["target"] == "@account-2"
     assert glm["metrics"]["ttft_samples"] == 4
@@ -884,6 +891,72 @@ def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
     assert stats["metrics"]["overflow_routes"] == 0  # baseline is not a delta
     assert stats["totals"]["api_accounts"] == 2
     assert "nim" in stats["router"]
+
+
+def _health_account(state: str, probe_in: float | None) -> dict:
+    return {
+        "inflight": 0, "prompt_tokens_total": 0, "completion_tokens_total": 0,
+        "cached_tokens_total": 0, "requests_total": 0, "errors_total": 0,
+        "routes_total": 0, "sticky_routes": 0,
+        "rate_limit_state": state,
+        "next_recovery_probe_in_s": probe_in,
+    }
+
+
+@pytest.mark.parametrize(
+    "accounts,expected",
+    [
+        # All cooling -> pool exhausted, next probe = soonest across accounts.
+        (
+            {
+                "account-1": _health_account("cooling", 300.0),
+                "account-2": _health_account("persistent", 120.0),
+            },
+            {
+                "total_accounts": 2, "cooling_accounts": 2,
+                "pool_exhausted": True, "next_recovery_in_s": 120.0,
+            },
+        ),
+        # All available -> healthy, no next probe.
+        (
+            {
+                "account-1": _health_account("available", None),
+                "account-2": _health_account("available", None),
+            },
+            {
+                "total_accounts": 2, "cooling_accounts": 0,
+                "pool_exhausted": False, "next_recovery_in_s": None,
+            },
+        ),
+        # Zero accounts -> not exhausted (nothing to route, but not "all cooling").
+        (
+            {},
+            {
+                "total_accounts": 0, "cooling_accounts": 0,
+                "pool_exhausted": False, "next_recovery_in_s": None,
+            },
+        ),
+    ],
+)
+def test_nim_model_health_rollup(dash, monkeypatch, accounts, expected) -> None:
+    now = float(int(time.time()))
+    monkeypatch.setattr(dash.time, "time", lambda: now)
+    model = "nim/z-ai/glm-5.3-flash"
+    dash.router_state["routing"] = {
+        "nim": {
+            "configured": True, "accounts": len(accounts),
+            "models": [model],
+            "models_state": {
+                model: {"inflight": 0, "routes_total": 0, "sticky_routes": 0,
+                        "accounts": accounts},
+            },
+        },
+    }
+    dash.record_router_sample(dash.router_state["routing"], now)
+    stats = dash.api_stats(1)
+    nim = next(p for p in stats["providers"] if p["id"] == "nim")
+    glm = nim["models"][0]
+    assert glm["health"] == expected
 
 
 def test_probe_metrics_hierarchy_is_separate_from_business(dash, monkeypatch) -> None:
