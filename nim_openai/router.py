@@ -27,7 +27,7 @@ from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
 from .nim_provider_settings import (
     NimProviderSettings,
-    fetch_catalog_for_key,
+    fetch_catalog as fetch_nim_catalog,
     normalize_model_id as normalize_nim_model_id,
 )
 from .opencode_go import OpenCodeGoBackend
@@ -243,11 +243,14 @@ class RouterBackend:
             if task is not None and not task.done():
                 task.cancel()
 
-    def _apply_nim_reconfigure(self, action: str, model: str | None = None) -> None:
+    def _apply_nim_reconfigure(
+        self, action: str, model: str | None = None,
+        account_index: int | None = None,
+    ) -> None:
         self.nim_pool.reconfigure(
             self.nim_settings.keys, self.nim_settings.models,
             self.nim_settings.labels, action=action, model=model,
-            allow_busy_monitor=action in {"delete_key", "clear_keys", "delete_model"},
+            account_index=account_index,
         )
         self._nim_probe_generation += 1
         if action == "delete_model" and model is not None:
@@ -261,15 +264,14 @@ class RouterBackend:
         async with self._nim_settings_lock:
             async with self.nim_pool._configuration_transaction():
                 before = self.nim_settings.state_snapshot()
-                if action in {"delete_key", "clear_keys"} and (
-                    any(leaf.inflight for leaf in self.nim_pool._leaves.values())
-                    or any(self.nim_pool._account_test_inflight.values())
-                    or self.nim_pool._recovery_inflight
-                ):
-                    raise self.nim_pool._configuration_busy()
                 previous_generation = self.nim_pool.generation
                 previous_probe_generation = self._nim_probe_generation
                 model = None
+                account_index = None
+                if action == "delete_key":
+                    label = payload.get("label")
+                    if isinstance(label, str) and label in self.nim_pool.accounts:
+                        account_index = self.nim_pool.accounts.index(label)
                 if action == "delete_model":
                     model = normalize_nim_model_id(
                         payload.get("model", payload.get("id"))
@@ -277,14 +279,16 @@ class RouterBackend:
                 try:
                     if action == "sync_models":
                         async with asyncio.timeout(15):
-                            entries = await fetch_catalog_for_key(
+                            entries = await fetch_nim_catalog(
                                 self.nim_pool._get_client(), timeout=15,
                             )
                         unlisted = self.nim_settings.sync_catalog(entries)
                     else:
                         self.nim_settings.update(payload)
                     try:
-                        self._apply_nim_reconfigure(str(action), model)
+                        self._apply_nim_reconfigure(
+                            str(action), model, account_index,
+                        )
                     except BaseException:
                         self.nim_settings.restore(before)
                         self.nim_settings.save()
@@ -356,13 +360,11 @@ class RouterBackend:
                 code="key_test_unauthorized",
             )
         if status == 429:
-            error = OpenAIError(
+            raise OpenAIError(
                 "NIM API Key was accepted, but the test was rate limited",
                 status_code=429, error_type="rate_limit_error",
-                code="key_test_rate_limited",
+                code="key_test_rate_limited", credential_valid=True,
             )
-            error.credential_valid = True
-            raise error
         if status is None:
             error = str(result.get("error") or "").lower()
             timed_out = "timeout" in error or "timed out" in error
@@ -388,7 +390,7 @@ class RouterBackend:
             )
         # Catalog metadata is informational only and cannot make the test pass.
         try:
-            entries = await fetch_catalog_for_key(
+            entries = await fetch_nim_catalog(
                 self.nim_pool._get_client(), timeout=15,
             )
             model_count = len(entries)
@@ -1300,6 +1302,11 @@ class RouterBackend:
                     model, target, state["error"],
                 )
         except asyncio.CancelledError:
+            # Reconfiguration explicitly discards this attempt. Do not turn a
+            # late cancellation into fresh health, even for unusual upstreams
+            # that delay or suppress cancellation during stream cleanup.
+            if provider == "nim" and nim_generation != self._nim_probe_generation:
+                return
             raise
         except TimeoutError:
             if provider == "nim" and nim_generation != self._nim_probe_generation:

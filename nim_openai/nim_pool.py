@@ -218,12 +218,29 @@ class NimKeyPool:
             code="configuration_busy",
         )
 
-    def _require_key_mutation_idle(self) -> None:
+    def _require_key_mutation_idle(
+        self, affected: set[int] | None = None,
+        *, allow_busy_monitor: bool = False,
+    ) -> None:
+        """Reject only work whose account identity a key mutation would change."""
+        selected = (
+            lambda _model, index: affected is None or index in affected
+        )
         if (
-            any(leaf.inflight for leaf in self._leaves.values())
-            or any(self._probe_inflight.values())
-            or any(self._account_test_inflight.values())
-            or self._recovery_inflight
+            any(
+                leaf.inflight and selected(model, index)
+                for (model, index), leaf in self._leaves.items()
+            )
+            or any(
+                count and selected(model, index)
+                for (model, index), count in self._probe_inflight.items()
+                if not allow_busy_monitor
+            )
+            or any(
+                count and selected(model, index)
+                for (model, index), count in self._account_test_inflight.items()
+            )
+            or any(selected(model, index) for model, index in self._recovery_inflight)
         ):
             raise self._configuration_busy()
 
@@ -273,18 +290,21 @@ class NimKeyPool:
     def reconfigure(
         self, keys: list[str], models: list[str], labels: dict[str, str], *,
         action: str = "", model: str | None = None,
-        allow_busy_monitor: bool = False,
+        account_index: int | None = None,
     ) -> None:
         """Install one persisted config, retaining stable in-flight leaves."""
         if action in {"delete_key", "clear_keys"}:
-            if any(leaf.inflight for leaf in self._leaves.values()) or (
-                any(self._probe_inflight.values()) and not allow_busy_monitor
-            ) or any(self._account_test_inflight.values()) or self._recovery_inflight:
-                raise self._configuration_busy()
-        elif action == "delete_model" and model is not None:
-            self._require_model_mutation_idle(
-                model, allow_busy_monitor=allow_busy_monitor,
+            # delete_key shifts every later account-N alias, not just the row
+            # removed from the UI. clear_keys affects the complete pool.
+            affected = (
+                None if action == "clear_keys" or account_index is None
+                else set(range(account_index, len(self.keys)))
             )
+            self._require_key_mutation_idle(
+                affected, allow_busy_monitor=True,
+            )
+        elif action == "delete_model" and model is not None:
+            self._require_model_mutation_idle(model, allow_busy_monitor=True)
         self.generation += 1
         self.keys = list(keys)
         self.models = list(models)
@@ -304,8 +324,36 @@ class NimKeyPool:
             for tasks in self._probe_tasks.values():
                 for task in tasks:
                     task.cancel()
-            self._leaves.clear()
-            self._recovery_inflight.clear()
+            if action == "clear_keys":
+                self._leaves.clear()
+                self._recovery_inflight.clear()
+            elif account_index is not None:
+                # Earlier aliases are stable and may still be active. Later
+                # aliases shift left, so retain their cooldown/accounting under
+                # the new index instead of silently making limited keys eligible.
+                def remap_index(index: int) -> int | None:
+                    if index == account_index:
+                        return None
+                    return index - 1 if index > account_index else index
+
+                def remap_items(mapping: dict) -> dict:
+                    return {
+                        (model, new_index): value
+                        for (model, index), value in mapping.items()
+                        if (new_index := remap_index(index)) is not None
+                    }
+
+                self._leaves = remap_items(self._leaves)
+                self._probe_inflight = remap_items(self._probe_inflight)
+                self._probe_tasks = remap_items(self._probe_tasks)
+                self._account_test_inflight = remap_items(
+                    self._account_test_inflight,
+                )
+                self._recovery_inflight = {
+                    (model, new_index)
+                    for model, index in self._recovery_inflight
+                    if (new_index := remap_index(index)) is not None
+                }
         elif action == "delete_model" and model is not None:
             self._leaves = {
                 key: leaf for key, leaf in self._leaves.items() if key[0] != model
@@ -483,22 +531,20 @@ class NimKeyPool:
     def _leaf(self, model: str, index: int) -> _Leaf:
         return self._leaves.setdefault((model, index), _Leaf())
 
-    def settings_snapshot(self) -> dict[str, Any]:
-        """A small settings-only facade for a directly constructed pool."""
-        from .nim_provider_settings import NimProviderSettings
-
-        return NimProviderSettings(
-            seed_keys=self.keys, seed_models=self.models, seed_labels=self.labels,
-        ).snapshot()
-
     def _load(self, model: str, index: int, *, monitor_probe: bool) -> int:
-        load = self._leaf(model, index).inflight
         if monitor_probe:
-            load += self._probe_inflight.get((model, index), 0)
-        return load
+            # Health selection is read-only: merely observing an idle pair must
+            # not create state that later blocks key deletion or model removal.
+            leaf = self._leaves.get((model, index))
+            return (
+                (leaf.inflight if leaf is not None else 0)
+                + self._probe_inflight.get((model, index), 0)
+            )
+        return self._leaf(model, index).inflight
 
     def _available(self, model: str, index: int) -> bool:
-        return self._leaf(model, index).rate_limit_state == "available"
+        leaf = self._leaves.get((model, index))
+        return leaf is None or leaf.rate_limit_state == "available"
 
     def _pool_exhausted(self, model: str) -> OpenAIError:
         if not self.keys:

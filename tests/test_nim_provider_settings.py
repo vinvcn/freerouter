@@ -530,8 +530,9 @@ async def test_delete_model_discards_old_probe_result(tmp_path, monkeypatch) -> 
     assert response.status_code == 200, response.text
     assert MODEL not in backend.nim_pool.models
     release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    # A deleted generation is consumed as a discarded result, never published.
+    # The wrapper _probe_model still shields its parent polling cycle.
+    await task
     assert MODEL not in backend._probes
 
     # Re-adding is a new generation too; an old success cannot restore health.
@@ -539,6 +540,166 @@ async def test_delete_model_discards_old_probe_result(tmp_path, monkeypatch) -> 
         "action": "add_model", "model": MODEL,
     })
     assert MODEL not in backend._probes
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_monitor_probe_does_not_block_delete_key(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = make_app(tmp_path)
+    assert backend.nim_pool._leaves == {}
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def measure(client, **kwargs):
+        started.set()
+        await release.wait()
+        return {"ok": False, "http_status": 429, "error": "limited"}
+
+    monkeypatch.setattr(probe, "measure_stream", measure)
+    task = asyncio.create_task(backend.nim_pool.probe_model(
+        MODEL, {"messages": []}, session="monitor", timeout=10, max_tokens=32,
+        account_test=False,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        # Automatic selection inspects every account but creates no idle leaves.
+        assert set(backend.nim_pool._leaves) == {(MODEL, 0)}
+        assert backend.nim_pool._leaves[MODEL, 0].inflight == 0
+        response = await client.post("/control/nim/settings", json={
+            "action": "delete_key", "label": "account-1",
+        })
+        assert response.status_code == 200, response.text
+        assert backend.nim_pool.keys == ["second-secret"]
+        assert backend.nim_pool._leaves == {}
+    finally:
+        release.set()
+        outcome = await asyncio.wait_for(
+            asyncio.gather(task, return_exceptions=True), 1,
+        )
+    assert outcome == [None] or isinstance(outcome[0], asyncio.CancelledError)
+    assert all(
+        leaf.rate_limit_state == "available"
+        for leaf in backend.nim_pool._leaves.values()
+    )
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_initial_health_probe_does_not_block_delete_model(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = make_app(tmp_path)
+
+    async def measure(client, **kwargs):
+        return {
+            "ok": True, "http_status": 200, "ttft_ms": 1, "elapsed_ms": 2,
+            "completion_tokens": 1, "usage": {"completion_tokens": 1},
+        }
+
+    monkeypatch.setattr(probe, "measure_stream", measure)
+    await backend._probe_model_once("nim", MODEL)
+    assert backend._probes[MODEL]["status"] == "healthy"
+    assert set(backend.nim_pool._leaves) == {(MODEL, 0)}
+    response = await client.post("/control/nim/settings", json={
+        "action": "delete_model", "model": MODEL,
+    })
+    assert response.status_code == 200, response.text
+    assert MODEL not in backend.nim_pool.models
+    assert MODEL not in backend._probes
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delete_key_only_checks_deleted_and_later_accounts(tmp_path) -> None:
+    backend, client, _ = make_app(tmp_path, keys="one,two,three")
+    earlier = backend.nim_pool._leaf(MODEL, 0)
+    earlier.inflight = 1
+    deleted = await client.post("/control/nim/settings", json={
+        "action": "delete_key", "label": "account-2",
+    })
+    assert deleted.status_code == 200, deleted.text
+    assert backend.nim_pool.keys == ["one", "three"]
+    # Stable earlier state survives; shifted state follows its credential.
+    assert backend.nim_pool._leaves[MODEL, 0] is earlier
+    assert earlier.inflight == 1
+    backend.nim_pool._release(MODEL, 0, leaf=earlier)
+
+    later = backend.nim_pool._leaf(MODEL, 1)
+    later.inflight = 1
+    busy = await client.post("/control/nim/settings", json={
+        "action": "delete_key", "label": "account-1",
+    })
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "configuration_busy"
+    assert backend.nim_pool.keys == ["one", "three"]
+    backend.nim_pool._release(MODEL, 1, leaf=later)
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delete_key_remaps_cooldown_and_recovery_to_new_alias(tmp_path) -> None:
+    backend, client, _ = make_app(tmp_path, keys="one,two,three")
+    earlier = backend.nim_pool._leaf(MODEL, 0)
+    earlier.rate_limit_state = "cooling"
+    shifted = backend.nim_pool._leaf(MODEL, 2)
+    shifted.rate_limit_state = "persistent"
+    shifted.rate_limited_since_ts = time.time() - 50000
+    shifted.next_recovery_probe_ts = time.time() + 600
+    removed = backend.nim_pool._leaf(MODEL, 1)
+    removed.rate_limit_state = "cooling"
+
+    response = await client.post("/control/nim/settings", json={
+        "action": "delete_key", "label": "account-2",
+    })
+    assert response.status_code == 200, response.text
+    assert backend.nim_pool.keys == ["one", "three"]
+    assert backend.nim_pool._leaves == {
+        (MODEL, 0): earlier,
+        (MODEL, 1): shifted,
+    }
+    assert shifted.rate_limit_state == "persistent"
+    state = backend.nim_pool.snapshot()["models_state"][MODEL]["accounts"]
+    assert state["account-1"]["rate_limit_state"] == "cooling"
+    assert state["account-2"]["rate_limit_state"] == "persistent"
+    assert "account-3" not in state
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_settings_cancellation_and_parent_cancellation_remain_distinct(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = make_app(tmp_path)
+    started = asyncio.Event()
+
+    async def blocked_probe(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(backend.nim_pool, "probe_model", blocked_probe)
+    configured_cycle = asyncio.create_task(backend._probe_model("nim", MODEL))
+    await asyncio.wait_for(started.wait(), 1)
+    response = await client.post("/control/nim/settings", json={
+        "action": "delete_model", "model": MODEL,
+    })
+    assert response.status_code == 200, response.text
+    await asyncio.wait_for(configured_cycle, 1)
+    assert not configured_cycle.cancelled()
+    assert MODEL not in backend._probes
+
+    started.clear()
+    closing_cycle = asyncio.create_task(backend._probe_model("nim", MODEL))
+    await asyncio.wait_for(started.wait(), 1)
+    closing_cycle.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing_cycle
     await backend.close()
     await client.aclose()
 

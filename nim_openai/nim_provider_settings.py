@@ -305,11 +305,10 @@ def catalog_from_upstream(payload: Any) -> list[dict[str, Any]]:
     return entries
 
 
-async def fetch_catalog_for_key(
-    client: Any, key: str = "", *, timeout: float = 15,
+async def fetch_catalog(
+    client: Any, *, timeout: float = 15,
 ) -> list[dict[str, Any]]:
-    """Fetch public model metadata; this never validates an API credential."""
-    del key  # Backward-compatible call signature; credentials are not sent.
+    """Fetch public model metadata without sending an API credential."""
     try:
         response = await client.get(NIM_MODELS_URL, timeout=timeout)
     except Exception as exc:

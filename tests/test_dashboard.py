@@ -1802,6 +1802,8 @@ def test_nim_settings_is_a_standalone_static_page(dash) -> None:
     assert 'action: "add_model", model: id' in html
     assert 'action: "delete_model", model: id' in html
     assert 'action: "sync_models"' in html
+    assert "snapshot.sync?.unlisted_models?.length" in html
+    assert "snapshot.sync?.removed_models" not in html
     assert 'id="manual-model" type="text"' in html
     assert "nim/... 或上游模型 ID" in html
     assert "后续账号会按顺序重新编号" in html

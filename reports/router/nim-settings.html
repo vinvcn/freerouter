@@ -645,7 +645,7 @@ byId("key-list").addEventListener("click", event => {
 });
 byId("sync-models").addEventListener("click", () => {
   mutate({action: "sync_models"}, snapshot => {
-    const removed = Number(snapshot.sync?.removed_models?.length || 0);
+    const removed = Number(snapshot.sync?.unlisted_models?.length || 0);
     return `模型目录已同步：${snapshot.catalog.length} 个上游模型${removed ? `；${removed} 个已添加模型在上游未列出` : ""}`;
   }, "正在同步最新模型目录…");
 });

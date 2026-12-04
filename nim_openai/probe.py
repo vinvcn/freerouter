@@ -75,6 +75,20 @@ def _timings_from_header(value: str | None) -> dict[str, float]:
     return timings
 
 
+def _transport_error_text(exc: Exception, headers: dict[str, str]) -> str:
+    """Keep useful diagnostics without reflecting request credentials to logs."""
+    secrets = [
+        value for key, value in headers.items()
+        if key.lower() in {"authorization", _PROBE_HEADER} and value
+    ]
+    text = str(exc)
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
+        if secret.lower().startswith("bearer "):
+            text = text.replace(secret[7:], "[redacted]")
+    return f"{type(exc).__name__}: {text}"[:300]
+
+
 def upstream_error_text(payload: Any, status: int) -> str:
     """Return a bounded human-readable upstream error for probes and NIM."""
     if isinstance(payload, dict):
@@ -261,7 +275,7 @@ async def measure_stream(
             await _pending_stage_timings(client, url)
         )
     except Exception as exc:  # noqa: BLE001 - probes report transport failures
-        result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        result["error"] = _transport_error_text(exc, headers)
     return _finish(result, started)
 
 
