@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Callable
 
-from freerouter_release.config import DeploymentConfig
+from freerouter_release.config import DeploymentConfig, require_production_opt_in
 from freerouter_release.locking import dependency_hash
 from freerouter_release.runner import SystemRunner
 from freerouter_release.util import (
@@ -73,6 +73,11 @@ def excluded(path: str) -> bool:
 def validate_tree(root: Path) -> None:
     for path in root.rglob("*"):
         relative = path.relative_to(root).as_posix()
+        if relative == ".venv" or relative.startswith(".venv/"):
+            # The generated virtualenv legitimately uses relative symlinks
+            # (bin/python -> python3, lib64 -> lib); it is rebuilt per release
+            # and excluded from SHA256SUMS, so skip archive-style checks.
+            continue
         if excluded(relative):
             raise RuntimeError(f"forbidden content in release: {relative}")
         if path.is_symlink():
@@ -106,12 +111,14 @@ class ReleaseBuilder:
         *,
         output_root: Path | None = None,
         skip_venv: bool = False,
+        live: bool = False,
     ) -> dict:
         # ``^{commit}`` accepts any commit-ish, never a working tree or index.
         commit = self._git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise RuntimeError("ref did not resolve to a full commit hash")
         config = DeploymentConfig.load(output_root)
+        require_production_opt_in(config.root, live, "build")
         built = self.now().astimezone(timezone.utc)
         release_id = f"{built.strftime('%Y%m%dT%H%M%S')}Z-{commit}"
         destination = config.release(release_id)

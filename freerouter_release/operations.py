@@ -6,7 +6,14 @@ from pathlib import Path
 import uuid
 
 from freerouter_release.build import verify_release_integrity
-from freerouter_release.config import COMPONENTS, DeploymentConfig
+from freerouter_release.config import (
+    COMPONENTS,
+    DeploymentConfig,
+    default_unit_install_dir,
+    is_live_install_dir,
+    live_systemd_enabled,
+    require_production_opt_in,
+)
 from freerouter_release.runner import SystemRunner
 from freerouter_release.units import UnitRenderer
 from freerouter_release.util import (
@@ -24,10 +31,33 @@ class ReleaseManager:
         *,
         runner: SystemRunner | None = None,
         unit_install_dir: Path | None = None,
+        live_systemd: bool | None = None,
     ) -> None:
         self.config = config
         self.runner = runner or SystemRunner()
-        self.renderer = UnitRenderer(config, runner=self.runner, install_dir=unit_install_dir)
+        self.live = live_systemd_enabled(live_systemd)
+        self.install_dir = unit_install_dir or default_unit_install_dir()
+        self.renderer = UnitRenderer(
+            config, runner=self.runner, install_dir=unit_install_dir, live_systemd=self.live
+        )
+
+    def _unit_actions(self, install_units: bool) -> str:
+        if not install_units:
+            return "not-requested"
+        return "live" if self.live else "skipped-sandbox"
+
+    def _check_install_mode(self, install_units: bool) -> None:
+        if (
+            install_units
+            and not self.live
+            and is_live_install_dir(self.install_dir)
+        ):
+            raise RuntimeError(
+                "refusing to overwrite live user units in sandbox mode "
+                "(unit install dir resolves to the live user unit directory); "
+                "the explicit --live-systemd interlock is required; run production "
+                "changes only from a separate human-operated session"
+            )
 
     def _require_release(self, release_id: str) -> None:
         validate_release_id(release_id)
@@ -49,6 +79,8 @@ class ReleaseManager:
         return {
             "mode": "plan",
             "release_id": release_id,
+            "unit_actions": self._unit_actions(install_units),
+            "unit_install_dir": str(self.install_dir),
             "components": {
                 component: {
                     "current": read_current(self.config.current(component)),
@@ -71,6 +103,9 @@ class ReleaseManager:
     ) -> dict:
         if install_units and not apply:
             raise ValueError("--install-units requires --apply")
+        if apply:
+            require_production_opt_in(self.config.root, self.live, "deploy")
+        self._check_install_mode(install_units)
         plan = self.plan(release_id, components, install_units)
         if not apply:
             return plan
@@ -108,6 +143,9 @@ class ReleaseManager:
     ) -> dict:
         if install_units and not apply:
             raise ValueError("--install-units requires --apply")
+        if apply:
+            require_production_opt_in(self.config.root, self.live, "rollback")
+        self._check_install_mode(install_units)
         self._require_release(release_id)
         if not apply:
             return {
@@ -117,6 +155,7 @@ class ReleaseManager:
                 "components": list(components),
                 "data_deleted": False,
                 "install_units": install_units,
+                "unit_actions": self._unit_actions(install_units),
             }
         verify_release_integrity(self.config.release(release_id))
         lock = self.config.root / self.config.policy["deploy_lock"]
@@ -153,6 +192,7 @@ class ReleaseManager:
             "started_at": utc_now(),
             "status": "in_progress",
             "install_units": install_units,
+            "unit_actions": self._unit_actions(install_units),
             "components": list(components),
             "before": {component: self._pointer_snapshot(component) for component in components},
             "changed": [],
@@ -203,6 +243,7 @@ class ReleaseManager:
             "components": transaction["components"],
             "changed": transaction["changed"],
             "rolled_back": transaction["rolled_back"],
+            "unit_actions": transaction.get("unit_actions"),
         }
 
     def _retain_releases(self) -> None:

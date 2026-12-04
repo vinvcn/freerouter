@@ -23,12 +23,26 @@ DEFAULT_RELEASE = Path(
     os.environ.get("FREEROUTER_RELEASE", DEFAULT_ROOT / "current/images")
 )
 DEFAULT_RUNTIME = Path(
-    os.environ.get("FREEROUTER_RUNTIME_DIR", DEFAULT_ROOT / "runtime/images")
+    os.environ.get(
+        "FREEROUTER_RUNTIME_DIR",
+        os.environ.get("NIM_IMAGE_RUNTIME_DIR", DEFAULT_ROOT / "runtime/images"),
+    )
+)
+LEGACY_RUNTIME = os.environ.get("NIM_IMAGE_RUNTIME_DIR") and not os.environ.get(
+    "FREEROUTER_ROOT"
 )
 DEFAULT_CONFIG = Path(
-    os.environ.get("FREEROUTER_CONFIG_DIR", DEFAULT_ROOT / "config")
+    os.environ.get(
+        "FREEROUTER_CONFIG_DIR",
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "config"),
+    )
 )
-DEFAULT_LOGS = Path(os.environ.get("FREEROUTER_LOGS_DIR", DEFAULT_ROOT / "logs"))
+DEFAULT_LOGS = Path(
+    os.environ.get(
+        "FREEROUTER_LOGS_DIR",
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "logs"),
+    )
+)
 UNIT_NAMES = (
     "nim-image-xvfb.service",
     "nim-image-mihomo@1.service",
@@ -256,6 +270,14 @@ def render(args: argparse.Namespace) -> None:
     private_directory(key.parent)
     private_directory(args.logs.resolve())
     if not key.exists() and not key.is_symlink():
+        # Only the explicit unified-release contract may bootstrap a private
+        # key. Bare developer/test invocations must never create secret
+        # artifacts in the source checkout's config/ directory.
+        if "FREEROUTER_ROOT" not in os.environ:
+            raise RuntimeError(
+                f"missing private Images API key: {key}; provide a 0600 key in "
+                "a temporary runtime or set the explicit FREEROUTER_ROOT contract"
+            )
         create_key(key)
     require_private_file(key)
     if not key.read_text(encoding="utf-8").strip():

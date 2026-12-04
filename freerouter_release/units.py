@@ -6,7 +6,13 @@ import base64
 import os
 from pathlib import Path
 
-from freerouter_release.config import DeploymentConfig, default_unit_install_dir
+from freerouter_release.config import (
+    DeploymentConfig,
+    default_unit_install_dir,
+    is_live_install_dir,
+    live_systemd_enabled,
+    require_production_opt_in,
+)
 from freerouter_release.observe import Observer
 from freerouter_release.runner import SystemRunner
 
@@ -24,13 +30,25 @@ class UnitRenderer:
         *,
         runner: SystemRunner | None = None,
         install_dir: Path | None = None,
+        live_systemd: bool | None = None,
     ) -> None:
         self.config = config
         self.runner = runner or SystemRunner()
         self.install_dir = install_dir or default_unit_install_dir()
+        self.live = live_systemd_enabled(live_systemd)
         self.observer = Observer(config, runner=self.runner)
 
+    def _require_unit_files_may_touch_live_dir(self) -> None:
+        if not self.live and is_live_install_dir(self.install_dir):
+            raise RuntimeError(
+                "refusing to overwrite live user units in sandbox mode "
+                "(unit install dir resolves to the live user unit directory); "
+                "the explicit --live-systemd interlock is required; run production "
+                "changes only from a separate human-operated session"
+            )
+
     def render(self, release_id: str, components: tuple[str, ...]) -> dict[str, list[str]]:
+        require_production_opt_in(self.config.root, self.live, "render")
         release = self.config.release(release_id)
         if not release.is_dir():
             raise FileNotFoundError(f"release not found: {release}")
@@ -110,12 +128,16 @@ class UnitRenderer:
             for unit in self.config.expected_units(component):
                 path = self.install_dir / unit
                 regular = path.is_file() and not path.is_symlink()
+                if self.live:
+                    state = observer.unit_state(component, unit)
+                else:
+                    state = {"active": "unknown-sandbox", "enabled": "unknown-sandbox"}
                 units[unit] = {
                     "content": base64.b64encode(path.read_bytes()).decode("ascii")
                     if regular
                     else None,
                     "mode": path.stat().st_mode & 0o777 if regular else None,
-                    "state": observer.unit_state(component, unit),
+                    "state": state,
                 }
             snapshot["components"][component] = units
         return snapshot
@@ -126,7 +148,10 @@ class UnitRenderer:
         On any failure, the caller marks this component changed and ``restore``
         rolls back its units and services together with its current pointer.
         """
+        self._require_unit_files_may_touch_live_dir()
         self._install_files(release_id, component)
+        if not self.live:
+            return list(previous)
         self._systemctl("daemon-reload")
         if component == "monitor":
             self._disable(previous)
@@ -135,6 +160,7 @@ class UnitRenderer:
         return list(previous)
 
     def restore(self, component: str, previous: dict) -> None:
+        self._require_unit_files_may_touch_live_dir()
         self.runner.mkdir(self.install_dir)
         for unit, old in previous.items():
             path = self.install_dir / unit
@@ -145,6 +171,8 @@ class UnitRenderer:
                 self.runner.write_bytes(
                     path, base64.b64decode(old["content"]), mode=old["mode"]
                 )
+        if not self.live:
+            return
         self._systemctl("daemon-reload")
         if component == "monitor":
             self._disable(previous)
@@ -180,6 +208,13 @@ class UnitRenderer:
                 self._systemctl("stop", unit)
 
     def _systemctl(self, *args: str) -> None:
+        if not self.live:
+            raise RuntimeError(
+                "sandbox mode: refusing to run "
+                f"'systemctl --user {' '.join(args)}' "
+                "(the explicit --live-systemd interlock is required; production "
+                "changes belong in a separate human-operated session)"
+            )
         result = self.runner.run(["systemctl", "--user", *args], check=False)
         if result.returncode:
             raise RuntimeError(f"systemctl {' '.join(args)} failed: {result.stderr.strip()}")

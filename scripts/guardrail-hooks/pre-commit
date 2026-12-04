@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Local development checks only; this hook does not manage production.
+set -euo pipefail
+ROOT=$(git rev-parse --show-toplevel)
+python3 "$ROOT/scripts/check_secret_artifacts.py" --git-root "$ROOT"
+bash "$ROOT/scripts/check.sh"

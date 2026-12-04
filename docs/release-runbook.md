@@ -1,7 +1,9 @@
 # FreeRouter 统一 Release 与生产迁移 Runbook
 
-> 状态：待 C1/C2 集成与离线演练验证后生效。
+> 状态：仓库实现与离线验收中；全局 OpenCode 插件和 OS 权限边界尚未启用。
 > 本文定义唯一生产部署标准。所有命令默认 dry-run；只有 `--apply` 才产生副作用。
+> `--live-systemd` 只是工具内部防误操作联锁，不是人工授权证明；生产变更必须由人在
+> 独立会话中执行，agent 不得通过弹窗、环境变量或授权文件自行批准上线。
 
 ## 1. 生产基线（定稿）
 
@@ -35,18 +37,36 @@
 
 ## 2. 日常发布
 
+默认情况下（不带 `--live-systemd`），`deploy`/`rollback` 处于 **sandbox 模式**：
+unit 文件会正常渲染并安装到 `--install-units` 指定的安装目录，但**不会执行任何
+`systemctl` 命令**（不 daemon-reload、不 enable/disable、不 stop/restart），
+事务记录里 `unit_actions` 为 `skipped-sandbox`。这是为 e2e 演练和 CI 准备的
+硬隔离——systemd 没有"隔离目录"这种说法，唯一安全的隔离就是不调用。
+
+要操作真实的用户级 systemd，必须**显式**加 `--live-systemd`，否则工具拒绝执行
+任何 systemctl。旧环境变量 `FREEROUTER_LIVE_SYSTEMD` 可由 agent 伪造，已不再是
+启用 live 的通道。即使带此联锁，生产命令也只能由人在独立会话中亲手执行：
+
 ```bash
 R=/home/pc/services/freerouter
 $R/bin/freerouter-release build --ref <commit>
 $R/bin/freerouter-release status
 $R/bin/freerouter-release deploy <release-id> --components text,images --dry-run
-$R/bin/freerouter-release deploy <release-id> --components text,images --apply
+$R/bin/freerouter-release deploy <release-id> --components text,images --apply --live-systemd
 $R/bin/freerouter-release verify <release-id>
 ```
 
+- sandbox 模式且安装目录解析到真实 unit 目录（`~/.config/systemd/user`）时，
+  `--apply --install-units` 会直接报错退出：拒绝在未授权时覆盖 live unit 文件。
+- 生产 root（`/home/pc/services/freerouter`、旧 Image root）下的 build/deploy/
+  rollback 写入也有独立联锁；不带 live 时，即使不传 `--install-units` 也不会改
+  `current/*`、创建 Release 或写事务。临时 `--root` 的 sandbox 不受影响。
+- live 模式下 `install_units` 行为不变：按各 unit 之前的 enabled/active 状态
+  恢复（operations units 先 stop 后恢复、monitor 永远不 enable）。
 - 三通道独立；Monitor 默认不发布、不启用。
-- 失败仅回滚本次已变更组件；旧指针、unit、启停状态存于 `state/transactions/`。
-- 回滚：`rollback --to <release-id> --components <...> --apply`，不删除任何数据。
+- 失败仅回滚本次已变更组件；旧指针、unit、启停状态存于 `state/transactions/`
+  （含 `unit_actions`：`live` / `skipped-sandbox` / `not-requested`）。
+- 回滚：`rollback --to <release-id> --components <...> --apply --live-systemd`，不删除任何数据。
 
 ## 3. 首次生产迁移（一次性维护窗口）
 
@@ -84,7 +104,57 @@ $R/bin/freerouter-release verify <release-id>
 - [ ] 密钥/浏览器档案/输出未进入 Release；权限 `0600/0700` 正确。
 - [ ] 维护窗口已确认，排水方案已演练。
 
-## 5. 运维边界
+## 5. 防线边界与人工上线
+
+仓库测试通过只说明代码路径符合预期，不代表 OpenCode 全局插件已经安装，也不代表
+agent 与生产之间已有 OS 安全边界。三层不能互相替代：
+
+1. `e2e-run` 是唯一支持的自动化演练入口；生产 `deploy`/`rollback` 不属于 e2e。
+2. OpenCode 插件只防止已接入工具入口的误操作，命令扫描不是完整安全边界。
+3. 要抵抗同 UID 下的 D-Bus、绝对路径、sudo/Docker 等绕过，必须使用独立 Linux
+   用户或经过单独验收的 OS 沙箱。该主机改造不在仓库测试中自动生效。
+
+上线前，agent 只交付 Release、dry-run、测试与隔离证据。人检查命令全文后，在独立
+终端执行；agent 随后只能做只读核验。Monitor 始终保持 disabled，Kimaki 转发不动。
+
+### 离线验收命令
+
+```bash
+# 在候选 commit 上运行；HEAD 不包含未提交修改。
+bin/freerouter-release e2e-run --ref <commit> \
+  --output /tmp/opencode/freerouter-e2e-report.json
+
+# 本地密钥扫描已包含在 scripts/check.sh 内，也可独立运行。
+python3 scripts/check_secret_artifacts.py --git-root "$PWD"
+
+# 在演练前后分别只读采集，然后比较；输出路径仅限本地证据目录。
+python3 scripts/prove_isolation.py snapshot --output /tmp/opencode/before.json
+# 此处运行 sandbox 命令，不运行生产 deploy。
+python3 scripts/prove_isolation.py snapshot --output /tmp/opencode/after.json
+python3 scripts/prove_isolation.py compare \
+  --before /tmp/opencode/before.json --after /tmp/opencode/after.json \
+  --output /tmp/opencode/comparison.json
+
+# 插件只跑离线 mock 合约，未安装到 OpenCode。
+node --test plugins/freerouter-production-guard/test/*.test.js
+node plugins/freerouter-production-guard/cli.js --self-check
+
+# 本地 git hook 默认 dry-run；真实安装是独立的人工动作，不自动执行。
+bash scripts/install-guardrail-hooks.sh --dry-run
+```
+
+`e2e-run` 只验证文件级 build/render/deploy/rollback，使用缩减的沙箱拓扑和
+`21720–21749` 配置端口，不启动 Chrome/mihomo/Xvfb、不监听端口、不验证真实服务。
+`--ref HEAD` 只归档 commit；验收未提交修复时必须先形成候选 commit 并记录其哈希。
+
+### 尚未由仓库自动完成
+
+- 插件真实加载到 OpenCode 后的主会话、子代理、Code Mode、Kimaki 组合验收；
+- 独立 Linux 用户或 OS 沙箱，以及 sudo/Docker/D-Bus/生产目录的权限拒绝证据；
+- 人工安装 git hook；
+- 真实生产部署与维护窗口。
+
+## 6. 运维边界
 
 - 禁止宽泛通配符重启全部 `nim-*`；按组件与 unit 精确操作。
 - 健康 Playground Chrome 不随 Python wrapper 重启。

@@ -339,6 +339,35 @@ def test_default_images_render_uses_deployment_ports_and_current_root(
     assert f"WorkingDirectory={ROOT}" in frontend
 
 
+def test_bare_render_never_creates_key_in_source_checkout(tmp_path: Path) -> None:
+    units = tmp_path / "units"
+    runtime = tmp_path / "runtime"
+    source = tmp_path / "subscription.yaml"
+    source.write_text(
+        "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/image_systemd.py",
+            "render-only",
+            "--runtime",
+            str(runtime),
+            "--unit-dir",
+            str(units),
+            "--egress-source",
+            str(source),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env={key: value for key, value in os.environ.items() if key != "FREEROUTER_ROOT"},
+    )
+    assert result.returncode != 0
+    assert "missing private Images API key" in result.stderr
+    assert not (ROOT / "config/image-api-key").exists()
+
+
 def test_shared_production_xvfb_prestart_is_unchanged():
     original = subprocess.check_output(
         ["git", "show", "origin/main:scripts/xvfb-prestart.sh"], cwd=ROOT, text=True

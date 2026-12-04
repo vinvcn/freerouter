@@ -10,6 +10,13 @@ from typing import Iterable
 
 COMPONENTS = ("text", "images", "monitor")
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/deployment.example.json"
+DEFAULT_PRODUCTION_ROOT = Path(
+    json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))["root"]
+)
+PROTECTED_ROOTS = (
+    DEFAULT_PRODUCTION_ROOT,
+    Path("/home/pc/services/nim-images"),
+)
 
 
 @dataclass(frozen=True)
@@ -110,4 +117,49 @@ def load_json(path: Path, default: object = None) -> object:
 
 def default_unit_install_dir() -> Path:
     override = os.environ.get("FREEROUTER_UNIT_INSTALL_DIR")
-    return Path(override) if override else Path.home() / ".config/systemd/user"
+    return Path(override) if override else live_unit_dir()
+
+
+def live_unit_dir() -> Path:
+    """The only directory whose units the live user manager actually reads."""
+    return Path.home() / ".config/systemd/user"
+
+
+def is_live_install_dir(path: Path) -> bool:
+    try:
+        return Path(path).resolve() == live_unit_dir().resolve()
+    except OSError:
+        return False
+
+
+def live_systemd_enabled(flag: bool | None = None) -> bool:
+    """Return the tool's anti-footgun switch, never a human authorization.
+
+    Only an explicit boolean enables the live path. The old environment switch
+    was agent-forgeable and is deliberately no longer accepted.
+    """
+    return flag is True
+
+
+def is_protected_root(path: Path) -> bool:
+    """Whether *path* is, or is contained by, a production service root."""
+    try:
+        resolved = Path(path).resolve()
+        return any(resolved == root or root in resolved.parents for root in PROTECTED_ROOTS)
+    except OSError:
+        return False
+
+
+def require_production_opt_in(root: Path, live: bool, operation: str) -> None:
+    """Fail closed before any filesystem write beneath a production root.
+
+    This flag is only a second interlock. Human authorization must happen in a
+    separate, non-agent session; a CLI flag or environment variable is not proof
+    of such authorization.
+    """
+    if is_protected_root(root) and not live:
+        raise RuntimeError(
+            f"sandbox mode: refusing production filesystem writes for {operation}: "
+            f"{root}; use a temporary --root for rehearsal. Production changes "
+            "require both the explicit live interlock and a separate human-run session"
+        )

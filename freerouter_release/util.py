@@ -56,12 +56,20 @@ def read_manifest(path: Path) -> dict[str, str]:
 def release_files(release: Path) -> list[str]:
     result = []
     for path in release.rglob("*"):
+        relative = path.relative_to(release).as_posix()
+        if relative == ".venv" or relative.startswith(".venv/"):
+            # Rebuilt per release and excluded from the manifest; its internal
+            # relative symlinks (bin/python, lib64) are expected.
+            continue
+        if "__pycache__" in relative.split("/") or relative.endswith((".pyc", ".pyo")):
+            # Interpreters may write bytecode caches while rendering units;
+            # they are generated artifacts, not release source content.
+            continue
         if path.is_symlink():
             raise ValueError(f"release contains an unexpected symlink: {path}")
         if not path.is_file():
             continue
-        relative = path.relative_to(release).as_posix()
-        if relative == "SHA256SUMS" or relative.startswith(".venv/"):
+        if relative == "SHA256SUMS":
             continue
         result.append(relative)
     return sorted(result)

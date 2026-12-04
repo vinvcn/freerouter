@@ -8,6 +8,7 @@ import re
 import sys
 import time
 
+from freerouter_release.config import require_production_opt_in
 from freerouter_release.runner import SystemRunner
 
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -44,6 +45,7 @@ def write_lock(
     *,
     runner: SystemRunner | None = None,
     input_paths: list[Path] | None = None,
+    live: bool = False,
 ) -> dict:
     """Write a full environment freeze and verify every direct input is present.
 
@@ -51,6 +53,7 @@ def write_lock(
     Pip's ``-r`` freeze mode preserves the direct requirement ordering and adds
     installed transitive dependencies below its generated marker.
     """
+    require_production_opt_in(output.parent, live, "lock")
     runner = runner or SystemRunner()
     paths = input_paths or [
         repository / "requirements.txt",

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Local, offline secret-artifact gate. This never prints credential values.
+python3 scripts/check_secret_artifacts.py --git-root "$PWD"
+
 if command -v ruff >/dev/null 2>&1; then
   ruff check .
 else
@@ -36,4 +39,10 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 fi
 # Python files are already covered by ruff and pytest; bash -n only shell scripts.
 bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/xvfb-prestart.sh \
-  scripts/image-systemd.sh scripts/image-operations.sh scripts/ttft-monitor-systemd.sh
+  scripts/image-systemd.sh scripts/image-operations.sh scripts/ttft-monitor-systemd.sh \
+  scripts/install-guardrail-hooks.sh scripts/guardrail-hooks/pre-commit
+
+# OpenCode guard tests are offline and use mock hooks, never the live server.
+if command -v node >/dev/null 2>&1 && [[ -d plugins/freerouter-production-guard ]]; then
+  node --test plugins/freerouter-production-guard/test/*.test.js
+fi

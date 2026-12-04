@@ -22,21 +22,26 @@ DEFAULT_RELEASE = Path(
     os.environ.get("FREEROUTER_RELEASE", DEFAULT_ROOT / "current/images")
 )
 DEFAULT_RUNTIME = Path(
-    os.environ.get("FREEROUTER_RUNTIME_DIR", DEFAULT_ROOT / "runtime/images")
+    os.environ.get(
+        "FREEROUTER_RUNTIME_DIR",
+        os.environ.get("NIM_IMAGE_RUNTIME_DIR", DEFAULT_ROOT / "runtime/images"),
+    )
+)
+LEGACY_RUNTIME = os.environ.get("NIM_IMAGE_RUNTIME_DIR") and not os.environ.get(
+    "FREEROUTER_ROOT"
 )
 DEFAULT_CONFIG = Path(
     os.environ.get(
         "FREEROUTER_CONFIG_DIR",
-        # Legacy rehearsal invocations only provide NIM_IMAGE_RUNTIME_DIR and
-        # keep image-api-key inside it; prefer that key over an absent global
-        # config directory instead of failing on a missing file.
-        str(DEFAULT_RUNTIME)
-        if os.environ.get("NIM_IMAGE_RUNTIME_DIR")
-        and not os.environ.get("FREEROUTER_ROOT")
-        else str(DEFAULT_ROOT / "config"),
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "config"),
     )
 )
-DEFAULT_LOGS = Path(os.environ.get("FREEROUTER_LOGS_DIR", DEFAULT_ROOT / "logs"))
+DEFAULT_LOGS = Path(
+    os.environ.get(
+        "FREEROUTER_LOGS_DIR",
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "logs"),
+    )
+)
 
 
 def render_operations(
@@ -124,8 +129,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_RELEASE)
     parser.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--logs", type=Path, default=DEFAULT_LOGS)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG if os.environ.get("FREEROUTER_ROOT") else None,
+    )
+    parser.add_argument(
+        "--logs",
+        type=Path,
+        default=DEFAULT_LOGS if os.environ.get("FREEROUTER_ROOT") else None,
+    )
     parser.add_argument("--unit-dir", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--port-base", type=int)
@@ -134,16 +147,18 @@ def main() -> None:
     reject_symlink_path(args.root)
     reject_symlink_path(args.runtime)
     reject_symlink_path(args.unit_dir)
-    reject_symlink_path(args.config)
-    reject_symlink_path(args.logs)
+    if args.config is not None:
+        reject_symlink_path(args.config)
+    if args.logs is not None:
+        reject_symlink_path(args.logs)
     root = args.root.resolve()
     runtime = args.runtime.resolve()
     unit_dir = args.unit_dir.resolve()
     real_unit_dir = (Path.home() / ".config/systemd/user").resolve()
     if unit_dir == real_unit_dir or real_unit_dir in unit_dir.parents:
         raise RuntimeError("render-only refuses the real user unit directory")
-    config = args.config.resolve()
-    logs = args.logs.resolve()
+    config = (args.config or runtime).resolve()
+    logs = (args.logs or runtime).resolve()
     require_private_file(config / "image-api-key")
     private_directory(unit_dir)
     private_directory(logs)

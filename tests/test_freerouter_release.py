@@ -272,7 +272,12 @@ def test_install_units_is_explicit_and_monitor_is_never_enabled(tmp_path):
         ReleaseManager(config, runner=runner).deploy(
             RELEASE_ID, ("monitor",), install_units=True
         )
-    ReleaseManager(config, runner=runner, unit_install_dir=tmp_path / "units-installed").deploy(
+    ReleaseManager(
+        config,
+        runner=runner,
+        unit_install_dir=tmp_path / "units-installed",
+        live_systemd=True,
+    ).deploy(
         RELEASE_ID, ("monitor",), apply=True, install_units=True
     )
     systemctl = [args for args, _ in runner.commands if args[:1] == ["systemctl"]]
@@ -436,3 +441,209 @@ def test_cli_help_and_dry_run(tmp_path, capsys):
         parse_components("text,text")
     with pytest.raises(SystemExit):
         main(["--help"])
+
+
+def _transaction(config):
+    return json.loads(
+        next((config.root / "state/transactions").iterdir()).read_text()
+    )
+
+
+def _systemctl_calls(runner):
+    return [args for args, _ in runner.commands if args[:1] == ["systemctl"]]
+
+
+def test_sandbox_deploy_never_touches_systemctl(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    installed = tmp_path / "installed"
+    result = ReleaseManager(
+        config, runner=runner, unit_install_dir=installed
+    ).deploy(RELEASE_ID, ("text", "images"), apply=True, install_units=True)
+    assert _systemctl_calls(runner) == []
+    assert result["unit_actions"] == "skipped-sandbox"
+    assert (installed / "nim-router.service").is_file()
+    assert _transaction(config)["unit_actions"] == "skipped-sandbox"
+
+
+def test_sandbox_rollback_never_touches_systemctl(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    make_release(config, OTHER_ID)
+    runner = FakeRunner()
+    manager = ReleaseManager(config, runner=runner, unit_install_dir=tmp_path / "installed")
+    manager.deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    # Render old backups, as a prior deployment would have done.
+    UnitRenderer(config, runner=runner).render(OTHER_ID, ("text",))
+    runner.commands.clear()
+    manager.rollback(OTHER_ID, ("text",), apply=True, install_units=True)
+    assert _systemctl_calls(runner) == []
+    assert config.current("text").resolve() == config.release(OTHER_ID)
+
+
+def test_sandbox_refuses_to_overwrite_live_unit_dir(tmp_path, monkeypatch):
+    live = tmp_path / "live-units"
+    live.mkdir()
+    monkeypatch.setattr("freerouter_release.config.live_unit_dir", lambda: live)
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    with pytest.raises(RuntimeError, match="live user units"):
+        ReleaseManager(
+            config, runner=runner, unit_install_dir=live
+        ).deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    assert _systemctl_calls(runner) == []
+
+
+def test_live_requires_explicit_opt_in(tmp_path, monkeypatch):
+    live = tmp_path / "live-units"
+    live.mkdir()
+    monkeypatch.setattr("freerouter_release.config.live_unit_dir", lambda: live)
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    with pytest.raises(RuntimeError, match="live user units"):
+        ReleaseManager(config, runner=runner, unit_install_dir=live).deploy(
+            RELEASE_ID, ("text",), apply=True, install_units=True
+        )
+    assert _systemctl_calls(runner) == []
+    # Only the explicit in-process interlock enables the live path. An
+    # environment variable must never be treated as human authorization.
+    monkeypatch.setenv("FREEROUTER_LIVE_SYSTEMD", "1")
+    with pytest.raises(RuntimeError, match="live user units"):
+        ReleaseManager(config, runner=runner, unit_install_dir=live).deploy(
+            RELEASE_ID, ("text",), apply=True, install_units=True
+        )
+    ReleaseManager(
+        config, runner=runner, unit_install_dir=live, live_systemd=True
+    ).deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    assert _systemctl_calls(runner) != []
+
+
+def test_live_rollout_still_works_with_flag(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    result = ReleaseManager(
+        config,
+        runner=runner,
+        unit_install_dir=tmp_path / "installed",
+        live_systemd=True,
+    ).deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    assert result["unit_actions"] == "live"
+    assert ["systemctl", "--user", "daemon-reload"] in _systemctl_calls(runner)
+    assert _transaction(config)["unit_actions"] == "live"
+
+
+def test_apply_without_install_units_never_calls_systemctl(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEROUTER_LIVE_SYSTEMD", "1")
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    result = ReleaseManager(config, runner=runner).deploy(
+        RELEASE_ID, ("text",), apply=True
+    )
+    assert _systemctl_calls(runner) == []
+    assert result["unit_actions"] == "not-requested"
+
+
+def test_forgeable_live_environment_variable_does_not_enable_live(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEROUTER_LIVE_SYSTEMD", "1")
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    installed = tmp_path / "installed"
+    result = ReleaseManager(
+        config, runner=runner, unit_install_dir=installed
+    ).deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    assert result["unit_actions"] == "skipped-sandbox"
+    assert _systemctl_calls(runner) == []
+
+
+def test_sandbox_apply_cannot_write_production_root_without_units(tmp_path, monkeypatch):
+    production = config_at(tmp_path / "production")
+    make_release(production)
+    monkeypatch.setattr(
+        "freerouter_release.config.PROTECTED_ROOTS", (production.root,)
+    )
+    runner = FakeRunner()
+    with pytest.raises(RuntimeError, match="production filesystem writes"):
+        ReleaseManager(production, runner=runner).deploy(
+            RELEASE_ID, ("text",), apply=True
+        )
+    assert not production.current("text").exists()
+    assert not (production.root / "state/transactions").exists()
+
+
+def test_sandbox_rollback_cannot_write_production_root(tmp_path, monkeypatch):
+    production = config_at(tmp_path / "production")
+    make_release(production)
+    monkeypatch.setattr(
+        "freerouter_release.config.PROTECTED_ROOTS", (production.root,)
+    )
+    with pytest.raises(RuntimeError, match="production filesystem writes"):
+        ReleaseManager(production, runner=FakeRunner()).rollback(
+            RELEASE_ID, ("text",), apply=True
+        )
+    assert not production.current("text").exists()
+
+
+def test_lock_cannot_write_production_root_without_live_interlock(
+    tmp_path, monkeypatch
+):
+    production = tmp_path / "production"
+    monkeypatch.setattr("freerouter_release.config.PROTECTED_ROOTS", (production,))
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    (repository / "requirements.txt").write_text("demo>=1\n")
+    with pytest.raises(RuntimeError, match="production filesystem writes"):
+        write_lock(
+            repository,
+            production / "requirements.lock",
+            runner=FakeRunner(),
+            input_paths=[repository / "requirements.txt"],
+        )
+    assert not production.exists()
+
+
+def test_render_cannot_write_production_root_without_live_interlock(
+    tmp_path, monkeypatch
+):
+    production = config_at(tmp_path / "production")
+    make_release(production)
+    monkeypatch.setattr("freerouter_release.config.PROTECTED_ROOTS", (production.root,))
+    with pytest.raises(RuntimeError, match="production filesystem writes"):
+        UnitRenderer(production, runner=FakeRunner()).render(RELEASE_ID, ("text",))
+    assert not (production.root / "units").exists()
+
+
+def test_build_cannot_create_production_root_without_live_interlock(
+    tmp_path, monkeypatch
+):
+    production = config_at(tmp_path / "production")
+    monkeypatch.setattr("freerouter_release.config.PROTECTED_ROOTS", (production.root,))
+    runner = FakeRunner(archive_for({"requirements.lock": "demo==1.0\n"}))
+    with pytest.raises(RuntimeError, match="production filesystem writes"):
+        ReleaseBuilder(ROOT, runner=runner).build(
+            "HEAD", output_root=production.root, skip_venv=True
+        )
+    assert not (production.root / "releases").exists()
+
+
+def test_plan_output_reports_unit_actions(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEROUTER_LIVE_SYSTEMD", raising=False)
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    plan = ReleaseManager(config, runner=runner).plan(RELEASE_ID, ("text",), True)
+    assert plan["unit_actions"] == "skipped-sandbox"
+    live_plan = ReleaseManager(config, runner=runner, live_systemd=True).plan(
+        RELEASE_ID, ("text",), True
+    )
+    assert live_plan["unit_actions"] == "live"
