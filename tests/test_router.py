@@ -2526,7 +2526,9 @@ async def test_probes_use_unified_models_without_business_counters(
 
     monkeypatch.setattr(backend.nim_pool, "_auto_select", select_nim)
 
-    async def fake_measure(_, *, url, payload, headers, timeout):
+    async def fake_measure(
+        _, *, url, payload, headers, timeout, skip_error_body=False,
+    ):
         capacity_samples.append((
             sum(backend._probe_inflight.values()),
             sum(backend.nim_pool._probe_inflight.values()),

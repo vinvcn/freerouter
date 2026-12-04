@@ -274,8 +274,9 @@ async def test_key_validation_is_write_free_and_sanitized(tmp_path) -> None:
     assert body == {
         "model": MODEL.removeprefix("nim/"),
         "messages": [{"role": "user", "content": "Reply with OK."}],
-        "stream": True, "max_tokens": 1, "_nim_skip_error_body": True,
+        "stream": True, "max_tokens": 1,
     }
+    assert not any(key.startswith("_nim_") for key in body)
     assert headers == {"authorization": "Bearer first-secret"}
     assert 20 <= timeout <= 30
     assert backend.nim_pool.snapshot() == before
