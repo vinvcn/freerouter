@@ -749,6 +749,74 @@ def test_disable_preserves_busy_wrapper_after_drain_deadline(
     assert manager.snapshot()["models"][0]["phase"] == "disabled"
 
 
+def test_disable_finishes_after_owned_wrapper_stops_and_chrome_exits(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    node = manager.nodes["ph01"]
+    original_stop = runtime.stop_wrapper
+    original_close = runtime.close_model_tabs
+
+    def stop_and_exit_chrome(spec, candidate):
+        original_stop(spec, candidate)
+        if candidate == node:
+            runtime.chrome_ready.discard(candidate.id)
+
+    def already_disconnected(spec, candidate):
+        if candidate == node:
+            raise ConnectionRefusedError("CDP already closed")
+        return original_close(spec, candidate)
+
+    monkeypatch.setattr(runtime, "stop_wrapper", stop_and_exit_chrome)
+    monkeypatch.setattr(runtime, "close_model_tabs", already_disconnected)
+    manager.set_desired(KIMI, False)
+    manager._reconcile_disabled(KIMI)
+    manager._reconcile_disabled(KIMI)
+
+    state = manager.snapshot()["models"][0]
+    assert state["phase"] == "disabled"
+    assert state["nodes"][0]["phase"] == "disabled"
+    assert runtime.key(manager.models[KIMI], node) not in runtime.wrappers
+
+
+def test_disable_retries_cdp_failure_while_browser_is_still_ready(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    node = manager.nodes["ph01"]
+    original_close = runtime.close_model_tabs
+    disconnected = True
+
+    def refused_until_browser_absent(spec, candidate):
+        if candidate == node and disconnected:
+            raise ConnectionRefusedError("browser alive but CDP unavailable")
+        return original_close(spec, candidate)
+
+    monkeypatch.setattr(runtime, "close_model_tabs", refused_until_browser_absent)
+    manager.set_desired(KIMI, False)
+    manager._reconcile_disabled(KIMI)
+
+    state = manager.snapshot()["models"][0]
+    assert state["phase"] == "draining"
+    assert state["nodes"][0]["phase"] == "closing_tabs"
+    assert state["nodes"][0]["wrapper_stopped"] is True
+    assert runtime.key(manager.models[KIMI], node) not in runtime.wrappers
+    assert "ph01" in runtime.chrome_ready
+    disconnected = False
+    manager._reconcile_disabled(KIMI)
+    assert manager.snapshot()["models"][0]["phase"] == "disabled"
+
+
 def test_disable_does_not_treat_missing_activity_as_idle(
     tmp_path, monkeypatch,
 ) -> None:
@@ -1426,6 +1494,66 @@ def test_final_missing_activity_metric_cancels_wrapper_stop(
         assert runtime.key(model, node) in runtime.wrappers
         assert manager.store.models[KIMI]["target_nodes"] == 6
         assert manager.store.models[KIMI]["last_scaling"]["reason"] == "scale_down_cancelled"
+    finally:
+        manager.stop()
+
+
+def test_scale_down_accepts_browser_exit_after_safe_wrapper_stop(
+    tmp_path, monkeypatch,
+) -> None:
+    manager, runtime = ready_pool_manager(tmp_path, monkeypatch)
+    try:
+        model = manager.models[KIMI]
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 2
+        wait_until(lambda: manager.snapshot()["models"][0]["ready_nodes"] == 6)
+        for node in manager._active_nodes(KIMI):
+            runtime.active[runtime.key(model, node)] = 0
+        manager.stop()
+        node = manager.nodes["node-05"]
+        original_stop = runtime.stop_wrapper
+        original_close = runtime.close_model_tabs
+
+        def stop_and_exit_chrome(spec, candidate):
+            original_stop(spec, candidate)
+            if candidate == node and not disconnected:
+                runtime.chrome_ready.discard(candidate.id)
+
+        disconnected = True
+        original_active = runtime.active_requests
+
+        def stopped_wrapper_has_no_metrics(spec, candidate):
+            if candidate == node and not disconnected:
+                return None
+            return original_active(spec, candidate)
+
+        monkeypatch.setattr(runtime, "active_requests", stopped_wrapper_has_no_metrics)
+
+        def already_disconnected(spec, candidate):
+            if candidate == node and disconnected:
+                raise ConnectionRefusedError("browser exited after wrapper stop")
+            return original_close(spec, candidate)
+
+        monkeypatch.setattr(runtime, "stop_wrapper", stop_and_exit_chrome)
+        monkeypatch.setattr(runtime, "close_model_tabs", already_disconnected)
+        manager._scale(KIMI, 4, "scale_down", ["node-05", "node-06"])
+        generation = manager._pool_generation(KIMI)
+        # A live browser plus refused CDP remains retryable, with the stop
+        # proof intact; once the browser is absent the same path is idempotent.
+        manager._stop_scaled_node(KIMI, model, node, generation)
+        assert manager.store.models[KIMI]["nodes"][node.id]["wrapper_stopped"] is True
+        assert manager.store.models[KIMI]["nodes"][node.id]["wrapper_stopped"] is True
+        disconnected = False
+        # Capacity can rebound after the wrapper is already stopped. That
+        # cannot strand a node before its idempotent tab cleanup.
+        monkeypatch.setattr(manager, "_sample_capacity", lambda public_id: None)
+        manager._stop_scaled_node(KIMI, model, node, generation)
+        manager._settle_scaled_nodes(KIMI, generation)
+        manager._reconcile_enabled(KIMI)
+        assert manager.store.models[KIMI]["nodes"][node.id]["phase"] == "standby"
+
+        assert runtime.key(model, node) not in runtime.wrappers
+        assert manager.store.models[KIMI]["target_nodes"] == 4
     finally:
         manager.stop()
 

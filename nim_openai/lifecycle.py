@@ -69,6 +69,7 @@ def _blank_node() -> dict[str, Any]:
         "next_retry_ts": None,
         "observe_until": None,
         "last_validation_ts": None,
+        "wrapper_stopped": False,
     }
 
 
@@ -843,6 +844,11 @@ class LifecycleManager:
         self, public_id: str, node_id: str, **values: Any,
     ) -> None:
         with self.store.lock:
+            # A stopped wrapper is meaningful only while finishing that node's
+            # cleanup. Any later lifecycle phase transition requires a new
+            # active==0 + successful stop proof before tab cleanup can retry.
+            if "wrapper_stopped" not in values and "phase" in values:
+                values["wrapper_stopped"] = False
             self._node_state(public_id, node_id).update(values)
             self.store.models[public_id]["updated_ts"] = time.time()
             self.store.save_status()
@@ -1675,6 +1681,28 @@ class LifecycleManager:
         self._refresh_model_phase(public_id)
         self._sync_router()
 
+    def _close_tabs_after_wrapper_stop(
+        self, public_id: str, spec: ModelSpec, node: NodeSpec,
+    ) -> None:
+        """Finish a node only after its owned wrapper was safely stopped.
+
+        A stopped wrapper cannot serve a late request. Its browser can also
+        exit before the CDP close call; only that precise, unobservable-Chrome
+        case is idempotent. CDP failure with a live browser remains retryable.
+        """
+        # Callers already hold this node's non-reentrant lifecycle lock.
+        if not self._node_state(public_id, node.id).get("wrapper_stopped"):
+            raise RuntimeError("wrapper stop proof is missing")
+        try:
+            self.runtime.close_model_tabs(spec, node)
+        except ConnectionError as exc:
+            if self.runtime.node_chrome_ready(node):
+                raise
+            log.info(
+                "%s/%s browser already absent after wrapper stop: %s",
+                spec.public_id, node.id, exc,
+            )
+
     def _stop_scaled_node(
         self, public_id: str, spec: ModelSpec, node: NodeSpec, generation: int,
     ) -> None:
@@ -1700,34 +1728,52 @@ class LifecycleManager:
             # wrapper until the router has confirmed this withdrawal.
             self.store.save_status()
             return
-        active = self.runtime.active_requests(spec, node)
-        deadline = time.time() + self.config.drain_timeout_s
-        while time.time() < deadline:
-            if self._pool_generation(public_id) != generation:
-                return
+        stopped = self._node_state(public_id, node.id).get(
+            "wrapper_stopped"
+        ) is True
+        if not stopped:
+            deadline = time.time() + self.config.drain_timeout_s
             active = self.runtime.active_requests(spec, node)
-            if active == 0:
-                break
-            time.sleep(0.5)
-        if active is None:
-            # Missing metrics are not proof that a wrapper is gone. Preserve
-            # the node and retry observation rather than killing unknown work.
-            self._set_node(
-                public_id, node.id, phase="drain_wait",
-                error="scale-down activity metrics unavailable; wrapper retained",
-            )
-            return
-        if active:
-            self._set_node(
-                public_id, node.id, phase="drain_wait",
-                error=f"scale-down drain timeout with {active} active requests",
-            )
-            return
+            while time.time() < deadline:
+                if self._pool_generation(public_id) != generation:
+                    return
+                active = self.runtime.active_requests(spec, node)
+                if active == 0:
+                    break
+                time.sleep(0.5)
+            if active is None:
+                # Missing metrics are not proof that a live wrapper is gone.
+                # An already-stopped node skips this entire drain above.
+                self._set_node(
+                    public_id, node.id, phase="drain_wait",
+                    error="scale-down activity metrics unavailable; wrapper retained",
+                )
+                return
+            if active:
+                self._set_node(
+                    public_id, node.id, phase="drain_wait",
+                    error=f"scale-down drain timeout with {active} active requests",
+                )
+                return
         with self._locks[node.id]:
             if (
                 not self._is_desired(public_id)
                 or self._pool_generation(public_id) != generation
             ):
+                return
+            if self._node_state(public_id, node.id).get("wrapper_stopped"):
+                # The capacity/active gates decide whether it is safe to stop
+                # a live wrapper. Once that stop succeeded, a later load spike
+                # must not strand its already-stopped tab cleanup forever.
+                self._close_tabs_after_wrapper_stop(public_id, spec, node)
+                self._set_node(
+                    public_id, node.id, phase="standby", attempts=0,
+                    capacity_retries=0, signature=None, category=None,
+                    error=None, next_retry_ts=None, observe_until=None,
+                    preserve_tab=False,
+                )
+                if not self._models_for_node(node.id):
+                    self.runtime.stop_node_chrome(node)
                 return
             capacity = self._sample_capacity(public_id)
             if (
@@ -1744,10 +1790,18 @@ class LifecycleManager:
                 return
             try:
                 self.runtime.stop_wrapper(spec, node)
-                self.runtime.close_model_tabs(spec, node)
+                self._set_node(
+                    public_id, node.id, wrapper_stopped=True,
+                    error="wrapper stopped; finishing tab cleanup",
+                )
+                self._close_tabs_after_wrapper_stop(public_id, spec, node)
             except Exception as exc:
+                stopped = self._node_state(public_id, node.id).get(
+                    "wrapper_stopped"
+                ) is True
                 self._set_node(
                     public_id, node.id, phase="retry_wait",
+                    wrapper_stopped=stopped,
                     error=f"scale-down stop failed: {exc}",
                     next_retry_ts=time.time() + self.config.retry_delays_s[0],
                 )
@@ -1802,6 +1856,9 @@ class LifecycleManager:
             if self._is_desired(public_id):
                 return
             node_state = self._node_state(public_id, node.id)
+            next_retry = float(node_state.get("next_retry_ts") or 0)
+            if next_retry and time.time() < next_retry:
+                continue
             if node_state.get("phase") in {"standby", "disabled"}:
                 self._set_node(
                     public_id, node.id, phase="disabled", attempts=0,
@@ -1809,8 +1866,27 @@ class LifecycleManager:
                     next_retry_ts=None, observe_until=None, preserve_tab=False,
                 )
                 continue
-            next_retry = float(node_state.get("next_retry_ts") or 0)
-            if next_retry and time.time() < next_retry:
+            if (
+                node_state.get("phase") == "closing_tabs"
+                and node_state.get("wrapper_stopped") is True
+            ):
+                try:
+                    self._close_tabs_after_wrapper_stop(public_id, spec, node)
+                except Exception as exc:
+                    error = f"close tabs failed: {exc}"
+                    self._set_node(
+                        public_id, node.id, phase="closing_tabs",
+                        wrapper_stopped=True, error=error,
+                        next_retry_ts=(
+                            time.time() + self.config.retry_delays_s[0]
+                        ),
+                    )
+                    continue
+                self._set_node(
+                    public_id, node.id, phase="disabled", attempts=0,
+                    signature=None, category=None, error=None,
+                    next_retry_ts=None, observe_until=None, preserve_tab=False,
+                )
                 continue
             active = self._wait_drain(
                 public_id, spec, node, drain_deadline,
@@ -1854,23 +1930,26 @@ class LifecycleManager:
                     )
                     continue
                 error: str | None = None
+                stopped = False
                 try:
                     self.runtime.stop_wrapper(spec, node)
+                    stopped = True
+                    self._set_node(
+                        public_id, node.id, wrapper_stopped=True,
+                        error="wrapper stopped; finishing tab cleanup",
+                    )
+                    self._close_tabs_after_wrapper_stop(public_id, spec, node)
                 except Exception as exc:
-                    error = f"stop wrapper failed: {exc}"
+                    error = (
+                        f"close tabs failed: {exc}" if stopped
+                        else f"stop wrapper failed: {exc}"
+                    )
                     log.warning("%s/%s %s", spec.public_id, node.id, error)
-                if error is None:
-                    try:
-                        self.runtime.close_model_tabs(spec, node)
-                    except Exception as exc:
-                        error = f"close tabs failed: {exc}"
-                        log.warning("%s/%s %s", spec.public_id, node.id, error)
                 if error is not None:
                     self._set_node(
-                        public_id,
-                        node.id,
-                        phase="retry_wait",
-                        error=error,
+                        public_id, node.id,
+                        phase="closing_tabs" if stopped else "retry_wait",
+                        wrapper_stopped=stopped, error=error,
                         next_retry_ts=(
                             time.time() + self.config.retry_delays_s[0]
                         ),
