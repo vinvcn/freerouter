@@ -3591,6 +3591,34 @@ async def test_playground_non_stream_timeout_returns_504(
 
 
 @pytest.mark.asyncio
+async def test_playground_stream_sync_create_failure_is_not_dispatched(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("synthetic create failure")
+
+    responses = {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    }
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, responses)
+    monkeypatch.setattr(
+        RouterBackend, "_get_client", lambda self: FailingClient(responses),
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": KIMI,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 504
+    routing = backend.routing_metrics()
+    assert routing["playground_wrapper_dispatches_total"] == 0
+    assert routing["playground_capacity_failovers_total"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
 async def test_playground_dispatch_count_survives_stream_enter_timeout(
     tmp_path, monkeypatch,
 ) -> None:

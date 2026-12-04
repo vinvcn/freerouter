@@ -37,11 +37,13 @@ NIM、OpenCode Go 和 router 本身不暴露 wrapper 的 `attempts` 区块。
 
 | outcome | 含义 |
 |---|---|
-| `completed` | SSE 流正常耗尽，才计最终成功 |
-| `failed` | 打开流失败或流中异常 |
+| `completed` | 收到上游 `[DONE]` 后 SSE 正常耗尽，才计最终成功 |
+| `failed` | 打开流失败、流中异常，或无 `[DONE]` 的提前 EOF |
 | `cancelled` | 本地取消、客户端提前断开、未消费即关闭 |
 
-终态只记一次，重复 close 不会重复计数。probe 与 business 按 `raw_attempts_by_source` 分开；signed non-stream probe 也会传递分类，不会误记 business。
+为兼容既有上游/测试中的宽容 EOF 行为，缺少 `[DONE]` 不会额外改变返回给客户端的内容或抛出新的业务异常；它只会在账本中记为 `failed`，不得计入 goodput。
+
+正常 StreamHandle 生命周期内终态只记一次，重复 close 不会重复计数；账本另保留有界的近期 terminal tombstones，极端迟到且 tombstone 已轮转的重复外部回调不承诺全局幂等。已开始消费时，看到上游 `[DONE]` 后发生并发 close 仍属于 wrapper-level completed；若尚未看到 `[DONE]` 就关闭，则记 cancelled，即使 iterator 之后不再推进也不会漏账。这里的 completed 是**上游流完成**，不证明客户端已经收到尾部；客户端 delivery 由 server 现有 Metrics/断开路径另行观察。probe 与 business 按 `raw_attempts_by_source` 分开；signed non-stream probe 也会传递分类，不会误记 business。
 
 ### 2.3 成本分母
 
@@ -57,7 +59,7 @@ NIM、OpenCode Go 和 router 本身不暴露 wrapper 的 `attempts` 区块。
 本窗口结束的 wrapper-level 请求的 attempt 总数 / 其中正常完成的请求数
 ```
 
-第二项把同窗口失败请求的消耗也计入成功成本；它仍受窗口边界和 wrapper 进程边界限制，不是全局逻辑请求的精确归因。
+第二项把同窗口失败请求的消耗也计入成功成本；它仍受窗口边界和 wrapper 进程边界限制，不是全局逻辑请求的精确归因。只有 `window.cost_window_complete=true` 时才给出这两个比率；发生关联溢出或事件容量截断时为 `null`，不把未知成本摊给其他请求。溢出请求不进入窗口完成队列，仅保留 raw 与 lifetime 终态计数；`correlation_overflow_excluded` 和截断标记用于阻止 shadow adviser 误信残缺窗口。溢出开始/结束时间按窗口清理，旧溢出不会永久污染之后的正常窗口。
 
 ### 2.4 Mint 与 backoff
 
@@ -68,7 +70,9 @@ NIM、OpenCode Go 和 router 本身不暴露 wrapper 的 `attempts` 区块。
 
 ### 2.5 有界与隐私
 
-attempt、完成摘要和 active request map 均有界；窗口事件按时间清理，lifetime counter 不回退。长期 active stream 不会仅因超过指标窗口被当成 stale 删除。
+attempt、完成摘要和 active request map 均有界；窗口事件按时间清理，lifetime counter 不回退。长期 active stream 不会仅因超过指标窗口被当成 stale 删除。完成请求不保留 ID 队列，因此一个长期 active stream 不会卡住后续 ID 的清理。
+
+异常多的并发活动请求超过关联 map 容量时，最老请求的逐请求成本关联被放弃，内存仍有严格上界；raw attempt 与终态计数继续保留，`correlation_overflow_requests_total`（lifetime）与 `correlation_overflow_active`（gauge）明确标记降级。受影响窗口的成本比率为 unknown，而不是错误结算另一个仍在途请求的成本。attempt/completion 事件容量截断也通过 `dropped_*_events_total` 和窗口 `truncated` 标记显式暴露。
 
 不记录 prompt、token 值、API key、异常文本、响应 body 或响应 headers。公开 `/metrics` 只暴露聚合，不暴露逐 attempt 事件。
 
@@ -100,7 +104,9 @@ attempt、完成摘要和 active request map 均有界；窗口事件按时间�
 11. 未消费即关闭：记 cancelled，重复 close 不重复计数。
 12. 窗口过期、事件容量、请求摘要有界与公开快照无敏感信息。
 13. Router 全部既有 queue、probe、capacity failover 契约保持不变。
-14. Router 自动 failover、双节点失败、pinned、普通 400、monitor probe、同步创建失败和 `__aenter__` timeout 的计数边界。
+14. Router 自动 failover、双节点失败、pinned、普通 400、monitor probe、真正 streaming 同步创建失败和 `__aenter__` timeout 的计数边界。
+15. 缺 `[DONE]` 的 EOF 不计完成；从未迭代的 handle close 与并发 close 的终态契约。
+16. 一个长流后连续完成请求无 ID 队列泄漏；活动关联溢出保留 raw/lifetime 终态，但明确从窗口成本排除，且 1,000 个活动请求下内部结构仍有界。
 
 验证命令：
 
@@ -108,7 +114,7 @@ attempt、完成摘要和 active request map 均有界；窗口事件按时间�
 ./scripts/check.sh
 ```
 
-最终结果（合入当时最新 `origin/main` 后）：**848 passed**；Ruff、shell 语法和 systemd 校验通过。账本/Router/Server 相关回归为 **190 passed**。
+最终结果（合入当时最新 `origin/main` 并完成双轴审核修复后）：**861 passed**；Ruff、shell 语法和 systemd 校验通过。账本/Router/Server/SSE 相关回归为 **207 passed**。
 
 ## 5. 尚未完成 / 不得误读
 

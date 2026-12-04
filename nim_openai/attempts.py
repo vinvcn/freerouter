@@ -6,9 +6,9 @@ over to another wrapper. This module records each send separately without
 changing admission, retries, responses, or the existing business metrics.
 
 No prompt, credential, captcha token, exception message, or response body is
-retained. Events and request summaries are bounded so instrumentation cannot
-grow memory without limit. A 200 response is only *accepted*, not completed:
-final success is recorded separately when the SSE stream ends normally.
+retained. Every collection is bounded. If extraordinary concurrency exceeds
+per-request correlation capacity, raw counters continue but affected cost
+ratios become unknown instead of attributing another request's attempts.
 """
 
 from __future__ import annotations
@@ -34,8 +34,9 @@ class AttemptLedger:
         self._max_events = max(1, int(max_events))
         self._events: deque[dict[str, Any]] = deque()
         self._requests: dict[str, dict[str, Any]] = {}
-        self._request_order: deque[str] = deque()
         self._completions: deque[dict[str, Any]] = deque()
+        self._terminal_ids: deque[str] = deque()
+        self._terminal_id_set: set[str] = set()
         self._started = time.time()
         self._total = 0
         self._by_status: dict[str, int] = {}
@@ -49,6 +50,17 @@ class AttemptLedger:
         self._requests_completed_total = 0
         self._requests_failed_total = 0
         self._requests_cancelled_total = 0
+        self._correlation_overflow_total = 0
+        self._correlation_overflow_active = 0
+        self._correlation_overflow_excluded_total = 0
+        self._overflow_active_first_ts: float | None = None
+        self._overflow_terminal_ts: deque[float] = deque()
+        self._dropped_overflow_timestamps_total = 0
+        self._last_overflow_timestamp_drop = 0.0
+        self._dropped_attempt_events_total = 0
+        self._dropped_completion_events_total = 0
+        self._last_attempt_event_drop = 0.0
+        self._last_completion_event_drop = 0.0
 
     def begin_request(self, *, source: str) -> str:
         """Create an opaque correlation ID for one wrapper-level request."""
@@ -56,16 +68,19 @@ class AttemptLedger:
         now = time.time()
         with self._lock:
             self._requests[request_id] = {
-                "request_id": request_id,
                 "source": source,
-                "created_ts": now,
-                "updated_ts": now,
                 "attempts": 0,
                 "mints": 0,
-                "accepted": False,
             }
-            self._request_order.append(request_id)
-            self._prune_requests(now)
+            limit = max(100, self._max_events // 2)
+            if len(self._requests) > limit:
+                oldest_id = next(iter(self._requests))
+                self._requests.pop(oldest_id)
+                self._correlation_overflow_total += 1
+                self._correlation_overflow_active += 1
+                if self._overflow_active_first_ts is None:
+                    self._overflow_active_first_ts = now
+            self._prune(now)
         return request_id
 
     def record_mint(self, request_id: str) -> None:
@@ -75,7 +90,6 @@ class AttemptLedger:
             request = self._requests.get(request_id)
             if request is not None:
                 request["mints"] += 1
-                request["updated_ts"] = time.time()
 
     def record_mint_result(
         self,
@@ -85,8 +99,9 @@ class AttemptLedger:
     ) -> None:
         if outcome not in {"succeeded", "failed", "cancelled"}:
             raise ValueError(f"unknown mint outcome: {outcome}")
-        counter = getattr(self, f"_mint_{outcome}_total")
+        del request_id  # Lifetime result counters need no request correlation.
         with self._lock:
+            counter = getattr(self, f"_mint_{outcome}_total")
             setattr(self, f"_mint_{outcome}_total", counter + 1)
 
     def record_backoff(self) -> None:
@@ -126,8 +141,6 @@ class AttemptLedger:
             request = self._requests.get(request_id)
             if request is not None:
                 request["attempts"] += 1
-                request["accepted"] = request["accepted"] or accepted
-                request["updated_ts"] = now
             self._events.append({
                 "ts": now,
                 "request_id": request_id,
@@ -149,14 +162,41 @@ class AttemptLedger:
         outcome: str,
         error_type: str | None = None,
     ) -> None:
-        """Finish one wrapper request; repeated calls are harmless."""
+        """Finish a wrapper request; repeated recent calls are harmless.
+
+        If correlation capacity was exceeded, lifetime terminal outcomes and
+        overflow gauges remain useful, but that request is excluded from the
+        window cost queue. Without an ID tombstone we cannot safely associate
+        an unknown completion with a particular expired overflow generation;
+        guessing would misclassify later, fully correlated requests.
+        """
         if outcome not in {"completed", "failed", "cancelled"}:
             raise ValueError(f"unknown request outcome: {outcome}")
         now = time.time()
         with self._lock:
+            if request_id in self._terminal_id_set:
+                return
             request = self._requests.pop(request_id, None)
             if request is None:
+                if self._correlation_overflow_active <= 0:
+                    return
+                # Do not append an expiring uncosted completion. Its lifetime
+                # could not be reconciled with future normal requests without
+                # retaining an unbounded set of evicted IDs.
+                self._correlation_overflow_active -= 1
+                self._correlation_overflow_excluded_total += 1
+                self._overflow_terminal_ts.append(now)
+                if len(self._overflow_terminal_ts) > self._max_events:
+                    self._overflow_terminal_ts.popleft()
+                    self._dropped_overflow_timestamps_total += 1
+                    self._last_overflow_timestamp_drop = now
+                if self._correlation_overflow_active == 0:
+                    self._overflow_active_first_ts = None
+                counter = getattr(self, f"_requests_{outcome}_total")
+                setattr(self, f"_requests_{outcome}_total", counter + 1)
+                self._remember_terminal(request_id)
                 return
+            self._remember_terminal(request_id)
             counter = getattr(self, f"_requests_{outcome}_total")
             setattr(self, f"_requests_{outcome}_total", counter + 1)
             self._completions.append({
@@ -169,8 +209,16 @@ class AttemptLedger:
             })
             self._prune(now)
 
+    def _remember_terminal(self, request_id: str) -> None:
+        self._terminal_ids.append(request_id)
+        self._terminal_id_set.add(request_id)
+        while len(self._terminal_ids) > self._max_events:
+            oldest = self._terminal_ids.popleft()
+            self._terminal_id_set.discard(oldest)
+
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
+        cutoff = now - self._window
         with self._lock:
             self._prune(now)
             recent = list(self._events)
@@ -190,12 +238,33 @@ class AttemptLedger:
                 sources[source] = sources.get(source, 0) + 1
                 outcome = event["outcome"]
                 outcomes[outcome] = outcomes.get(outcome, 0) + 1
+            attempts_truncated = (
+                len(self._events) == self._max_events
+                and self._last_attempt_event_drop >= cutoff
+            )
 
             finished = list(self._completions)
             completed = sum(
                 1 for item in finished if item["outcome"] == "completed"
             )
             finished_attempts = sum(item["attempts"] for item in finished)
+            completions_truncated = (
+                len(self._completions) == self._max_events
+                and self._last_completion_event_drop >= cutoff
+            )
+            overflow_incomplete = (
+                (
+                    self._overflow_active_first_ts is not None
+                    and self._overflow_active_first_ts < now
+                )
+                or any(ts >= cutoff for ts in self._overflow_terminal_ts)
+                or self._last_overflow_timestamp_drop >= cutoff
+            )
+            cost_complete = (
+                not overflow_incomplete
+                and not attempts_truncated
+                and not completions_truncated
+            )
             request_outcomes: dict[str, int] = {}
             for item in finished:
                 outcome = item["outcome"]
@@ -205,6 +274,7 @@ class AttemptLedger:
                 "mode": "observe_only",
                 "scope": "wrapper_local",
                 "accepted_semantics": "http_200_headers_not_stream_completion",
+                "completed_semantics": "upstream_done_observed",
                 "window_seconds": self._window,
                 "uptime_s": round(now - self._started, 1),
                 "raw_attempts_total": self._total,
@@ -219,69 +289,72 @@ class AttemptLedger:
                 "wrapper_requests_completed_total": self._requests_completed_total,
                 "wrapper_requests_failed_total": self._requests_failed_total,
                 "wrapper_requests_cancelled_total": self._requests_cancelled_total,
-                "active_wrapper_requests": len(self._requests),
+                "active_wrapper_requests": (
+                    len(self._requests) + self._correlation_overflow_active
+                ),
+                "correlation_overflow_requests_total": (
+                    self._correlation_overflow_total
+                ),
+                "correlation_overflow_active": self._correlation_overflow_active,
+                "correlation_overflow_excluded_total": (
+                    self._correlation_overflow_excluded_total
+                ),
+                "dropped_overflow_timestamps_total": (
+                    self._dropped_overflow_timestamps_total
+                ),
+                "dropped_attempt_events_total": self._dropped_attempt_events_total,
+                "dropped_completion_events_total": (
+                    self._dropped_completion_events_total
+                ),
                 "window": {
                     "raw_attempts": count,
                     "accepted_attempts": accepted,
+                    "attempt_events_truncated": attempts_truncated,
                     "raw_accept_rate": (
-                        round(accepted / count, 4) if count else None
+                        round(accepted / count, 4)
+                        if count and not attempts_truncated else None
                     ),
-                    "attempts_per_second": round(count / self._window, 4),
+                    "attempts_per_second": (
+                        round(count / self._window, 4)
+                        if not attempts_truncated else None
+                    ),
                     "by_status": status,
                     "by_source": sources,
                     "by_result": outcomes,
                     "finished_wrapper_requests": len(finished),
                     "completed_wrapper_requests": completed,
                     "finished_request_outcomes": request_outcomes,
+                    "correlated_finished_requests": len(finished),
+                    "correlation_overflow_excluded": overflow_incomplete,
+                    "completion_events_truncated": completions_truncated,
+                    "cost_window_complete": cost_complete,
                     "attempts_per_finished_request": (
                         round(finished_attempts / len(finished), 4)
-                        if finished else None
+                        if finished and cost_complete else None
                     ),
                     "attempts_per_completed_request": (
                         round(finished_attempts / completed, 4)
-                        if completed else None
+                        if completed and cost_complete else None
                     ),
                 },
             }
 
     def _prune(self, now: float) -> None:
         cutoff = now - self._window
-        active_before = now - max(self._window, 24 * 3600.0)
-        while (
-            self._request_order
-            and (
-                self._request_order[0] not in self._requests
-                or self._requests[self._request_order[0]]["created_ts"]
-                < active_before
-            )
-        ):
-            self._request_order.popleft()
         while self._events and self._events[0]["ts"] < cutoff:
             self._events.popleft()
         while len(self._events) > self._max_events:
             self._events.popleft()
+            self._dropped_attempt_events_total += 1
+            self._last_attempt_event_drop = now
         while self._completions and self._completions[0]["ts"] < cutoff:
             self._completions.popleft()
         while len(self._completions) > self._max_events:
             self._completions.popleft()
-        self._prune_requests(now)
-
-    def _prune_requests(self, now: float) -> None:
-        # Active streams may legitimately exceed the event window. Keep them,
-        # but cap abandoned entries as well as the total active-request map.
-        abandoned_before = now - max(self._window, 24 * 3600.0)
-        stale = [
-            request_id for request_id, request in self._requests.items()
-            if request["updated_ts"] < abandoned_before
-        ]
-        for request_id in stale:
-            self._requests.pop(request_id, None)
-        limit = max(100, self._max_events // 2)
-        while len(self._requests) > limit:
-            request_id = self._request_order.popleft()
-            self._requests.pop(request_id, None)
+            self._dropped_completion_events_total += 1
+            self._last_completion_event_drop = now
         while (
-            self._request_order
-            and self._request_order[0] not in self._requests
+            self._overflow_terminal_ts
+            and self._overflow_terminal_ts[0] < cutoff
         ):
-            self._request_order.popleft()
+            self._overflow_terminal_ts.popleft()

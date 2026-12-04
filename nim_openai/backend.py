@@ -54,6 +54,8 @@ class StreamHandle:
         self._on_finish = on_finish
         self._closed = False
         self._finished = False
+        self._consumed = False
+        self._saw_done = False
         self.usage: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {}
         self.timings: dict[str, float] = dict(timings or {})
@@ -71,9 +73,14 @@ class StreamHandle:
             self._on_finish = None
 
     async def chunks(self) -> AsyncIterator[dict[str, Any]]:
+        self._consumed = True
         completed = False
+
+        def mark_done() -> None:
+            self._saw_done = True
+
         try:
-            async for chunk in iter_sse_json(self._response):
+            async for chunk in iter_sse_json(self._response, on_done=mark_done):
                 for key in ("id", "created", "model"):
                     if chunk.get(key) is not None:
                         self.meta[key] = chunk[key]
@@ -96,10 +103,10 @@ class StreamHandle:
                 meta["model"] = self._model
                 yield make_usage_chunk(meta, self.usage)
             completed = True
-            # Record normal exhaustion before close(); otherwise close() would
-            # correctly see an unfinished marker and misclassify it as cancel.
-            self._finish("completed")
-        except asyncio.CancelledError as exc:
+            # Keep serving legacy streams that omit [DONE], but never count
+            # their early EOF as completed goodput in the observation ledger.
+            self._finish("completed" if self._saw_done else "failed")
+        except (asyncio.CancelledError, GeneratorExit) as exc:
             self._finish("cancelled", exc)
             raise
         except BaseException as exc:
@@ -114,14 +121,22 @@ class StreamHandle:
             if self._on_close is not None:
                 await self._on_close()
                 self._on_close = None
-        self._finish("completed")
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         if not self._finished:
-            self._finish("cancelled")
+            if not self._consumed:
+                self._finish("cancelled")
+            elif self._saw_done:
+                # [DONE] was observed even if a racing close prevented the
+                # iterator from resuming after the upstream parser returned.
+                self._finish("completed")
+            else:
+                # The consumer may never resume after resource cleanup. Do
+                # not leave an active request waiting forever for its finally.
+                self._finish("cancelled")
         try:
             await self._cm.__aexit__(None, None, None)
         finally:

@@ -47,6 +47,8 @@ class FakeResponse:
             'data: {"choices":[],"usage":{"prompt_tokens":3,'
             '"completion_tokens":2,"total_tokens":5}}',
             "",
+            "data: [DONE]",
+            "",
         ]
 
     async def aiter_lines(self):
@@ -347,6 +349,102 @@ async def test_accepted_200_then_stream_failure_is_not_goodput() -> None:
     assert snapshot["wrapper_requests_completed_total"] == 0
     assert snapshot["wrapper_requests_failed_total"] == 1
     assert snapshot["window"]["attempts_per_completed_request"] is None
+
+
+@pytest.mark.asyncio
+async def test_missing_done_eof_is_not_completed_goodput() -> None:
+    response = FakeResponse([
+        'data: {"choices":[{"index":0,"delta":{"content":"truncated"},'
+        '"finish_reason":"stop"}]}',
+        "",
+    ])
+    backend, _ = make_backend([response])
+    result = await backend.complete(request())
+    # Existing response behavior remains tolerant of the legacy EOF form.
+    assert result["choices"][0]["message"]["content"] == "truncated"
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_by_result"] == {"accepted": 1}
+    assert snapshot["wrapper_requests_completed_total"] == 0
+    assert snapshot["wrapper_requests_failed_total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_never_iterated_handle_close_records_cancel_once() -> None:
+    backend, _ = make_backend([None])
+    handle = await backend.open_stream(request())
+    iterator = handle.chunks()
+    # Do not start the iterator: close() owns cancellation in this case.
+    await handle.close()
+    await handle.close()
+    await iterator.aclose()
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["wrapper_requests_cancelled_total"] == 1
+    assert snapshot["wrapper_requests_completed_total"] == 0
+    assert snapshot["wrapper_requests_failed_total"] == 0
+    assert snapshot["active_wrapper_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_close_does_not_overwrite_done_completion() -> None:
+    class PausingResponse(FakeResponse):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.release = asyncio.Event()
+
+        async def aiter_lines(self):
+            yield "data: [DONE]"
+            yield ""
+            await self.release.wait()
+
+    response = PausingResponse()
+    backend, _ = make_backend([response])
+    handle = await backend.open_stream(request())
+    chunks = []
+
+    async def consume():
+        async for chunk in handle.chunks():
+            chunks.append(chunk)
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await handle.close()
+    response.release.set()
+    await consumer
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["wrapper_requests_completed_total"] == 1
+    assert snapshot["wrapper_requests_cancelled_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_close_after_paused_consumption_records_cancel_without_resume() -> None:
+    class PausingResponse(FakeResponse):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def aiter_lines(self):
+            self.started.set()
+            await self.release.wait()
+            yield "data: [DONE]"
+            yield ""
+
+    response = PausingResponse()
+    backend, _ = make_backend([response])
+    handle = await backend.open_stream(request())
+    iterator = handle.chunks()
+    pending = asyncio.create_task(anext(iterator))
+    await response.started.wait()
+    await handle.close()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    await iterator.aclose()
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["wrapper_requests_cancelled_total"] == 1
+    assert snapshot["wrapper_requests_completed_total"] == 0
+    assert snapshot["active_wrapper_requests"] == 0
 
 
 class HealthBroker(FakeBroker):
