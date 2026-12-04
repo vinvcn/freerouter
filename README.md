@@ -269,7 +269,7 @@ all current and future Playground models. New tabs install the reversible
 controller before navigation; existing tabs are adopted without a reload.
 
 The controller matches only the verified current and legacy Nebula chunks
-(`2byb0u2k1gvgd.js` and `2pu-5ges11duc.js`). Unknown chunks fail open through
+(`2byb0u2k1gvgd.js`, `0zm327vdmyxvy.js` and `2pu-5ges11duc.js`). Unknown chunks fail open through
 native rAF; a site redeploy requires a fresh trace. Other rAF callbacks,
 hCaptcha and model requests are not intercepted. Explicit `pause`, `resume` and
 `restore` operations require an intentionally selected WebSocket and model:
@@ -477,7 +477,9 @@ auto-discovered all four instances without a restart; PH/VN wrappers
 were not restarted during the addition.
 
 `check.sh` also runs `systemd-analyze --user verify` on the templates and
-fails if the installed unit files drift from the repo copies.
+fails if the installed unit files drift from the repo copies. The dashboard
+may instead be deployed from a versioned release directory; inspect its
+`ExecStart` before restarting it for source changes.
 
 Verified live on 2026-11-07:
 
@@ -516,15 +518,16 @@ scripts/ph_chrome.py recreate-tabs
 ### Declarative Playground model lifecycle
 
 `nim-lifecycle.service` owns a model-level desired state and reconciles all
-four nodes. The dashboard only sets desired state; the controller is the sole
+configured nodes (four in the baseline deployment; temporary capacity may add
+more with unique ports). The dashboard only sets desired state; the controller is the sole
 component allowed to start/stop wrappers, rebuild model tabs, restart a node
 Chrome, or drain before release.
 
 Rules:
 
-- The router does not list a model until all four nodes pass a real streamed
+- The router does not list a model until all configured nodes pass a real streamed
   request after enabling. A later single-node failure degrades the model; an
-  all-node outage takes it offline until four nodes recover again.
+  all-node outage takes it offline until at least one node recovers again.
 - Startable failures recover in the smallest scope: wrapper, one model
   context/tab, then shared Chrome only when CDP itself is broken.
 - Request-response failure is the final health signal. Three consecutive
@@ -581,7 +584,7 @@ The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/models` | desired state, actual phase, four node states and errors |
+| `GET` | `/api/models` | desired state, actual phase, configured node states and errors |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "enable"\|"disable"}` |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "restart"}` |
 | `POST` | `/api/models/action` | `{"model": "...", "action": "retry", "node": "ph01"}` |

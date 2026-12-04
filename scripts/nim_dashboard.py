@@ -56,8 +56,12 @@ DEFAULT_WINDOW_S = 300
 STATS_CACHE_TTL_S = 0.75
 NEBULA_POLL_INTERVAL_S = float(os.environ.get("NIM_NEBULA_POLL_INTERVAL_S", "30"))
 NEBULA_CHECK_TIMEOUT_S = float(os.environ.get("NIM_NEBULA_CHECK_TIMEOUT_S", "5"))
+NEBULA_VERIFIED_MAX_AGE_S = float(os.environ.get(
+    "NIM_NEBULA_VERIFIED_MAX_AGE_S", str(max(60, 6 * NEBULA_POLL_INTERVAL_S)),
+))
 NEBULA_KNOWN_CHUNKS = (
     "chunks/2byb0u2k1gvgd.js",
+    "chunks/0zm327vdmyxvy.js",
     "chunks/2pu-5ges11duc.js",
 )
 
@@ -1430,20 +1434,32 @@ def classify_nebula(state: dict | None) -> dict:
 class NebulaPageCDP:
     """One bounded read-only page connection; never a browser-level session."""
 
-    def __init__(self, ws_url: str) -> None:
-        self.ws = websocket.create_connection(
-            ws_url, timeout=NEBULA_CHECK_TIMEOUT_S, suppress_origin=True,
+    def __init__(self, ws_url: str, *, deadline: float | None = None) -> None:
+        self.deadline = (
+            time.monotonic() + NEBULA_CHECK_TIMEOUT_S + 3
+            if deadline is None else deadline
         )
-        # The page connection is short-lived; never wait indefinitely to close.
-        self.ws.sock.settimeout(1)
+        remaining = max(0.001, self.deadline - time.monotonic())
+        self.ws = websocket.create_connection(
+            ws_url, timeout=min(NEBULA_CHECK_TIMEOUT_S, remaining),
+            suppress_origin=True,
+        )
         self.ids = itertools.count(1)
         self.scripts: dict[str, str] = {}
 
     def call(self, method: str, params: dict | None = None) -> dict:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Nebula page read exceeded its total deadline")
+        self.ws.sock.settimeout(min(1, remaining))
         request_id = next(self.ids)
         self.ws.send(json.dumps({"id": request_id, "method": method,
                                  "params": params or {}}))
         while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Nebula page read exceeded its total deadline")
+            self.ws.sock.settimeout(min(1, remaining))
             message = json.loads(self.ws.recv())
             if message.get("method") == "Debugger.scriptParsed":
                 script = message.get("params") or {}
@@ -1513,25 +1529,37 @@ class NebulaPageCDP:
             pass
 
 
-def read_nebula_state(cfg: dict, model: str) -> dict:
-    """Bound one page read without involving the wrapper's request threads."""
-    future = _nebula_executor.submit(_read_nebula_state, cfg, model)
-    return future.result(timeout=NEBULA_CHECK_TIMEOUT_S + 3)
+def read_nebula_state(
+    cfg: dict, model: str, *, deadline: float | None = None,
+) -> dict:
+    """Read on the caller's bounded poller thread, never re-queue to its pool."""
+    return _read_nebula_state(cfg, model, deadline=deadline)
 
 
-def _read_nebula_state(cfg: dict, model: str) -> dict:
-    """Read an existing page through its own endpoint, then disconnect.
+def _read_nebula_state(
+    cfg: dict, model: str, *, deadline: float | None = None,
+) -> dict:
+    """Read a page on the poller thread with a bounded total wait.
+
+    Each socket operation has a timeout; this deadline prevents many page
+    reads from exceeding one poll interval. ``read_nebula_state`` must never
+    submit this function back to the same pool that is waiting for it.
 
     This never shares or replaces the wrapper's browser-level CDP connection.
     No call installs code, schedules a frame or sends a model request.
     """
+    if deadline is None:
+        deadline = time.monotonic() + NEBULA_CHECK_TIMEOUT_S + 3
     public_model = model_by_public_id(model)
     if public_model is None:
         raise ValueError(f"Unknown Playground model: {model}")
     port = _nebula_cdp_ports.get(cfg.get("chrome_instance") or cfg["name"])
     if port is None:
         raise ValueError("共享 Chrome 的 CDP 端口尚未发现")
-    targets = _fetch_json(f"http://127.0.0.1:{port}/json/list")
+    remaining = max(0.001, deadline - time.monotonic())
+    targets = _fetch_json(
+        f"http://127.0.0.1:{port}/json/list", timeout=min(2.0, remaining),
+    )
     page = next((target for target in targets
                  if target.get("type") == "page"
                  and public_model.page_url_substr in (target.get("url") or "")), None)
@@ -1540,7 +1568,7 @@ def _read_nebula_state(cfg: dict, model: str) -> dict:
     ws_url = page.get("webSocketDebuggerUrl")
     if not ws_url:
         raise ValueError("Playground 页面没有 CDP 地址")
-    cdp = NebulaPageCDP(ws_url)
+    cdp = NebulaPageCDP(ws_url, deadline=deadline)
     try:
         state = cdp.evaluate(NEBULA_RAF_STATE_JS).get("value")
         result = state if isinstance(state, dict) else {"installed": False}
@@ -1558,7 +1586,9 @@ def _read_nebula_state(cfg: dict, model: str) -> dict:
             pass
 
 
-def check_nebula(cfg: dict, health: dict | None) -> dict:
+def check_nebula(
+    cfg: dict, health: dict | None, *, deadline: float | None = None,
+) -> dict:
     """Update one node's cached health without changing the page or wrapper."""
     key = (cfg["name"], cfg.get("model") or DEFAULT_MODEL)
     now = time.time()
@@ -1574,50 +1604,100 @@ def check_nebula(cfg: dict, health: dict | None) -> dict:
         else:
             result.update(status="unverified", reason="页面冻结，尚无有效验证")
     else:
+        verified = {
+            key: previous[key]
+            for key in ("status", "reason", "chunk", "verified_ts")
+            if key in previous
+        } if previous.get("status") in {
+            "ok", "missing", "unknown_chunk", "resumed", "callbacks",
+        } else None
+        if verified is not None:
+            verified["reason"] = previous.get(
+                "verified_reason", verified["reason"],
+            )
+            evidence_ts = float(
+                verified.get("verified_ts")
+                or previous.get("observed_ts") or 0,
+            )
+            if now - evidence_ts > NEBULA_VERIFIED_MAX_AGE_S:
+                verified = None
         try:
-            result = classify_nebula(read_nebula_state(cfg, key[1]))
+            result = classify_nebula(read_nebula_state(
+                cfg, key[1], deadline=deadline,
+            ))
+            result["observed_ts"] = now
+            if result["status"] == "ok":
+                result["verified_ts"] = now
         except Exception as exc:  # one CDP failure never blocks other nodes
-            result = {"status": "unverified",
-                      "reason": f"只读检测失败：{type(exc).__name__}"}
-        if result["status"] == "ok":
-            result["verified_ts"] = now
-        elif previous.get("status") == "ok":
-            result["verified_ts"] = previous.get("verified_ts")
+            if verified is not None:
+                result = {
+                    **verified,
+                    "verified_reason": verified["reason"],
+                    "reason": (
+                        f"{verified['reason']}（本轮只读检测失败："
+                        f"{type(exc).__name__}，保留上次结果）"
+                    ),
+                }
+            else:
+                result = {
+                    "status": "unverified",
+                    "reason": (
+                        f"上次有效证据已过期；本轮只读检测失败：{type(exc).__name__}"
+                    ),
+                }
         result["frozen"] = False
     result.update(checked_ts=now, frozen=frozen)
     nebula_state[key] = result
     return result
 
 
+def nebula_poll_once() -> None:
+    """Run one bounded polling cycle without re-queueing worker jobs."""
+    deadline = time.monotonic() + NEBULA_POLL_INTERVAL_S
+    configs = discover()
+    _nebula_cdp_ports.clear()
+    for cfg in configs:
+        if cfg.get("cdp_port"):
+            _nebula_cdp_ports[cfg["name"]] = int(cfg["cdp_port"])
+    checks = []
+    for cfg in configs:
+        name = cfg["name"]
+        with _lock:
+            entry = state.get(name)
+            health = (entry or {}).get("health")
+            control = {
+                str(model.get("id")): model
+                for model in control_state.get("models") or []
+                if isinstance(model, dict) and model.get("id")
+            }
+        model = control.get(cfg["model"]) or {}
+        if model and model.get("enabled") is False:
+            nebula_state[(name, cfg["model"])] = {
+                "status": "disabled", "reason": "模型已停用，未执行检测",
+                "checked_ts": time.time(), "frozen": False,
+            }
+        else:
+            checks.append((cfg, health))
+    def run_check(item):
+        try:
+            check_nebula(*item, deadline=deadline)
+        except Exception as exc:  # a failed node must not kill the cycle
+            cfg = item[0]
+            nebula_state[(cfg["name"], cfg.get("model") or DEFAULT_MODEL)] = {
+                "status": "unverified",
+                "reason": f"本轮检测异常：{type(exc).__name__}",
+                "checked_ts": time.time(), "frozen": False,
+            }
+
+    list(_nebula_executor.map(run_check, checks))
+
+
 def nebula_poll_loop() -> None:
     """Low-frequency checks; stats requests only read this cached snapshot."""
     while True:
-        configs = discover()
-        _nebula_cdp_ports.clear()
-        for cfg in configs:
-            if cfg.get("cdp_port"):
-                _nebula_cdp_ports[cfg["name"]] = int(cfg["cdp_port"])
-        checks = []
-        for cfg in configs:
-            name = cfg["name"]
-            with _lock:
-                entry = state.get(name)
-                health = (entry or {}).get("health")
-                control = {
-                    str(model.get("id")): model
-                    for model in control_state.get("models") or []
-                    if isinstance(model, dict) and model.get("id")
-                }
-            model = control.get(cfg["model"]) or {}
-            if model and model.get("enabled") is False:
-                nebula_state[(name, cfg["model"])] = {
-                    "status": "disabled", "reason": "模型已停用，未执行检测",
-                    "checked_ts": time.time(), "frozen": False,
-                }
-            else:
-                checks.append((cfg, health))
-        list(_nebula_executor.map(lambda item: check_nebula(*item), checks))
-        time.sleep(NEBULA_POLL_INTERVAL_S)
+        started = time.monotonic()
+        nebula_poll_once()
+        time.sleep(max(0, NEBULA_POLL_INTERVAL_S - (time.monotonic() - started)))
 
 
 # -- reporting ----------------------------------------------------------

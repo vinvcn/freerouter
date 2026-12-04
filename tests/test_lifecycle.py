@@ -17,6 +17,7 @@ from nim_openai.lifecycle_runtime import (
     LocalRuntime,
     ModelSpec,
     NodeSpec,
+    SystemdRuntime,
     load_config,
 )
 
@@ -485,7 +486,7 @@ def test_load_config_validates_port_coverage(tmp_path) -> None:
                 "label": node,
                 "chrome_instance": f"chrome-{node}",
                 "cdp_port": 30000 + index,
-                "proxy": "http://127.0.0.1:1",
+                "proxy": f"http://127.0.0.1:{31000 + index}",
             }
             for index, node in enumerate(NODE_IDS)
         ],
@@ -503,6 +504,274 @@ def test_load_config_validates_port_coverage(tmp_path) -> None:
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="ports must cover"):
         load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("chrome_instance", "chrome_instance"),
+        ("cdp_port", "cdp_port"),
+        ("proxy", "proxy"),
+        ("ports", "node ports"),
+    ],
+)
+def test_load_config_rejects_duplicate_node_resources(
+    tmp_path, field, message,
+) -> None:
+    node_ids = ("ph01", "hk01")
+    raw = {
+        "runtime": "local",
+        "data_root": str(tmp_path / "data"),
+        "nodes": [
+            {
+                "id": node,
+                "label": node,
+                "chrome_instance": f"kimi-{node}",
+                "cdp_port": 9333 + index,
+                "proxy": f"http://127.0.0.1:{17897 + index}",
+            }
+            for index, node in enumerate(node_ids)
+        ],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi",
+            "page_url": "https://example/playground", "page_url_substr": "example",
+            "ports": {"ph01": 8000, "hk01": 8001},
+        }],
+    }
+    if field == "ports":
+        raw["models"][0]["ports"]["hk01"] = 8000
+    else:
+        raw["nodes"][1][field] = raw["nodes"][0][field]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
+def test_load_config_rejects_wrapper_port_shared_between_models(tmp_path) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": "http://127.0.0.1:17897",
+        }],
+        "models": [
+            {"public_id": KIMI, "instance_slug": "kimi", "page_url": "https://example",
+             "page_url_substr": "example", "ports": {"ph01": 8000}},
+            {"public_id": STEP, "instance_slug": "step", "page_url": "https://example",
+             "page_url_substr": "example", "ports": {"ph01": 8000}},
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="model ports overlap"):
+        load_config(path)
+
+
+def test_load_config_rejects_cross_resource_port_collision(tmp_path) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": "http://127.0.0.1:17897",
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi",
+            "page_url": "https://example", "page_url_substr": "example",
+            "ports": {"ph01": 9333},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared by multiple resources"):
+        load_config(path)
+
+    raw["models"][0]["ports"]["ph01"] = 17897
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="shared by multiple resources"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "http://127.0.0.1:17901/",
+        "http://127.0.0.1:17901/path",
+        "http://example.com:17901",
+        "http://user@127.0.0.1:17901",
+        "http://:secret@127.0.0.1:17901",
+    ],
+)
+def test_load_config_rejects_invalid_proxy_endpoint(tmp_path, proxy) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": proxy,
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi", "page_url": "https://example",
+            "page_url_substr": "example", "ports": {"ph01": 8000},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="loopback URL"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(("port", "service"), [(8011, "router"), (8012, "control")])
+def test_load_config_rejects_service_port_collision(tmp_path, port, service) -> None:
+    raw = {
+        "runtime": "local", "data_root": str(tmp_path / "data"),
+        "nodes": [{
+            "id": "ph01", "label": "ph01", "chrome_instance": "kimi-ph01",
+            "cdp_port": 9333, "proxy": "http://127.0.0.1:17897",
+        }],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi", "page_url": "https://example",
+            "page_url_substr": "example", "ports": {"ph01": port},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=service):
+        load_config(path)
+
+
+def test_load_config_accepts_ten_nodes_and_preserves_existing_state(
+    tmp_path,
+) -> None:
+    node_ids = [*NODE_IDS, *(f"hk{index:02d}" for index in range(1, 6)), "jp01"]
+    raw = {
+        "runtime": "local",
+        "data_root": str(tmp_path / "data"),
+        "runtime_root": str(tmp_path / "runtime"),
+        "nodes": [
+            {
+                "id": node,
+                "label": node.upper(),
+                "chrome_instance": f"kimi-k3.1-pro-{node}",
+                "cdp_port": 9333 + index,
+                "proxy": f"http://127.0.0.1:{17897 + index}",
+            }
+            for index, node in enumerate(node_ids)
+        ],
+        "models": [
+            {
+                "public_id": KIMI,
+                "instance_slug": "kimi-k3.1-pro",
+                "page_url": "https://example/playground",
+                "page_url_substr": "example",
+                "instance_style": "retained",
+                "initial_enabled": True,
+                "ports": {node: 8000 + index for index, node in enumerate(node_ids)},
+            }
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    expanded = load_config(path)
+    assert len(expanded.nodes) == 10
+    assert set(expanded.models[0].ports) == set(node_ids)
+
+    store = LifecycleStore(expanded)
+    for node in expanded.nodes:
+        store.models[KIMI]["nodes"][node.id]["phase"] = "ready"
+    store.models[KIMI]["phase"] = "ready"
+    store.models[KIMI]["ever_ready"] = True
+    store.save_status()
+
+    raw["nodes"] = raw["nodes"][:4]
+    raw["models"][0]["ports"] = {
+        node: port for node, port in raw["models"][0]["ports"].items()
+        if node in NODE_IDS
+    }
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    contracted = load_config(path)
+    restored = LifecycleStore(contracted)
+    assert len(restored.models[KIMI]["nodes"]) == 4
+    assert restored.models[KIMI]["phase"] == "ready"
+    assert restored.models[KIMI]["ever_ready"] is True
+
+
+def test_expansion_initializes_only_new_nodes_and_keeps_baseline_routable(
+    tmp_path, monkeypatch,
+) -> None:
+    config = make_config(tmp_path)
+    baseline_runtime = FakeRuntime(config)
+    baseline_manager = LifecycleManager(config, runtime=baseline_runtime)
+    for model in config.models:
+        baseline_manager.store.models[model.public_id]["desired"] = (
+            model.public_id == KIMI
+        )
+    baseline_manager.store.save_desired()
+    baseline_manager._reconcile_enabled(KIMI)
+    baseline_manager._reconcile_disabled(STEP)
+    baseline_manager.stop()
+    assert baseline_manager.store.models[KIMI]["phase"] == "ready"
+
+    new_nodes = tuple(
+        NodeSpec(
+            id=f"hk{index:02d}", label=f"HK-{index:02d}",
+            chrome_instance=f"kimi-k3.1-pro-hk{index:02d}",
+            cdp_port=24000 + index, proxy=f"http://127.0.0.1:{25000 + index}",
+        )
+        for index in range(1, 7)
+    )
+    models = tuple(
+        ModelSpec(
+            public_id=model.public_id, instance_slug=model.instance_slug,
+            label=model.label, page_url=model.page_url,
+            page_url_substr=model.page_url_substr,
+            ports={
+                **model.ports,
+                **{node.id: 26000 + offset + index
+                   for index, node in enumerate(new_nodes)},
+            },
+            instance_style=model.instance_style,
+        )
+        for offset, model in enumerate(config.models, 1)
+    )
+    expanded = LifecycleConfig(
+        data_root=config.data_root, runtime_root=config.runtime_root,
+        repo_root=config.repo_root, runtime="local",
+        nodes=(*config.nodes, *new_nodes), models=models,
+        router_url=config.router_url, poll_interval_s=config.poll_interval_s,
+        settle_s=0, retry_delays_s=config.retry_delays_s,
+        capacity_retry_delays_s=config.capacity_retry_delays_s,
+    )
+    runtime = FakeRuntime(expanded)
+    for node in config.nodes:
+        runtime.chrome_ready.add(node.id)
+        runtime.tabs.add(config.instance_name(models[0], node))
+        runtime.wrappers.add(config.instance_name(models[0], node))
+    router_payloads = []
+    monkeypatch.setattr(
+        lifecycle, "http_json",
+        lambda *args, **kwargs: router_payloads.append(kwargs["payload"])
+        or {"ok": True},
+    )
+    manager = LifecycleManager(expanded, runtime=runtime)
+    assert manager.store.models[KIMI]["phase"] == "degraded"
+
+    manager._reconcile_enabled(KIMI)
+    started = {call[1] for call in runtime.calls if call[0] == "chrome-start"}
+    assert started == {node.id for node in new_nodes}
+    assert runtime.chrome_starts == 6
+    assert manager.store.models[KIMI]["phase"] == "ready"
+    for node in config.nodes:
+        assert not any(
+            call[:2] == ("chrome-stop", node.id) for call in runtime.calls
+        )
+        assert not any(
+            call[:3] == ("wrapper-start", KIMI, node.id) for call in runtime.calls
+        )
+    kimi_payload = router_payloads[-1]["models"][KIMI]
+    assert kimi_payload["state"] == "ready"
+    assert all(kimi_payload["nodes"].values())
+    manager.stop()
 
 
 def test_controller_restart_preserves_ready_data_plane(tmp_path, monkeypatch) -> None:
@@ -771,6 +1040,31 @@ def test_restart_requires_ready_model(tmp_path) -> None:
         manager.restart(KIMI)
 
 
+def test_systemd_initializes_new_node_chrome_env(tmp_path) -> None:
+    config = make_config(tmp_path)
+    runtime = SystemdRuntime(config)
+    node = config.nodes[0]
+
+    path = runtime.write_node_env(node)
+    values = dict(
+        line.split("=", 1)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert path == config.node_dir(node) / "env"
+    assert values["NIM_INSTANCE"] == node.chrome_instance
+    assert values["NIM_PH_CHROME_PORT"] == str(node.cdp_port)
+    assert values["NIM_PH_PROXY"] == node.proxy
+    assert values["NIM_DISPLAY"] == ":99"
+    assert values["NIM_XAUTHORITY"] == str(config.data_root / "xvfb" / "Xauthority")
+    assert values["NIM_PH_CHROME_PROFILE"] == str(config.chrome_profile(node))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    path.write_text(path.read_text() + "NIM_MONITOR_PROBE_KEY=private-test-key\n")
+    runtime.write_node_env(node)
+    assert "NIM_MONITOR_PROBE_KEY=private-test-key\n" in path.read_text()
+
+
 def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> None:
     config = make_config(tmp_path)
     runtime = LocalRuntime(config)
@@ -783,6 +1077,7 @@ def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> Non
     )
     assert values["NIM_ALLOW_UNVERIFIED_MODEL"] == "1"
     assert values["NIM_LIFECYCLE_MANAGED"] == "1"
+    assert values["NIM_PH_CHROME_PORT"] == str(node.cdp_port)
     key = values["NIM_MONITOR_PROBE_KEY"]
     assert len(key) == 64
     assert path.stat().st_mode & 0o777 == 0o600

@@ -167,6 +167,35 @@ def test_discover_reads_instance_envs(dash) -> None:
     assert by_name["beta"]["freeze_enabled"] is True
 
 
+def test_managed_wrapper_env_exposes_cdp_port_to_dashboard(
+    dash, tmp_path,
+) -> None:
+    from nim_openai.lifecycle_runtime import LifecycleConfig, ModelSpec, NodeSpec
+    from scripts.nim_dashboard import discover
+
+    root = tmp_path / "expanded"
+    node = NodeSpec(
+        id="hk01", label="Hong Kong-01", chrome_instance="kimi-k3.1-pro-hk01",
+        cdp_port=9337, proxy="http://127.0.0.1:17901",
+    )
+    model = ModelSpec(
+        public_id=dash.DEFAULT_MODEL, instance_slug="kimi-k3.1-pro", label="Kimi",
+        page_url="https://example", page_url_substr="example",
+        ports={"hk01": 8004}, instance_style="retained",
+    )
+    config = LifecycleConfig(
+        data_root=root, runtime_root=root, repo_root=ROOT, runtime="systemd",
+        nodes=(node,), models=(model,),
+    )
+    from nim_openai.lifecycle_runtime import BaseRuntime
+
+    BaseRuntime(config).write_env(model, node)
+    dash.INSTANCES_DIR = str(root / "instances")
+    discovered = next(item for item in discover() if item["name"].endswith("hk01"))
+    assert discovered["cdp_port"] == "9337"
+    assert discovered["chrome_instance"] == node.chrome_instance
+
+
 def test_discover_honors_explicit_freeze_opt_out(dash) -> None:
     instance = pathlib.Path(dash.INSTANCES_DIR) / "gamma"
     instance.mkdir()
@@ -2343,7 +2372,7 @@ def test_nebula_frozen_uses_last_verified_without_cdp(dash, monkeypatch) -> None
 
 
 def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
-    def fake_read(cfg, model):
+    def fake_read(cfg, model, *, deadline=None):
         if cfg["name"] == "alpha":
             raise OSError("CDP unavailable")
         return {"installed": True, "paused": True, "nebulaCallbacks": 0,
@@ -2353,6 +2382,142 @@ def test_nebula_failure_does_not_block_other_nodes(dash, monkeypatch) -> None:
     assert dash.nebula_state[("alpha", dash.DEFAULT_MODEL)]["status"] == "unverified"
     dash.check_nebula({"name": "beta", "model": dash.DEFAULT_MODEL}, {})
     assert dash.nebula_state[("beta", dash.DEFAULT_MODEL)]["status"] == "ok"
+
+
+def test_nebula_read_does_not_requeue_to_polling_pool(dash, monkeypatch) -> None:
+    expected = {"installed": True, "paused": True}
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda cfg, model, **kwargs: expected)
+    monkeypatch.setattr(dash._nebula_executor, "submit", lambda *_: (_ for _ in ()).throw(
+        AssertionError("poller work must not be submitted to its own pool")
+    ))
+    assert dash.read_nebula_state({}, dash.DEFAULT_MODEL) is expected
+
+
+def test_nebula_event_flood_cannot_exceed_total_deadline(dash, monkeypatch) -> None:
+    class FloodingSocket:
+        def __init__(self):
+            self.timeouts = []
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+        @property
+        def sock(self):
+            return self
+        def send(self, _message):
+            pass
+        def recv(self):
+            time.sleep(0.005)
+            return json.dumps({"method": "Runtime.consoleAPICalled", "params": {}})
+
+    socket = FloodingSocket()
+    monkeypatch.setattr(dash.websocket, "create_connection", lambda *args, **kwargs: socket)
+    cdp = dash.NebulaPageCDP("ws://isolated", deadline=time.monotonic() + 0.02)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="total deadline"):
+        cdp.call("Runtime.evaluate")
+    assert time.monotonic() - started < 0.2
+    assert len(socket.timeouts) > 1
+
+
+def test_nebula_read_timeout_preserves_last_verified_state(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    verified_ts = time.time()
+    dash.nebula_state[key] = {
+        "status": "ok", "reason": "Nebula 回调为 0",
+        "chunk": "chunks/known.js", "verified_ts": verified_ts,
+    }
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("CDP read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert result["chunk"] == "chunks/known.js"
+    assert result["verified_ts"] == verified_ts
+    assert "TimeoutError" in result["reason"]
+
+    dash.nebula_state[key]["status"] = "unknown_chunk"
+    dash.nebula_state[key]["reason"] = "站点更新，优化未生效"
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unknown_chunk"
+
+
+def test_nebula_recovery_refreshes_timestamp_and_reports_actual_error(
+    dash, monkeypatch,
+) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {"status": "missing", "reason": "控制器丢失"}
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: {
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 1,
+    })
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert result["verified_ts"] is not None
+
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        ConnectionRefusedError("connection refused")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "ok"
+    assert "ConnectionRefusedError" in result["reason"]
+    assert "超时" not in result["reason"]
+
+    monkeypatch.setattr(dash, "_read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    first = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    second = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert first["reason"] == second["reason"]
+    assert second["reason"].count("本轮只读检测失败") == 1
+
+
+def test_nebula_non_ok_evidence_also_expires(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    dash.nebula_state[key] = {
+        "status": "missing", "reason": "控制器丢失",
+        "observed_ts": time.time() - dash.NEBULA_VERIFIED_MAX_AGE_S - 1,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unverified"
+    assert "已过期" in result["reason"]
+
+
+def test_nebula_stale_evidence_becomes_unverified(dash, monkeypatch) -> None:
+    key = ("alpha", dash.DEFAULT_MODEL)
+    now = time.time()
+    dash.nebula_state[key] = {
+        "status": "ok", "reason": "Nebula 回调为 0",
+        "verified_ts": now - dash.NEBULA_VERIFIED_MAX_AGE_S - 1,
+    }
+    monkeypatch.setattr(dash, "read_nebula_state", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        TimeoutError("read timed out")
+    ))
+    result = dash.check_nebula({"name": "alpha", "model": dash.DEFAULT_MODEL}, {})
+    assert result["status"] == "unverified"
+    assert "已过期" in result["reason"]
+    assert "verified_ts" not in result
+
+
+def test_nebula_poll_cycle_shares_one_deadline(dash, monkeypatch) -> None:
+    configs = [
+        {"name": f"node-{index}", "model": dash.DEFAULT_MODEL, "cdp_port": str(9333 + index)}
+        for index in range(18)
+    ]
+    monkeypatch.setattr(dash, "discover", lambda: configs)
+    monkeypatch.setattr(dash, "NEBULA_POLL_INTERVAL_S", 0.02)
+    deadlines = []
+    def stalled(cfg, health, *, deadline):
+        deadlines.append(deadline)
+        time.sleep(0.05)
+        raise TimeoutError("cycle deadline")
+    monkeypatch.setattr(dash, "check_nebula", stalled)
+    started = time.monotonic()
+    dash.nebula_poll_once()
+    assert time.monotonic() - started < 0.2
+    assert len(set(deadlines)) == 1
+    assert deadlines[0] - started <= 0.03
 
 
 def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
@@ -2377,7 +2542,8 @@ def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None
     calls = []
 
     class FakePageCDP:
-        def __init__(self, url):
+        def __init__(self, url, *, deadline=None):
+            assert deadline is not None
             calls.append(url)
         def evaluate(self, expression):
             assert expression == dash.NEBULA_RAF_STATE_JS
@@ -2389,7 +2555,7 @@ def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None
             calls.append("closed")
 
     monkeypatch.setattr(dash, "NebulaPageCDP", FakePageCDP)
-    monkeypatch.setattr(dash, "_fetch_json", lambda url: [
+    monkeypatch.setattr(dash, "_fetch_json", lambda url, timeout=2.0: [
         {"type": "page", "url": "https://build.nvidia.com/stepfun-ai/step-5-preview/playground",
          "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/step"},
     ])
