@@ -693,19 +693,51 @@ async def test_nim_monitor_selection_does_not_advance_business_round_robin(
 
 @pytest.mark.asyncio
 async def test_pool_sticky_expires_after_affinity_ttl(monkeypatch) -> None:
+    """The TTL slides on every hit: only idling past it releases affinity."""
     clock = [100.0]
     monkeypatch.setattr(nim_pool.time, "monotonic", lambda: clock[0])
+    model = "nim/z-ai/glm-5.3-flash"
     pool = NimKeyPool(Config(router_affinity_ttl_s=300), ["k1", "k2"])
-    assert await pool._auto_select("nim/z-ai/glm-5.3-flash", "sess-1") == 0
+    assert await pool._auto_select(model, "sess-1") == 0
     clock[0] = 399.0
-    assert await pool._auto_select("nim/z-ai/glm-5.3-flash", "sess-1") == 0
-    pool._leaf("nim/z-ai/glm-5.3-flash", 0).inflight = 2
-    pool._leaf("nim/z-ai/glm-5.3-flash", 1).inflight = 1
+    assert await pool._auto_select(model, "sess-1") == 0
+    # 401 > first selection (100) + 300, but the hit at 399 renewed the
+    # affinity, so the still-active session must keep its account.
+    pool._leaf(model, 0).inflight = 2
+    pool._leaf(model, 1).inflight = 1
     clock[0] = 401.0
-    assert await pool._auto_select("nim/z-ai/glm-5.3-flash", "sess-1") == 1
-    assert pool._leaf("nim/z-ai/glm-5.3-flash", 0).routes == 1
-    assert pool._leaf("nim/z-ai/glm-5.3-flash", 0).sticky == 1
-    assert pool._leaf("nim/z-ai/glm-5.3-flash", 1).routes == 1
+    assert await pool._auto_select(model, "sess-1") == 0
+    # Every hit renews: repeated activity keeps the session sticky even
+    # long after the first selection.
+    clock[0] = 700.0
+    assert await pool._auto_select(model, "sess-1") == 0
+    # Now let the session go idle past the TTL since the last hit (700).
+    clock[0] = 1001.0
+    assert await pool._auto_select(model, "sess-1") == 1
+    assert pool._leaf(model, 0).routes == 1
+    assert pool._leaf(model, 0).sticky == 3
+    assert pool._leaf(model, 1).routes == 1
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_monitor_probe_does_not_refresh_affinity(monkeypatch) -> None:
+    """Monitor probes must not extend a business session's affinity."""
+    clock = [100.0]
+    monkeypatch.setattr(nim_pool.time, "monotonic", lambda: clock[0])
+    model = "nim/z-ai/glm-5.3-flash"
+    pool = NimKeyPool(Config(router_affinity_ttl_s=300), ["k1", "k2"])
+    assert await pool._auto_select(model, "sess-1") == 0
+    clock[0] = 350.0
+    # A probe uses its own session and never touches affinity.
+    assert await pool._auto_select(model, "probe", count=False) == 0
+    assert pool._affinity[f"{model}|sess-1"][1] == 100.0
+    pool._leaf(model, 0).inflight = 2
+    pool._leaf(model, 1).inflight = 0
+    # Idle past the TTL since the only business hit: the affinity expires
+    # even though a probe ran in the meantime.
+    clock[0] = 401.0
+    assert await pool._auto_select(model, "sess-1") == 1
     await pool.close()
 
 
