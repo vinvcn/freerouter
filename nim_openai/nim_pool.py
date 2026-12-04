@@ -3,7 +3,9 @@
 The router loads ``NIM_API_KEYS`` (one ``.env`` line, comma separated)
 and treats every key as one account. All accounts serve the same models.
 Auto mode picks the least-loaded account per model and keeps a session
-stuck to it for ``router_affinity_ttl_s``; ``model@account-N`` pins one
+stuck to it for ``router_affinity_ttl_s`` after its last request (sliding
+TTL, same as the Playground router: each sticky hit renews the affinity,
+so only an idle session loses it); ``model@account-N`` pins one
 account and only rewrites the ``model`` field. Upstream errors are
 forwarded without inline retry or failover; a 429 only changes eligibility
 for later automatic requests.
@@ -612,6 +614,11 @@ class NimKeyPool:
             if sticky is not None and self._available(model, sticky[0]):
                 index = sticky[0]
                 self._leaf(model, index).sticky += 1
+                # Sliding TTL, matching the Playground router: an active
+                # session keeps its account (and prompt-cache locality) for
+                # as long as it keeps making requests; only idling past the
+                # TTL releases the affinity.
+                self._affinity[key] = (index, now)
             else:
                 if sticky is not None:
                     self._affinity.pop(key, None)
