@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from freerouter_release.build import verify_release_integrity
 from freerouter_release.config import COMPONENTS, DeploymentConfig
 from freerouter_release.observe import Observer
@@ -60,8 +62,31 @@ class Verifier:
             for component in current_components
         }
         for name, state in units.get("monitor", {}).items():
-            if state["enabled"] == "enabled" or state["active"] == "active":
-                errors.append(f"monitor must remain disabled and stopped: {name}")
+            if state["enabled"] != "disabled" or state["active"] != "inactive":
+                errors.append(f"monitor state is not explicitly disabled/inactive: {name}")
+        process_ownership = {
+            component: self.observer.unit_processes(states)
+            for component, states in units.items() if component != "monitor"
+        }
+        ownership_errors = [
+            {"component": component, "unit": unit, "error": "active MainPID unresolved"}
+            for component, states in units.items() if component != "monitor"
+            for unit, state in states.items()
+            if state["active"] == "active" and unit not in process_ownership[component]
+        ]
+        for component, records in process_ownership.items():
+            expected_root = self.config.release(release_id).resolve()
+            current_root = self.config.current(component).resolve()
+            for unit, record in records.items():
+                cwd = Path(record["cwd"]) if record.get("cwd") else None
+                exe = Path(record["exe"]) if record.get("exe") else None
+                if (
+                    cwd is None or exe is None
+                    or expected_root not in cwd.parents and cwd != expected_root
+                    or current_root not in exe.parents and expected_root not in exe.parents
+                    and exe != current_root and exe != expected_root
+                ):
+                    ownership_errors.append({"component": component, "unit": unit, **record})
         # After deployment, a configured listener is desired, not a conflict.
         # Pre-deploy collision checks run before any pointer/unit mutation.
         port_conflicts = []
@@ -90,11 +115,14 @@ class Verifier:
             "missing_listeners": missing_listeners,
             "unexpected_monitor_listeners": unexpected_monitor_listeners,
             "unit_drift": unit_drift,
+            "process_ownership": process_ownership,
+            "ownership_errors": ownership_errors,
             "health": health,
             "unhealthy": unhealthy,
             "ok": (
                 not errors
                 and not unit_drift
+                and not ownership_errors
                 and not missing_listeners
                 and not unexpected_monitor_listeners
                 and not unhealthy

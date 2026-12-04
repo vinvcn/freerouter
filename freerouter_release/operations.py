@@ -1,4 +1,4 @@
-"""Transactional per-component pointer and unit changes."""
+"""Recorded per-component changes with best-effort compensation, not ACID transactions."""
 
 from __future__ import annotations
 

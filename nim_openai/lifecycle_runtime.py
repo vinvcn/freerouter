@@ -754,7 +754,7 @@ class SystemdRuntime(BaseRuntime):
         return result.stdout.strip() == "active"
 
     def _escape(self, value: str) -> str:
-        result = self._run(["systemd-escape", value], timeout=15)
+        result = self._run(["systemd-escape", "--mangle", value], timeout=15)
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or "systemd-escape failed")
         return result.stdout.strip()

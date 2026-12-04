@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Collect and compare read-only evidence about production service isolation.
+"""Collect bounded read-only evidence; this does not prove absolute isolation.
 
 ``snapshot`` and ``journal`` never start, stop, reload, enable or disable a
 unit. ``compare`` performs no system queries at all. Missing user services are
 valid evidence, not a command failure. Reports are JSON and contain no unit
-file or journal message bodies.
+file or journal message bodies. A clean comparison only covers observed fields
+in its time window: modify-then-restore and unobserved side effects remain
+invisible. OS permissions are the enforcement boundary.
 """
 
 from __future__ import annotations
@@ -291,6 +293,9 @@ def collect_snapshot(
                 properties.update(_property_map(result.stdout))
                 if properties["Id"] != name:
                     query_error = f"systemctl Id did not match requested unit {name}"
+                missing = [field for field in FIELDS if properties[field] is None]
+                if missing and query_error is None:
+                    query_error = "systemctl response omitted required properties: " + ",".join(missing)
             unit_records[name] = {
                 "properties": properties,
                 "query_ok": result.returncode == 0 and query_error is None,
@@ -310,6 +315,7 @@ def collect_snapshot(
         "captured_at": _utc_now(),
         "mode": "read-only",
         "config_path": str(config_path),
+        "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
         "production_root": _production_root(root),
         "unit_dir": str(units_path),
         "declared_units": declared,
@@ -396,6 +402,13 @@ def compare_snapshots(before: dict, after: dict) -> dict:
         if snapshot.get("format") != "freerouter-isolation-snapshot":
             changes.append({"kind": "invalid_snapshot", "side": side})
         for unit, record in snapshot.get("units", {}).items():
+            properties = record.get("properties") or {}
+            missing = [field for field in FIELDS if properties.get(field) is None]
+            if missing:
+                changes.append({
+                    "kind": "inconclusive_unit_properties", "side": side,
+                    "unit": unit, "missing": missing,
+                })
             if not record.get("query_ok"):
                 changes.append(
                     {
@@ -407,7 +420,11 @@ def compare_snapshots(before: dict, after: dict) -> dict:
                 )
         for section in ("unit_files", "current_links"):
             for name, record in snapshot.get(section, {}).items():
-                if record.get("type") in {"unreadable", "other"}:
+                if (
+                    record.get("type") in {"unreadable", "other"}
+                    or record.get("type") == "file" and not record.get("sha256")
+                    or record.get("type") == "symlink" and record.get("link_target") is None
+                ):
                     changes.append(
                         {
                             "kind": "inconclusive_file_snapshot",
@@ -424,14 +441,12 @@ def compare_snapshots(before: dict, after: dict) -> dict:
                     "error": snapshot.get("production_root", {}).get("error"),
                 }
             )
-    if before.get("config_path") != after.get("config_path"):
-        changes.append(
-            {
-                "kind": "configuration_changed",
-                "before": before.get("config_path"),
-                "after": after.get("config_path"),
-            }
-        )
+    for field in ("config_path", "config_sha256", "unit_dir", "declared_units", "expanded_units"):
+        if before.get(field) != after.get(field):
+            changes.append({
+                "kind": "evidence_scope_changed", "field": field,
+                "before": before.get(field), "after": after.get(field),
+            })
     return {
         "format": "freerouter-isolation-comparison",
         "format_version": FORMAT_VERSION,

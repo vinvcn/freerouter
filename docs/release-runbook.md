@@ -52,7 +52,7 @@ R=/home/pc/services/freerouter
 $R/bin/freerouter-release build --ref <commit>
 $R/bin/freerouter-release status
 $R/bin/freerouter-release deploy <release-id> --components text,images --dry-run
-$R/bin/freerouter-release deploy <release-id> --components text,images --apply --live-systemd
+$R/bin/freerouter-release deploy <release-id> --components text,images --apply --install-units --live-systemd
 $R/bin/freerouter-release verify <release-id>
 ```
 
@@ -73,7 +73,7 @@ $R/bin/freerouter-release verify <release-id>
   （含 `unit_actions`：`live` / `skipped-sandbox` / `not-requested`）。文件恢复
   成功不代表 live systemd 必然恢复成功；任何恢复异常都记录为 `recovery_failed`，
   必须停止扩张并由人工按事务逐项核验，不能宣称事务具有无条件回滚保证。
-- 回滚：`rollback --to <release-id> --components <...> --apply --live-systemd`，不删除任何数据。
+- 回滚：`rollback --to <release-id> --components <...> --apply --install-units --live-systemd`，不删除任何数据。
 
 ## 3. 首次生产迁移（一次性维护窗口）
 
@@ -82,7 +82,7 @@ $R/bin/freerouter-release verify <release-id>
 1. 从干净 commit 构建候选 Release，记录 `release.json` 与 SHA256。
 2. 全量 ruff＋pytest、systemd 严格校验通过。
 3. 隔离 runtime 完成 render/dry-run/rollback 演练。
-4. 数据复制：`~/.local/share/nim-openai` → `runtime/text`＋`state/text`；`/home/pc/services/nim-images/runtime` → `runtime/images`；Monitor 数据 → `runtime/monitor`。`router.env`、NIM/OpenCode Go provider settings 与 Image key 另复制到私有 `config/`（`0600`），保留时间戳备份。哈希与权限校验通过，旧目录保留。`scripts/migrate-production-data.sh` 默认 dry-run，真实 root 的 `--apply` 同样带防误操作联锁；它不属于人工上线授权。
+4. 数据复制：`~/.local/share/nim-openai` → `runtime/text`＋`state/text`；`/home/pc/services/nim-images/runtime` → `runtime/images`；Monitor 数据 → `runtime/monitor`。`router.env`、NIM/OpenCode Go provider settings 与 Image key 另复制到私有 `config/`（`0600`），保留时间戳备份。哈希与权限校验通过，旧目录保留。`scripts/migrate-production-data.sh` 没有内置文件系统目标：必须显式设置 `FREEROUTER_ROOT`、全部三个 legacy 来源和 `FREEROUTER_RELEASE` 的绝对路径，缺少任何一项即退出。迁移会从冻结 Release 生成并校验私有 `config/deployment.json`，优先迁移 legacy `lifecycle.json`（没有才使用冻结 example），统一改写新布局路径并校验端口矩阵；已有目标不覆盖。默认 dry-run，真实 root 的 `--apply` 仍带防误操作联锁；它不属于人工上线授权。
 
 维护窗口执行顺序：
 

@@ -296,11 +296,16 @@ def _prepare_old_state(config: DeploymentConfig, previous_id: str) -> None:
         )
 
 
+def _rendered_names(config: DeploymentConfig, release_id: str, component: str) -> tuple[str, ...]:
+    directory = config.unit_dir(component, release_id)
+    return tuple(sorted(path.name for path in directory.iterdir() if path.is_file()))
+
+
 def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
     port_pattern = re.compile(r"(?<![0-9])(?:8[0-9]{3}|2[0-9]{4})(?![0-9])")
     unit_count = 0
     for component in COMPONENTS:
-        for name in config.managed_units(component):
+        for name in _rendered_names(config, previous_id, component):
             unit = config.unit_dir(component, previous_id) / name
             require(
                 unit.is_file() and not unit.is_symlink(),
@@ -332,7 +337,7 @@ def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
                             f"production/out-of-claim port in {unit}: {match}",
                         )
             unit_count += 1
-    expected_count = sum(len(config.managed_units(component)) for component in COMPONENTS)
+    expected_count = sum(len(_rendered_names(config, previous_id, component)) for component in COMPONENTS)
     require(unit_count == expected_count, f"unexpected rendered unit count: {unit_count}")
 
 
@@ -352,7 +357,7 @@ def _assert_installs(config: DeploymentConfig, release_id: str) -> int:
     _contained(installed, config.root)
     count = 0
     for component in COMPONENTS:
-        for name in config.managed_units(component):
+        for name in _rendered_names(config, release_id, component):
             source = config.unit_dir(component, release_id) / name
             target = installed / name
             require(
@@ -365,7 +370,7 @@ def _assert_installs(config: DeploymentConfig, release_id: str) -> int:
                 f"stale installed unit: {target}",
             )
             count += 1
-    expected_count = sum(len(config.managed_units(component)) for component in COMPONENTS)
+    expected_count = sum(len(_rendered_names(config, release_id, component)) for component in COMPONENTS)
     require(count == expected_count, f"unexpected installed unit count: {count}")
     return count
 
@@ -401,7 +406,7 @@ def _exercise_failure_recovery(
         "failed deploy did not restore the previous pointer",
     )
     require(
-        config.managed_units("text"),
+        _rendered_names(config, previous_id, "text"),
         "managed instance fixture missing during failure recovery",
     )
     for name in manager.renderer.rendered_units(previous_id, "text"):
@@ -582,7 +587,7 @@ def run_e2e(
                     "skip_venv_render_python_offline": True,
                     "components": list(COMPONENTS),
                     "rendered_units": sum(
-                        len(config.managed_units(component)) for component in COMPONENTS
+                        len(_rendered_names(config, previous_id, component)) for component in COMPONENTS
                     ),
                     "installed_units": installed_count,
                     "deploy_pointers_verified": True,

@@ -7,8 +7,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
+import zlib
 
 import pytest
 
@@ -163,6 +165,54 @@ def test_probe_key_and_unreviewable_binary_fail_closed(tmp_path: Path) -> None:
     result = _gate(repo)
     assert result.returncode == 1
     assert "binary-content-requires-manual-review" in result.stderr
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload)) + kind + payload + b"\0" * 4
+
+
+def test_png_metadata_credentials_and_unknown_chunks_fail_closed() -> None:
+    header = _png_chunk(b"IHDR", b"\0" * 13)
+    end = _png_chunk(b"IEND", b"")
+    secret = b"NVIDIA_API_KEY=" + b"not-a-real" + b"-review-sentinel-value\n"
+    frames = (
+        (b"tEXt", b"comment\0" + secret),
+        (b"zTXt", b"comment\0\0" + zlib.compress(secret)),
+        (b"iTXt", b"comment\0\0\0en\0note\0" + secret),
+        (b"iTXt", b"comment\0\1\0en\0note\0" + zlib.compress(secret)),
+    )
+    for kind, payload in frames:
+        assert secret_gate._binary_is_metadata_only(
+            b"\x89PNG\r\n\x1a\n" + header + _png_chunk(kind, payload) + end
+        ) is False
+    private = (b"-----BEGIN " + secret_gate._PRIVATE_KEY_MARKERS[0].split("BEGIN ", 1)[-1].encode() + b"\nsynthetic\n")
+    assert secret_gate._binary_is_metadata_only(
+        b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"iTXt", b"comment\0\0\0en\0note\0" + private) + end
+    ) is False
+    assert secret_gate._binary_is_metadata_only(
+        b"\x89PNG\r\n\x1a\n" + header + _png_chunk(b"eXIf", secret) + end
+    ) is False
+
+
+def test_index_flags_and_submodules_cannot_hide_or_crash_scan(tmp_path: Path) -> None:
+    for flag in ("--assume-unchanged", "--skip-worktree"):
+        repo = _repo(tmp_path / flag)
+        (repo / "settings.txt").write_text("NVIDIA_API_KEY=placeholder\n")
+        _git(repo, "add", "settings.txt")
+        _git(repo, "update-index", flag, "settings.txt")
+        (repo / "settings.txt").write_text("NVIDIA_API_KEY=" + "not-a-real-index-flag-value\n")
+        result = _gate(repo)
+        assert result.returncode == 1
+        assert "index-flag-value" not in result.stdout + result.stderr
+    child = _repo(tmp_path / "child")
+    (child / "child.txt").write_text("child\n")
+    _git(child, "add", "child.txt")
+    _git(child, "commit", "-qm", "child")
+    parent = _repo(tmp_path / "parent")
+    _git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "vendor/child")
+    result = _gate(parent)
+    assert result.returncode == 1
+    assert "submodule-content-not-scanned" in result.stderr
 
 
 def test_staged_secret_survives_clean_worktree_and_content_is_omitted(

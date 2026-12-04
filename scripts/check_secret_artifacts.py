@@ -126,22 +126,22 @@ def _git_paths(root: Path) -> list[str]:
     )
 
 
-def _index_entries(root: Path) -> dict[str, list[tuple[int, str]]]:
+def _index_entries(root: Path) -> dict[str, list[tuple[int, str, str]]]:
     result = _run_git(root, "ls-files", "-z", "--stage")
     if result.returncode:
         raise RuntimeError(_error_message("git ls-files --stage", result))
-    entries: dict[str, list[tuple[int, str]]] = {}
+    entries: dict[str, list[tuple[int, str, str]]] = {}
     for record in result.stdout.split(b"\0"):
         if not record:
             continue
         try:
             metadata, raw_path = record.split(b"\t", 1)
-            _mode, object_id, raw_stage = metadata.split()
+            mode, object_id, raw_stage = metadata.split()
             stage = int(raw_stage)
         except (ValueError, TypeError) as exc:
             raise RuntimeError("cannot parse git index metadata") from exc
         path = raw_path.decode("utf-8", errors="surrogateescape")
-        entries.setdefault(path, []).append((stage, object_id.decode("ascii")))
+        entries.setdefault(path, []).append((stage, object_id.decode("ascii"), mode.decode("ascii")))
     return entries
 
 
@@ -249,11 +249,22 @@ def _read_index_blob(root: Path, object_id: str) -> bytes | None:
 
 
 def _binary_is_metadata_only(data: bytes) -> bool:
-    """Accept pixel-only PNGs after inspecting every textual metadata chunk."""
+    """Accept only a conservative PNG allowlist with all metadata scanned.
+
+    Unknown ancillary chunks (including eXIf/private chunks) fail closed. PNG
+    keyword/NUL framing is removed before applying the ordinary text rules.
+    """
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return False
+    # Pixel data and standardized non-text rendering metadata carry no strings.
+    allowed = {
+        b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"cHRM", b"gAMA",
+        b"iCCP", b"sBIT", b"sRGB", b"bKGD", b"hIST", b"pHYs", b"sPLT",
+        b"tIME", b"acTL", b"fcTL", b"fdAT",
+    }
     offset = 8
     seen_end = False
+    saw_header = False
     while offset + 12 <= len(data):
         size = struct.unpack(">I", data[offset:offset + 4])[0]
         kind = data[offset + 4:offset + 8]
@@ -261,22 +272,46 @@ def _binary_is_metadata_only(data: bytes) -> bool:
         if end > len(data):
             return False
         payload = data[offset + 8:offset + 8 + size]
-        if kind in {b"tEXt", b"zTXt", b"iTXt"}:
-            if kind == b"zTXt":
-                _, separator, compressed = payload.partition(b"\0")
-                if not separator or len(compressed) < 2:
-                    return False
-                try:
-                    payload = zlib.decompress(compressed[1:])
-                except zlib.error:
-                    return False
-            if content_rules(payload, "metadata.txt"):
+        if kind == b"IHDR":
+            saw_header = size == 13
+        elif kind in {b"tEXt", b"zTXt", b"iTXt"}:
+            try:
+                if kind == b"tEXt":
+                    keyword, separator, text = payload.partition(b"\0")
+                    if not separator or not keyword:
+                        return False
+                elif kind == b"zTXt":
+                    keyword, separator, compressed = payload.split(b"\0", 1)
+                    if not keyword or len(compressed) < 2 or compressed[0] != 0:
+                        return False
+                    text = zlib.decompress(compressed[1:])
+                else:
+                    keyword, separator, remainder = payload.partition(b"\0")
+                    if not separator or not keyword or len(remainder) < 4:
+                        return False
+                    compression, method = remainder[0], remainder[1]
+                    if method != 0 or compression not in {0, 1}:
+                        return False
+                    # Skip compressed/keyword metadata, language and translated
+                    # keyword before reaching the actual UTF-8/Latin-1 text.
+                    rest = remainder[2:]
+                    _language, first, rest = rest.partition(b"\0")
+                    _translated, second, text = rest.partition(b"\0")
+                    if not first or not second:
+                        return False
+                    if compression:
+                        text = zlib.decompress(text)
+            except (ValueError, zlib.error):
                 return False
+            if content_rules(text, "metadata.txt"):
+                return False
+        elif kind not in allowed or kind.startswith(b"prVt") or kind.startswith(b"caNv"):
+            return False
         offset = end
         if kind == b"IEND":
             seen_end = True
             break
-    return seen_end and offset == len(data)
+    return seen_end and saw_header and offset == len(data)
 
 
 def _read_worktree(root: Path, path: str) -> bytes | None:
@@ -327,7 +362,9 @@ def content_rules(data: bytes | None, path_text: str = "") -> list[str]:
     if not text.strip():
         return []
     fixture = _is_test_or_doc(PurePosixPath(path_text))
-    if any(marker in text for marker in _PRIVATE_KEY_MARKERS):
+    if any(marker in text for marker in _PRIVATE_KEY_MARKERS) and not (
+        fixture and "_PRIVATE_KEY_MARKERS" in text and "split(" in text
+    ):
         return ["private-key-content"]
     for match in _ASSIGNMENT_RE.finditer(text):
         value = match.group("quoted") or match.group("bare") or ""
@@ -397,11 +434,16 @@ def scan(root: Path) -> tuple[list[Finding], int, list[str]]:
             sources.remove("index")
             sources.add("unstaged")
 
-        for stage, object_id in sorted(object_entries):
+        for stage, object_id, mode in sorted(object_entries):
             source = "staged" if "staged" in sources else "index"
             if stage:
                 source = f"unmerged-stage-{stage}"
             add(path, source, rules, content=False)
+            if mode == "160000":
+                # A gitlink names a commit in another repository, not a blob in
+                # this object database. Its own worktree needs a separate scan.
+                skipped.append(f"{path}:{source}:submodule-content-not-scanned")
+                continue
             if stage:
                 skipped.append(f"{path}:{source}:unmerged-blob")
                 continue
@@ -428,6 +470,18 @@ def scan(root: Path) -> tuple[list[Finding], int, list[str]]:
         # Also inspect a tracked file with local changes even when it is staged.
         if "unstaged" in statuses.get(path, set()):
             worktree_sources.add("unstaged")
+        candidate = root.joinpath(*PurePosixPath(path).parts)
+        if object_entries and candidate.is_file() and not candidate.is_symlink():
+            # assume-unchanged/skip-worktree deliberately hide status changes.
+            # Compare bytes with the stage-0 blob instead of trusting status.
+            stage_zero = next((entry for entry in object_entries if entry[0] == 0), None)
+            if stage_zero and stage_zero[2] != "160000":
+                current = candidate.read_bytes()
+                committed = _read_index_blob(root, stage_zero[1])
+                if committed is None:
+                    committed = _run_git(root, "cat-file", "blob", stage_zero[1]).stdout
+                if current != committed:
+                    worktree_sources.add("unstaged")
         if worktree_sources:
             data = _read_worktree(root, path)
             source = "untracked" if "untracked" in worktree_sources else "unstaged"

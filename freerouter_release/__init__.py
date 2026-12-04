@@ -1,4 +1,4 @@
-"""Build and deploy immutable FreeRouter releases."""
+"""Build source-immutable releases with explicitly bounded runtime verification."""
 
 from freerouter_release.build import ReleaseBuilder
 from freerouter_release.config import DeploymentConfig

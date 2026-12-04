@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from freerouter_release.config import COMPONENTS, DeploymentConfig
 from freerouter_release.runner import SystemRunner
 from freerouter_release.util import configured_ports, read_current
@@ -39,11 +41,27 @@ class Observer:
             result = self.runner.http_get(url, timeout=1, headers=headers)
         except (OSError, ValueError) as exc:
             return {"url": url, "actual": "unknown", "error": type(exc).__name__}
+        semantic_ok = False
+        if result.status == 200:
+            import json
+            try:
+                body = json.loads(result.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                body = None
+            if "/health" in url:
+                semantic_ok = isinstance(body, dict) and (
+                    body.get("status") == "ok" or body.get("ok") is True
+                )
+            elif "/api/models" in url:
+                models = body.get("data") if isinstance(body, dict) else None
+                semantic_ok = isinstance(models, list) and bool(models)
+            elif "/api/stats" in url or "/api/state" in url:
+                semantic_ok = isinstance(body, dict) and bool(body)
         return {
             "url": url,
             "status": result.status,
-            "actual": "ok" if result.status == 200 else "unknown",
-            "error": result.error,
+            "actual": "ok" if semantic_ok else "unknown",
+            "error": result.error if semantic_ok else result.error or "invalid health payload",
         }
 
     def component_health(self, component: str) -> list[dict]:
@@ -52,6 +70,31 @@ class Observer:
             self.health(url, headers=headers)
             for _, url in self.config.health_endpoints(component)
         ]
+
+    def unit_processes(self, units: dict[str, dict]) -> dict:
+        """Resolve active MainPIDs and their exe/cwd for ownership verification."""
+        pids = {}
+        for unit, state in units.items():
+            if state.get("active") != "active":
+                continue
+            result = self.runner.run(
+                ["systemctl", "--user", "show", unit, "-p", "MainPID"],
+                check=False, timeout=2,
+            )
+            try:
+                pid = int(result.stdout.strip().removeprefix("MainPID="))
+            except ValueError:
+                continue
+            if result.returncode or pid <= 0:
+                continue
+            record = {"pid": pid}
+            try:
+                record["exe"] = str(Path(f"/proc/{pid}/exe").resolve())
+                record["cwd"] = str(Path(f"/proc/{pid}/cwd").resolve())
+            except OSError as exc:
+                record["error"] = type(exc).__name__
+            pids[unit] = record
+        return pids
 
     def listener(self, port: int) -> dict:
         try:

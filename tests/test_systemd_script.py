@@ -100,7 +100,16 @@ def test_migration_preserves_provider_settings_for_router_restart(tmp_path: Path
         "FREEROUTER_LEGACY_TEXT": str(legacy),
         "FREEROUTER_LEGACY_IMAGES": str(legacy_images),
         "FREEROUTER_LEGACY_MONITOR": str(legacy_monitor),
+        "FREEROUTER_RELEASE": str(ROOT),
+        "FREEROUTER_CONFIG_PYTHON": sys.executable,
     }
+    migration_env["PYTHONPATH"] = os.pathsep.join(sys.path) + (
+        os.pathsep + migration_env["PYTHONPATH"] if migration_env.get("PYTHONPATH") else ""
+    )
+    lifecycle_payload = json.loads(
+        (ROOT / "config/lifecycle.example.json").read_text(encoding="utf-8")
+    )
+    (legacy / "lifecycle.json").write_text(json.dumps(lifecycle_payload), encoding="utf-8")
     payload = {
         "version": 1,
         "keys": ["fixture-only-key"],
@@ -136,6 +145,30 @@ def test_migration_preserves_provider_settings_for_router_restart(tmp_path: Path
     assert (root / "config/router.env").read_bytes() == (legacy / "router.env").read_bytes()
     assert (root / "config/image-api-key").read_bytes() == image_key.read_bytes()
     assert (root / "config/image-api-key").stat().st_mode & 0o777 == 0o600
+    from freerouter_release.config import DeploymentConfig
+    deployment = DeploymentConfig.load(root)
+    assert deployment.root == root
+    assert deployment.data["components"]["images"]["port_base"] == 8300
+    # Check with the same executable/dependency closure used by the migration.
+    lifecycle_check = subprocess.run(
+        [sys.executable, "-c",
+         "import json,sys; from nim_openai.lifecycle_runtime import load_config; "
+         "c=load_config(sys.argv[1]); print(json.dumps({"
+         "'data':str(c.data_root),'runtime':str(c.runtime_root),'repo':str(c.repo_root),"
+         "'release':str(c.unit_release_root),'python':str(c.unit_python),'control':c.control_port}))",
+         str(root / "config/lifecycle.json")],
+        cwd=ROOT, env=migration_env, text=True, capture_output=True, check=True,
+    )
+    lifecycle = json.loads(lifecycle_check.stdout)
+    assert lifecycle["data"] == str(root / "state/text")
+    assert lifecycle["runtime"] == str(root / "runtime/text")
+    assert lifecycle["repo"] == str(root / "current/text")
+    assert lifecycle["release"] == str(root / "current/text")
+    assert lifecycle["python"] == str(root / "current/text/.venv/bin/python")
+    assert lifecycle["control"] == deployment.data["components"]["text"]["ports"]["lifecycle"]
+    for name in ("deployment.json", "lifecycle.json"):
+        assert (root / "config" / name).stat().st_mode & 0o777 == 0o600
+    assert (legacy / "lifecycle.json").is_file()
     # Upstream's loader is optional before rebasing; when present, a fresh
     # instance must read this migrated file instead of router.env seed keys.
     try:
@@ -150,11 +183,36 @@ def test_migration_preserves_provider_settings_for_router_restart(tmp_path: Path
     ) == 1
 
 
-def test_migration_refuses_real_production_root_in_agent_context() -> None:
+def test_migration_has_no_implicit_filesystem_target(tmp_path: Path) -> None:
     script = ROOT / "scripts/migrate-production-data.sh"
+    variable_names = (
+        "FREEROUTER_ROOT", "FREEROUTER_LEGACY_TEXT",
+        "FREEROUTER_LEGACY_IMAGES", "FREEROUTER_LEGACY_MONITOR", "FREEROUTER_RELEASE",
+    )
+    env = {key: value for key, value in os.environ.items() if key not in variable_names}
+    for apply_args in ([], ["--apply"], ["--apply", "--live-systemd"]):
+        completed = subprocess.run(
+            ["bash", str(script), *apply_args], cwd=ROOT, env=env,
+            text=True, capture_output=True, check=False,
+        )
+        assert completed.returncode == 2
+        assert "missing required FREEROUTER_ROOT" in completed.stderr
+        assert "no built-in filesystem target exists" in completed.stderr
+    assert not Path("/home/pc/services/freerouter").exists()
+
+
+def test_migration_production_interlock_remains_fail_closed(tmp_path: Path) -> None:
+    script = ROOT / "scripts/migrate-production-data.sh"
+    env = {
+        **os.environ,
+        "FREEROUTER_ROOT": "/home/pc/services/freerouter",
+        "FREEROUTER_LEGACY_TEXT": str(tmp_path / "text"),
+        "FREEROUTER_LEGACY_IMAGES": str(tmp_path / "images"),
+        "FREEROUTER_LEGACY_MONITOR": str(tmp_path / "monitor"),
+        "FREEROUTER_RELEASE": str(ROOT),
+    }
     completed = subprocess.run(
-        ["bash", str(script), "--apply"], cwd=ROOT,
-        env={key: value for key, value in os.environ.items() if key != "FREEROUTER_ROOT"},
+        ["bash", str(script), "--apply"], cwd=ROOT, env=env,
         text=True, capture_output=True, check=False,
     )
     assert completed.returncode != 0

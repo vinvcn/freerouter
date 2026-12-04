@@ -172,7 +172,7 @@ for env_file in "$INSTANCES_DIR"/*__*/env; do
     echo "skipping disabled model instance: $name"
     continue
   fi
-  escaped=$(systemd-escape "$name")
+  escaped=$(systemd-escape --mangle "$name")
   chrome_instance=$(sed -n 's/^NIM_CHROME_INSTANCE=//p' "$env_file" | tail -1)
   if [ -z "$chrome_instance" ]; then
     echo "$name: NIM_CHROME_INSTANCE is required" >&2
@@ -193,7 +193,7 @@ for env_file in "$INSTANCES_DIR"/*/env; do
   [ -f "$env_file" ] || continue
   name=$(basename "$(dirname "$env_file")")
   [[ "$name" == *"__"* ]] && continue
-  escaped=$(systemd-escape "$name")
+  escaped=$(systemd-escape --mangle "$name")
   for template in nim-ph-chrome@.service nim-openai@.service; do
     unit=${template/@.service/@${escaped}.service}
     render_unit "$UNIT_DIR/$template" "$UNIT_DIR/$unit"
@@ -233,7 +233,7 @@ for env_file in "$INSTANCES_DIR"/*__*/env; do
     echo "skipping disabled model instance: $name"
     continue
   fi
-  escaped=$(systemd-escape "$name")
+  escaped=$(systemd-escape --mangle "$name")
   unit="nim-playground@${escaped}.service"
   if [ -n "$SELECTED" ]; then
     echo "enabling explicitly selected $name"
@@ -291,7 +291,7 @@ for env_file in "$INSTANCES_DIR"/*/env; do
   fi
   echo "restarting $name"
   if [[ "$name" == *"__"* ]]; then
-    systemctl --user restart "nim-playground@$(systemd-escape "$name").service" 2>/dev/null || true
+    systemctl --user restart "nim-playground@$(systemd-escape --mangle "$name").service" 2>/dev/null || true
   else
     systemctl --user restart "nim-ph-chrome@${name}.service" 2>/dev/null || true
     systemctl --user restart "nim-openai@${name}.service" 2>/dev/null || true

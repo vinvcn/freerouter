@@ -1,4 +1,4 @@
-"""Command-line interface for release construction and transactional deployment."""
+"""CLI for release construction and deployment with best-effort recovery."""
 
 from __future__ import annotations
 

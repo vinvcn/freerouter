@@ -133,9 +133,10 @@ class UnitRenderer:
         observer = self.observer
         for component in components:
             units = {}
-            names = set(self.config.managed_units(component))
-            # Preserve already-installed escaped instance units that are not in
-            # the freshly derived set (for example after a model is removed).
+            names = set(self.config.expected_units(component))
+            # Only installed managed-family files are observable before the new
+            # renderer runs. After rendering, _reconcile_names narrows this set
+            # to the renderer's actual product list; no Python escaping model.
             if component == "text" and self.install_dir.is_dir():
                 names.update(
                     path.name for path in self.install_dir.iterdir()
@@ -168,6 +169,13 @@ class UnitRenderer:
         rolls back its units and services together with its current pointer.
         """
         self._require_unit_files_may_touch_live_dir()
+        rendered = set(self.rendered_units(release_id, component))
+        if component == "text" and self.live:
+            self._reconcile_rendered_instances(previous, rendered)
+            previous = {
+                name: old for name, old in previous.items()
+                if name in rendered or name in self.config.expected_units("text")
+            }
         self._install_files(release_id, component)
         if not self.live:
             return list(previous)
@@ -197,6 +205,21 @@ class UnitRenderer:
             self._disable(previous)
         else:
             self._restore_states(previous)
+
+    def _reconcile_rendered_instances(self, previous: dict, rendered: set[str]) -> None:
+        """Fail before writes if live text units disagree with renderer output."""
+        unexpected_active = sorted(
+            name for name, old in previous.items()
+            if name not in rendered and old["state"].get("active") == "active"
+        )
+        if unexpected_active:
+            raise RuntimeError(
+                "managed live text units are absent from the selected release render; "
+                "refusing to leave them on an old release: " + ", ".join(unexpected_active)
+            )
+        # Inactive historical files may be retained for recovery, but the live
+        # state transition is scoped to exactly what this renderer produced plus
+        # the fixed component units declared in deployment.json.
 
     def _install_files(self, release_id: str, component: str) -> None:
         if not self.install_dir.is_absolute():

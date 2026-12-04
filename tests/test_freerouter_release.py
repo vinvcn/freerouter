@@ -87,7 +87,17 @@ class FakeRunner(SystemRunner):
                 return completed(args, returncode=1, stderr="injected render failure")
             config = DeploymentConfig.load(Path(kwargs["env"]["FREEROUTER_ROOT"]))
             destination = Path(kwargs["env"]["FREEROUTER_UNIT_DIR"])
-            for name in config.managed_units(component):
+            names = list(config.expected_units(component))
+            if component == "text" and (config.root / "runtime/text/instances").is_dir():
+                for env in (config.root / "runtime/text/instances").glob("*/env"):
+                    values = dict(line.split("=", 1) for line in env.read_text().splitlines() if "=" in line)
+                    name = env.parent.name
+                    if "__" in name and values.get("NIM_CHROME_INSTANCE"):
+                        names.append(f"nim-playground@{name}.service")
+                    elif "__" not in name:
+                        instance = values.get("NIM_INSTANCE") or name
+                        names.extend((f"nim-ph-chrome@{instance}.service", f"nim-openai@{instance}.service"))
+            for name in names:
                 path = destination / name
                 if not path.exists():
                     self.write_text(path, f"[Unit]\nDescription={component}:{name}\n")
@@ -493,6 +503,36 @@ def test_verify_accepts_expected_listeners_but_rejects_unselected_ports(tmp_path
     assert report["unexpected_monitor_listeners"] == []
 
 
+def test_verify_fails_closed_for_unknown_monitor_and_wrong_process(tmp_path, monkeypatch):
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    runner.unit_states[("is-enabled", "ttft-egress-monitor.service")] = "disabled"
+    runner.unit_states[("is-active", "ttft-egress-monitor.service")] = "inactive"
+    runner.port_open = lambda host, port, timeout=0.25: port < 8400
+    runner.http_get = lambda url, **kwargs: HTTPResult(200, body=b'{"status":"ok","data":[{"id":"m"}],"stats":true}')
+    runner.switch_symlink(config.current("text"), f"../releases/{RELEASE_ID}")
+    runner.switch_symlink(config.current("monitor"), f"../releases/{RELEASE_ID}")
+    UnitRenderer(config, runner=runner).render(RELEASE_ID, ("text", "monitor"))
+    UnitRenderer(config, runner=runner)._install_files(RELEASE_ID, "text")
+    UnitRenderer(config, runner=runner)._install_files(RELEASE_ID, "monitor")
+    runner.unit_states[("is-active", "nim-router.service")] = "active"
+    verifier = Verifier(config, runner=runner)
+    monkeypatch.setattr(verifier.observer, "unit_processes", lambda units: {
+        "nim-router.service": {"pid": 42, "cwd": "/old/release", "exe": "/old/release/.venv/bin/python"}
+    })
+    report = verifier.verify(RELEASE_ID)
+    assert report["ok"] is False
+    assert report["ownership_errors"]
+    monkeypatch.setattr(verifier.observer, "unit_processes", lambda units: {})
+    assert verifier.verify(RELEASE_ID)["ownership_errors"]
+    runner.unit_states[("is-active", "nim-router.service")] = "inactive"
+    runner.unit_states[("is-active", "ttft-egress-monitor.service")] = "unknown"
+    report = verifier.verify(RELEASE_ID)
+    assert report["ok"] is False
+    assert any("explicitly disabled/inactive" in error for error in report["port_policy_errors"])
+
+
 def test_live_deploy_checks_port_collisions_before_writes(tmp_path):
     config = config_at(tmp_path)
     make_release(config)
@@ -555,10 +595,15 @@ def test_text_instances_are_rendered_snapshotted_and_restored(tmp_path):
     (additional / "env").write_text(
         "NIM_CHROME_INSTANCE=kimi-k3.1-pro-ph01\nNIM_PORT=8201\n"
     )
-    expected = config.managed_units("text")
-    assert r"nim-ph-chrome@kimi\x2dk3.1\x2dpro\x2dph01.service" in expected
-    assert r"nim-openai@kimi\x2dk3.1\x2dpro\x2dph01.service" in expected
-    assert r"nim-playground@ph01__step\x2d5\x2dpreview.service" in expected
+    expected = (
+        *config.expected_units("text"),
+        "nim-ph-chrome@kimi-k3.1-pro-ph01.service",
+        "nim-openai@kimi-k3.1-pro-ph01.service",
+        "nim-playground@ph01__step-5-preview.service",
+    )
+    assert "nim-ph-chrome@kimi-k3.1-pro-ph01.service" in expected
+    assert "nim-openai@kimi-k3.1-pro-ph01.service" in expected
+    assert "nim-playground@ph01__step-5-preview.service" in expected
     runner = FakeRunner()
     installed = tmp_path / "installed"
     UnitRenderer(config, runner=runner).render(OTHER_ID, ("text",))

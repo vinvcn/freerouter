@@ -229,8 +229,16 @@ function unwrap(tokens) {
     if (!WRAPPERS.has(name)) break;
     args = args.slice(1);
     while (args.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(args[0]) || /^-/.test(args[0]))) {
-      if (/^-[a-zA-Z]$/.test(args[0]) && ["timeout", "stdbuf", "nice", "ionice"].includes(name)) args = args.slice(1);
+      const flag = args[0];
+      // Value-taking options must consume their operand, or the operand becomes
+      // a fake executable and the real dangerous payload is skipped.
+      const takesValue = (name === "env" && ["-C", "--chdir", "-u", "--unset", "-S", "--split-string"].includes(flag)) ||
+        (["timeout", "stdbuf", "nice", "ionice"].includes(name) && /^-[a-zA-Z]$/.test(flag));
       args = args.slice(1);
+      if (takesValue) {
+        if (!args.length) return { args, nested: [], suspicious: true };
+        args = args.slice(1);
+      }
     }
   }
   return { args, nested: [], suspicious };
@@ -377,9 +385,23 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
     let subcommand;
     for (let index = 1; index < args.length; index += 1) {
       const token = args[index];
-      if (["-C", "--git-dir", "--work-tree", "-c", "--exec-path"].includes(token)) {
+      if (["-C", "--git-dir", "--work-tree", "--exec-path"].includes(token)) {
         index += 1;
         continue;
+      }
+      if (token === "-c") {
+        const setting = args[index + 1] ?? "";
+        if (/^(?:core\.worktree|core\.hooksPath|alias\.)/i.test(setting)) {
+          return deny("unresolved-suspicious", "Git configuration can redirect writes or execute hooks.");
+        }
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("-c")) {
+        return deny("unresolved-suspicious", "Attached git -c values cannot be safely classified.");
+      }
+      if (token.startsWith("--work-tree=") && protectedPath(valueAfterEquals(token), cwd, fsApi)) {
+        return deny("production-write", "Git work tree redirects into production.");
       }
       if (token.startsWith("-") || token.includes("=")) continue;
       subcommand = token;
@@ -388,34 +410,44 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
     if (["status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "grep", "blame", "branch", "remote", "describe"].includes(subcommand)) return ALLOW;
   }
   if (["cp", "scp", "install"].includes(name)) {
-    // Source reads are safe; only the final destination is a write target.
-    // Preserve this narrow rule so copying a production file to /tmp remains
-    // possible for inspection, never the reverse.
-    const operands = [];
+    // Source reads are safe; only destinations are writes. scp is denied: its
+    // host:path grammar needs a real parser, not another partial allowlist.
+    if (name === "scp") return deny("unresolved-suspicious", "scp destinations are not statically safe to classify.");
+    const sources = [];
+    const destinations = [];
+    const directoryMode = name === "install" && args.includes("-d");
     for (let index = 1; index < args.length; index += 1) {
       const token = args[index];
+      if (token === "--") {
+        sources.push(...args.slice(index + 1));
+        break;
+      }
       if (["-t", "--target-directory", "--backup", "--suffix"].includes(token)) {
-        if (["-t", "--target-directory"].includes(token)) operands.push(args[index + 1]);
+        const value = args[index + 1];
+        if (!value) return deny("unresolved-suspicious", "Copy option is missing its value.");
+        if (["-t", "--target-directory"].includes(token)) destinations.push(value);
         index += 1;
         continue;
       }
       if (token.startsWith("--target-directory=")) {
-        operands.push(valueAfterEquals(token));
+        destinations.push(valueAfterEquals(token));
       } else if (!token.startsWith("-")) {
-        operands.push(token);
+        sources.push(token);
       }
     }
-    const destination = operands.at(-1);
-    if (!destination || destination.includes("$") || destination.includes("`")) {
-      return deny("unresolved-suspicious", "Copy destination cannot be resolved safely.");
+    if (directoryMode) destinations.push(...sources.splice(0));
+    else if (sources.length) destinations.push(sources.pop());
+    if (!destinations.length || destinations.some((target) => !target || /[$`]/.test(target)) || sources.some((source) => /[$`]/.test(source))) {
+      return deny("unresolved-suspicious", "Copy source or destination cannot be resolved safely.");
     }
-    for (const source of operands.slice(0, -1)) {
-      if (typeof source === "string" && /[$`]/.test(source)) {
-        return deny("unresolved-suspicious", "Copy source cannot be resolved safely.");
-      }
+    if (protectedPath(cwd, "/", fsApi) === "protected") {
+      return deny("production-write", "A copy runs from a production directory.");
     }
-    const result = protectedPath(destination, cwd, fsApi);
-    return result ? deny(result === "protected" ? "production-write" : "unresolved-suspicious", "Copy destination targets production or cannot be resolved.") : ALLOW;
+    for (const destination of destinations) {
+      const result = protectedPath(destination, cwd, fsApi);
+      if (result) return deny(result === "protected" ? "production-write" : "unresolved-suspicious", "Copy destination targets production or cannot be resolved.");
+    }
+    return ALLOW;
   }
   const writing = UNSAFE_WRITE_COMMANDS.has(name) ||
     args.some((token) => token === ">" || token.startsWith(">") ||
