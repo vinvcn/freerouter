@@ -86,6 +86,10 @@ class Config:
     router_lifecycle_state: str = os.environ.get(
         "NIM_ROUTER_LIFECYCLE_STATE", ""
     )
+    # Dashboard-owned NIM settings. Empty keeps library/tests off production.
+    nim_provider_settings_file: str = os.environ.get(
+        "NIM_PROVIDER_SETTINGS_FILE", ""
+    )
     # Dashboard-owned Go settings. This is a file path, never a credential.
     opencode_go_settings_file: str = os.environ.get(
         "NIM_OPENCODE_GO_SETTINGS_FILE", ""

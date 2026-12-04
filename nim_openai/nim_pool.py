@@ -18,6 +18,7 @@ are the positional ``account-1 .. account-N``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -171,10 +172,15 @@ class NimKeyPool:
     """Route NIM API models over the configured accounts; no failover."""
 
     def __init__(
-        self, cfg: Any, keys: list[str], usage_events: UsageEventLog | None = None
+        self, cfg: Any, keys: list[str], usage_events: UsageEventLog | None = None,
+        *, models: list[str] | tuple[str, ...] | None = None,
+        labels: dict[str, str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.keys = list(keys)
+        self.models = list(NIM_MODELS if models is None else models)
+        self.labels = dict(NIM_MODEL_LABELS if labels is None else labels)
+        self.generation = 0
         self.usage_events = usage_events
         self.accounts = account_labels(len(self.keys))
         self._client: httpx.AsyncClient | None = None
@@ -184,13 +190,200 @@ class NimKeyPool:
         self._probe_selection_cursor: dict[str, int] = {}
         self._leaves: dict[tuple[str, int], _Leaf] = {}
         self._probe_inflight: dict[tuple[str, int], int] = {}
+        self._probe_tasks: dict[tuple[str, int], set[asyncio.Task[Any]]] = {}
+        self._account_test_inflight: dict[tuple[str, int], int] = {}
         self._recovery_inflight: set[tuple[str, int]] = set()
         self._recovery_lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
+        self._configuration_owner: asyncio.Task[Any] | None = None
         state_file = getattr(cfg, "nim_rate_limit_state_file", "")
         self._state_file = Path(state_file).expanduser() if state_file else None
         self._load_state()
 
     # -- setup -----------------------------------------------------------
+
+    def _is_current(
+        self, generation: int, leaf: _Leaf, model: str, index: int,
+    ) -> bool:
+        return (
+            generation == self.generation
+            and self._leaves.get((model, index)) is leaf
+            and index < len(self.keys)
+            and model in self.models
+        )
+
+    def _configuration_busy(self) -> OpenAIError:
+        return OpenAIError(
+            "NIM accounts cannot be deleted or reordered while requests or "
+            "recovery probes are active",
+            status_code=409, error_type="invalid_request_error",
+            code="configuration_busy",
+        )
+
+    def _require_key_mutation_idle(
+        self, affected: set[int] | None = None,
+        *, allow_busy_monitor: bool = False,
+    ) -> None:
+        """Reject only work whose account identity a key mutation would change."""
+        selected = (
+            lambda _model, index: affected is None or index in affected
+        )
+        if (
+            any(
+                leaf.inflight and selected(model, index)
+                for (model, index), leaf in self._leaves.items()
+            )
+            or any(
+                count and selected(model, index)
+                for (model, index), count in self._probe_inflight.items()
+                if not allow_busy_monitor
+            )
+            or any(
+                count and selected(model, index)
+                for (model, index), count in self._account_test_inflight.items()
+            )
+            or any(selected(model, index) for model, index in self._recovery_inflight)
+        ):
+            raise self._configuration_busy()
+
+    def _require_model_mutation_idle(
+        self, model: str, *, allow_busy_monitor: bool = False,
+    ) -> None:
+        if (
+            any(
+                leaf.inflight for (leaf_model, _), leaf in self._leaves.items()
+                if leaf_model == model
+            )
+            or any(
+                count for (test_model, _), count in self._account_test_inflight.items()
+                if test_model == model
+            )
+            or any(
+                count for (probe_model, _), count in self._probe_inflight.items()
+                if probe_model == model and not allow_busy_monitor
+            )
+            or any(
+                recovery_model == model
+                for recovery_model, _ in self._recovery_inflight
+            )
+        ):
+            raise self._configuration_busy()
+
+    async def configuration_barrier(self) -> None:
+        """Wait for an active configuration transaction unless it owns this task."""
+        if self._configuration_owner is asyncio.current_task():
+            return
+        async with self._config_lock:
+            pass
+
+    @contextlib.asynccontextmanager
+    async def _configuration_transaction(self):
+        """Serialize configuration ownership without non-reentrant deadlocks."""
+        if self._configuration_owner is asyncio.current_task():
+            yield
+            return
+        async with self._config_lock:
+            self._configuration_owner = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._configuration_owner = None
+
+    def reconfigure(
+        self, keys: list[str], models: list[str], labels: dict[str, str], *,
+        action: str = "", model: str | None = None,
+        account_index: int | None = None,
+    ) -> None:
+        """Install one persisted config, retaining stable in-flight leaves."""
+        if action in {"delete_key", "clear_keys"}:
+            # delete_key shifts every later account-N alias, not just the row
+            # removed from the UI. clear_keys affects the complete pool.
+            affected = (
+                None if action == "clear_keys" or account_index is None
+                else set(range(account_index, len(self.keys)))
+            )
+            self._require_key_mutation_idle(
+                affected, allow_busy_monitor=True,
+            )
+        elif action == "delete_model" and model is not None:
+            self._require_model_mutation_idle(model, allow_busy_monitor=True)
+        self.generation += 1
+        self.keys = list(keys)
+        self.models = list(models)
+        self.labels = dict(labels)
+        self.accounts = account_labels(len(self.keys))
+        if action in {"delete_key", "clear_keys", "delete_model"}:
+            if action == "delete_model" and model is not None:
+                self._affinity = {
+                    key: entry for key, entry in self._affinity.items()
+                    if not key.startswith(f"{model}|")
+                }
+            else:
+                self._affinity.clear()
+            self._selection_cursor.clear()
+            self._probe_selection_cursor.clear()
+        if action in {"delete_key", "clear_keys"}:
+            for tasks in self._probe_tasks.values():
+                for task in tasks:
+                    task.cancel()
+            if action == "clear_keys":
+                self._leaves.clear()
+                self._recovery_inflight.clear()
+            elif account_index is not None:
+                # Earlier aliases are stable and may still be active. Later
+                # aliases shift left, so retain their cooldown/accounting under
+                # the new index instead of silently making limited keys eligible.
+                def remap_index(index: int) -> int | None:
+                    if index == account_index:
+                        return None
+                    return index - 1 if index > account_index else index
+
+                def remap_items(mapping: dict) -> dict:
+                    return {
+                        (model, new_index): value
+                        for (model, index), value in mapping.items()
+                        if (new_index := remap_index(index)) is not None
+                    }
+
+                self._leaves = remap_items(self._leaves)
+                # Every ordinary monitor was canceled above and its cleanup
+                # still owns the pre-remap key. Drop both registries rather than
+                # moving an entry its finalizer could never find/decrement.
+                # Account tests are rejected by the busy check and never enter
+                # this remapping path.
+                self._probe_inflight.clear()
+                self._probe_tasks.clear()
+                self._account_test_inflight = remap_items(
+                    self._account_test_inflight,
+                )
+                self._recovery_inflight = {
+                    (model, new_index)
+                    for model, index in self._recovery_inflight
+                    if (new_index := remap_index(index)) is not None
+                }
+        elif action == "delete_model" and model is not None:
+            self._leaves = {
+                key: leaf for key, leaf in self._leaves.items() if key[0] != model
+            }
+            for key, tasks in self._probe_tasks.items():
+                if key[0] == model:
+                    for task in tasks:
+                        task.cancel()
+            self._probe_inflight = {
+                key: count for key, count in self._probe_inflight.items()
+                if key[0] != model
+            }
+            self._account_test_inflight = {
+                key: count for key, count in self._account_test_inflight.items()
+                if key[0] != model
+            }
+            self._recovery_inflight = {
+                key for key in self._recovery_inflight if key[0] != model
+            }
+        elif action == "add_key":
+            self._selection_cursor.clear()
+            self._probe_selection_cursor.clear()
+        self._save_state()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -237,7 +430,7 @@ class NimKeyPool:
                 label = entry.get("account")
                 state = entry.get("state")
                 if (
-                    model not in NIM_MODELS
+                    model not in self.models
                     or label not in self.accounts
                     or not isinstance(state, str)
                     or state not in {"cooling", "persistent"}
@@ -283,12 +476,14 @@ class NimKeyPool:
         if self._state_file is None:
             return
         entries = []
-        for (model, index), leaf in self._leaves.items():
+        for (model, index), leaf in list(self._leaves.items()):
+            if model not in self.models or index >= len(self.keys):
+                continue
             if leaf.rate_limit_state == "available":
                 continue
             entries.append({
                 "model": model,
-                "account": self.accounts[index],
+                "account": f"account-{index + 1}",
                 "state": leaf.rate_limit_state,
                 "rate_limited_since_ts": leaf.rate_limited_since_ts,
                 "consecutive_rate_limits": leaf.consecutive_rate_limits,
@@ -318,7 +513,7 @@ class NimKeyPool:
         caller can fall through to Playground routing.
         """
         base, sep, pin = model.partition("@")
-        if base not in NIM_MODELS:
+        if base not in self.models:
             return None
         if not self.keys:
             raise OpenAIError(
@@ -344,15 +539,27 @@ class NimKeyPool:
         return self._leaves.setdefault((model, index), _Leaf())
 
     def _load(self, model: str, index: int, *, monitor_probe: bool) -> int:
-        load = self._leaf(model, index).inflight
         if monitor_probe:
-            load += self._probe_inflight.get((model, index), 0)
-        return load
+            # Health selection is read-only: merely observing an idle pair must
+            # not create state that later blocks key deletion or model removal.
+            leaf = self._leaves.get((model, index))
+            return (
+                (leaf.inflight if leaf is not None else 0)
+                + self._probe_inflight.get((model, index), 0)
+            )
+        return self._leaf(model, index).inflight
 
     def _available(self, model: str, index: int) -> bool:
-        return self._leaf(model, index).rate_limit_state == "available"
+        leaf = self._leaves.get((model, index))
+        return leaf is None or leaf.rate_limit_state == "available"
 
     def _pool_exhausted(self, model: str) -> OpenAIError:
+        if not self.keys:
+            return OpenAIError(
+                f"The model `{model}` does not exist.",
+                status_code=404, error_type="invalid_request_error",
+                code="model_not_found",
+            )
         next_probe = min(
             (
                 leaf.next_recovery_probe_ts
@@ -428,53 +635,108 @@ class NimKeyPool:
         session: str,
         timeout: float,
         max_tokens: int,
+        pinned: int | None = None,
+        account_test: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         """Measure through automatic selection without affecting routing."""
         from .probe import measure_stream
 
-        if not self.keys:
-            result = empty_measurement()
-            result["error"] = "no NIM API accounts configured"
-            return "–", result
         probe_key: tuple[str, int] | None = None
-        try:
+        current_task = asyncio.current_task()
+        # Selection, credential capture and operation registration are one
+        # configuration transaction. A probe waiting on this lock cannot slip
+        # past a delete/clear and then index a removed account or model.
+        async with self._configuration_transaction():
+            if (
+                not self.keys or model not in self.models
+                or pinned is not None and not 0 <= pinned < len(self.keys)
+            ):
+                result = empty_measurement()
+                result["error"] = "NIM API account or model is not configured"
+                return "–", result
             try:
-                index = await self._auto_select(model, session, count=False)
+                index = (
+                    await self._auto_select(model, session, count=False)
+                    if pinned is None else pinned
+                )
             except OpenAIError as exc:
                 result = empty_measurement()
                 result["http_status"] = exc.status_code
                 result["error"] = exc.message
                 return "–", result
             probe_key = (model, index)
+            generation = self.generation
+            account = self.accounts[index]
+            key = self.keys[index]
+            leaf = self._leaf(model, index)
             self._probe_inflight[probe_key] = (
                 self._probe_inflight.get(probe_key, 0) + 1
             )
+            if current_task is not None:
+                self._probe_tasks.setdefault(probe_key, set()).add(current_task)
+            if account_test:
+                self._account_test_inflight[probe_key] = (
+                    self._account_test_inflight.get(probe_key, 0) + 1
+                )
+        try:
             payload = dict(body)
-            payload["model"] = NIM_UPSTREAM_MODELS[model]
+            payload["model"] = model.removeprefix("nim/")
             payload["stream"] = True
             payload["max_tokens"] = max_tokens
-            request_epoch = self._leaf(model, index).rate_limit_epoch
-            request_success_generation = self._leaf(model, index).success_generation
+            # Credential tests classify 401/403/429 without retaining upstream
+            # response bodies, which may contain sensitive request material.
+            if account_test and max_tokens == 1:
+                payload["_nim_skip_error_body"] = True
+            request_epoch = leaf.rate_limit_epoch
+            request_success_generation = leaf.success_generation
+            if generation != self.generation:
+                return account, {
+                    **empty_measurement(), "account": account,
+                    "error": "NIM configuration changed before probe dispatch",
+                }
             result = await measure_stream(
                 self._get_client(),
                 url=NIM_UPSTREAM,
                 payload=payload,
-                headers={"authorization": f"Bearer {self.keys[index]}"},
+                headers={"authorization": f"Bearer {key}"},
                 timeout=timeout,
             )
-            if result.get("http_status") == 429:
-                self._record_rate_limit(
-                    model, index,
-                    expected_success_generation=request_success_generation,
-                )
-            elif result.get("ok") and result.get("http_status") == 200:
-                self._record_success(model, index, expected_epoch=request_epoch)
-            return self.accounts[index], result
+            if not account_test:
+                if result.get("http_status") == 429:
+                    self._record_rate_limit(
+                        model, index, leaf=leaf, generation=generation,
+                        expected_success_generation=request_success_generation,
+                    )
+                elif result.get("ok") and result.get("http_status") == 200:
+                    self._record_success(
+                        model, index, leaf=leaf, generation=generation,
+                        expected_epoch=request_epoch,
+                    )
+            result["account"] = account
+            return account, result
         finally:
             if probe_key is not None:
-                self._probe_inflight[probe_key] = max(
-                    0, self._probe_inflight.get(probe_key, 0) - 1
+                remaining = max(
+                    0, self._probe_inflight.get(probe_key, 0) - 1,
                 )
+                if remaining:
+                    self._probe_inflight[probe_key] = remaining
+                else:
+                    self._probe_inflight.pop(probe_key, None)
+                if current_task is not None:
+                    tasks = self._probe_tasks.get(probe_key)
+                    if tasks is not None:
+                        tasks.discard(current_task)
+                        if not tasks:
+                            self._probe_tasks.pop(probe_key, None)
+                if account_test:
+                    remaining = max(
+                        0, self._account_test_inflight.get(probe_key, 0) - 1,
+                    )
+                    if remaining:
+                        self._account_test_inflight[probe_key] = remaining
+                    else:
+                        self._account_test_inflight.pop(probe_key, None)
 
     def due_recovery_models(self) -> set[str]:
         now = time.time()
@@ -523,9 +785,15 @@ class NimKeyPool:
         ):
             return False
         self._recovery_inflight.add(key)
+        await self.configuration_barrier()
+        generation = self.generation
+        if not self._is_current(generation, leaf, model, index):
+            self._recovery_inflight.discard(key)
+            return False
+        api_key = self.keys[index]
         try:
             payload = {
-                "model": NIM_UPSTREAM_MODELS[model],
+                "model": model.removeprefix("nim/"),
                 "messages": [{"role": "user", "content": "Reply OK."}],
                 "stream": True,
                 "max_tokens": 1,
@@ -536,21 +804,24 @@ class NimKeyPool:
                 self._get_client(),
                 url=NIM_UPSTREAM,
                 payload=payload,
-                headers={"authorization": f"Bearer {self.keys[index]}"},
+                headers={"authorization": f"Bearer {api_key}"},
                 timeout=self.recovery_timeout(model),
             )
+            if not self._is_current(generation, leaf, model, index):
+                return False
             checked_at = time.time()
             leaf.last_recovery_probe_ts = checked_at
             status = result.get("http_status")
             if result.get("ok") and status == 200:
                 leaf.last_recovery_probe_status = "200"
                 return self._record_success(
-                    model, index, expected_epoch=request_epoch,
+                    model, index, leaf=leaf, generation=generation,
+                    expected_epoch=request_epoch,
                 )
             if status == 429:
                 leaf.last_recovery_probe_status = "429"
                 self._record_rate_limit(
-                    model, index,
+                    model, index, leaf=leaf, generation=generation,
                     expected_success_generation=request_success_generation,
                 )
             else:
@@ -566,6 +837,8 @@ class NimKeyPool:
                     leaf.rate_limited_since_ts or checked_at, checked_at,
                 )
         except Exception:
+            if not self._is_current(generation, leaf, model, index):
+                return False
             checked_at = time.time()
             leaf.last_recovery_probe_ts = checked_at
             leaf.last_recovery_probe_status = "transport_error"
@@ -579,7 +852,8 @@ class NimKeyPool:
             )
         finally:
             self._recovery_inflight.discard(key)
-            self._save_state()
+            if self._is_current(generation, leaf, model, index):
+                self._save_state()
         return False
 
     def _session(self, body: dict[str, Any]) -> str:
@@ -590,18 +864,20 @@ class NimKeyPool:
 
     # -- accounting ------------------------------------------------------
 
-    def _release(self, model: str, index: int) -> None:
-        leaf = self._leaf(model, index)
+    def _release(self, model: str, index: int, leaf: _Leaf | None = None) -> None:
+        leaf = leaf or self._leaf(model, index)
         leaf.inflight = max(0, leaf.inflight - 1)
 
-    def _record_usage(self, model: str, index: int, usage: Any) -> None:
+    def _record_usage(
+        self, model: str, index: int, usage: Any, leaf: _Leaf | None = None,
+    ) -> None:
         if not isinstance(usage, dict):
             return
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)
         details = usage.get("prompt_tokens_details") or {}
         cached = int(details.get("cached_tokens") or 0)
-        leaf = self._leaf(model, index)
+        leaf = leaf or self._leaf(model, index)
         leaf.prompt += prompt
         leaf.completion += completion
         leaf.cached += cached
@@ -609,22 +885,24 @@ class NimKeyPool:
     def _commit_usage(
         self, model: str, index: int, usage: Any, *, started: float,
         first_token_s: float | None, stream: bool, status: str,
+        leaf: _Leaf | None = None, account: str | None = None,
     ) -> None:
         if not isinstance(usage, dict):
             return
-        self._record_usage(model, index, usage)
+        self._record_usage(model, index, usage, leaf=leaf)
         if self.usage_events is not None:
             self.usage_events.record(
-                provider="nim", model=model, account=self.accounts[index],
+                provider="nim", model=model,
+                account=account or self.accounts[index],
                 started=started, first_token_s=first_token_s, stream=stream,
                 status=status, usage=usage,
             )
 
     def _record_end(
         self, model: str, index: int, *, ok: bool, error: str | None,
-        ttft_s: float | None = None,
+        ttft_s: float | None = None, leaf: _Leaf | None = None,
     ) -> None:
-        leaf = self._leaf(model, index)
+        leaf = leaf or self._leaf(model, index)
         if ok and ttft_s is not None:
             leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
             leaf.ttft_samples += 1
@@ -665,11 +943,14 @@ class NimKeyPool:
 
     def _record_rate_limit(
         self, model: str, index: int, *,
+        leaf: _Leaf | None = None, generation: int | None = None,
         expected_success_generation: int | None = None,
     ) -> None:
-        leaf = self._leaf(model, index)
+        leaf = leaf or self._leaf(model, index)
         if (
-            expected_success_generation is not None
+            generation is not None
+            and not self._is_current(generation, leaf, model, index)
+            or expected_success_generation is not None
             and leaf.success_generation != expected_success_generation
         ):
             return
@@ -692,8 +973,13 @@ class NimKeyPool:
 
     def _record_success(
         self, model: str, index: int, *, expected_epoch: int | None = None,
+        leaf: _Leaf | None = None, generation: int | None = None,
     ) -> bool:
-        leaf = self._leaf(model, index)
+        leaf = leaf or self._leaf(model, index)
+        if generation is not None and not self._is_current(
+            generation, leaf, model, index
+        ):
+            return False
         if expected_epoch is not None and leaf.rate_limit_epoch != expected_epoch:
             return False
         was_limited = leaf.rate_limit_state != "available"
@@ -738,19 +1024,35 @@ class NimKeyPool:
         """
         if started is None:
             started = time.perf_counter()
-        if pinned is None:
-            index = await self._auto_select(base, self._session(body))
-        else:
-            index = pinned
-        leaf = self._leaf(base, index)
-        request_epoch = leaf.rate_limit_epoch
-        request_success_generation = leaf.success_generation
-        leaf.inflight += 1
-        leaf.requests += 1
+        # Keep account selection and in-flight registration in the same
+        # configuration transaction as delete/clear. A request that was only
+        # waiting for this lock must re-resolve against the new configuration.
+        async with self._configuration_transaction():
+            if (
+                base not in self.models or not self.keys
+                or pinned is not None and not 0 <= pinned < len(self.keys)
+            ):
+                raise OpenAIError(
+                    f"The model `{body.get('model') or base}` does not exist.",
+                    status_code=404, error_type="invalid_request_error",
+                    code="model_not_found",
+                )
+            if pinned is None:
+                index = await self._auto_select(base, self._session(body))
+            else:
+                index = pinned
+            leaf = self._leaf(base, index)
+            generation = self.generation
+            account = self.accounts[index]
+            request_epoch = leaf.rate_limit_epoch
+            request_success_generation = leaf.success_generation
+            leaf.inflight += 1
+            leaf.requests += 1
+            api_key = self.keys[index]
         public_model = str(body.get("model") or base)
         payload = dict(body)
-        payload["model"] = NIM_UPSTREAM_MODELS[base]
-        headers = {"authorization": f"Bearer {self.keys[index]}"}
+        payload["model"] = base.removeprefix("nim/")
+        headers = {"authorization": f"Bearer {api_key}"}
         client = self._get_client()
         aggregate = not payload.get("stream")
         if aggregate:
@@ -765,7 +1067,7 @@ class NimKeyPool:
                 )
                 upstream = await cm.__aenter__()
             except BaseException as exc:
-                self._release(base, index)
+                self._release(base, index, leaf)
                 if isinstance(exc, httpx.TimeoutException):
                     error = upstream_timeout_error(
                         exc,
@@ -773,15 +1075,15 @@ class NimKeyPool:
                         connect_timeout=self.cfg.connect_timeout,
                         stage="waiting for response headers",
                     )
-                    self._record_end(base, index, ok=False, error=str(error))
+                    self._record_end(base, index, ok=False, error=str(error), leaf=leaf)
                     raise error from exc
                 self._record_end(
-                    base, index, ok=False, error="upstream connect failed"
+                    base, index, ok=False, error="upstream connect failed", leaf=leaf
                 )
                 raise
             if upstream.status_code == 429:
                 self._record_rate_limit(
-                    base, index,
+                    base, index, leaf=leaf, generation=generation,
                     expected_success_generation=request_success_generation,
                 )
             if upstream.status_code >= 400:
@@ -800,7 +1102,7 @@ class NimKeyPool:
                 except Exception as exc:
                     if status == 429:
                         self._record_end(
-                            base, index, ok=False, error="upstream HTTP 429",
+                            base, index, ok=False, error="upstream HTTP 429", leaf=leaf,
                         )
                         return JSONResponse(
                             {
@@ -820,19 +1122,19 @@ class NimKeyPool:
                             connect_timeout=self.cfg.connect_timeout,
                             stage="reading error response",
                         )
-                        self._record_end(base, index, ok=False, error=str(error))
+                        self._record_end(base, index, ok=False, error=str(error), leaf=leaf)
                         return JSONResponse(
                             error.to_dict(), status_code=504, headers=error_headers,
                         )
                     raise
                 finally:
                     await cm.__aexit__(None, None, None)
-                    self._release(base, index)
+                    self._release(base, index, leaf)
                 self._record_end(
                     base,
                     index,
                     ok=False,
-                    error=upstream_error_text(result, status),
+                    error=upstream_error_text(result, status), leaf=leaf,
                 )
                 return JSONResponse(
                     self._restore_model(result, public_model),
@@ -852,10 +1154,13 @@ class NimKeyPool:
                     self._commit_usage(
                         base, index, collector.usage, started=started,
                         first_token_s=collector.first_token_s, stream=False,
-                        status="ok",
+                        status="ok", leaf=leaf, account=account,
                     )
-                    self._record_success(base, index, expected_epoch=request_epoch)
-                    self._record_end(base, index, ok=True, error=None)
+                    self._record_success(
+                        base, index, leaf=leaf, generation=generation,
+                        expected_epoch=request_epoch,
+                    )
+                    self._record_end(base, index, ok=True, error=None, leaf=leaf)
                     event_status = "ok"
                     return response
                 except Exception as exc:
@@ -867,21 +1172,21 @@ class NimKeyPool:
                             connect_timeout=self.cfg.connect_timeout,
                             stage="non-streaming response",
                         )
-                        self._record_end(base, index, ok=False, error=str(error))
+                        self._record_end(base, index, ok=False, error=str(error), leaf=leaf)
                         raise error from exc
                     error_text = str(exc) if isinstance(exc, OpenAIError) else (
                         f"{type(exc).__name__}: {exc}"[:300]
                     )
-                    self._record_end(base, index, ok=False, error=error_text)
+                    self._record_end(base, index, ok=False, error=error_text, leaf=leaf)
                     raise
                 finally:
                     await cm.__aexit__(None, None, None)
-                    self._release(base, index)
+                    self._release(base, index, leaf)
                     if not usage_attempted:
                         self._commit_usage(
                             base, index, collector.usage, started=started,
                             first_token_s=collector.first_token_s, stream=False,
-                            status=event_status,
+                            status=event_status, leaf=leaf, account=account,
                         )
 
             async def stream():
@@ -936,18 +1241,21 @@ class NimKeyPool:
                     raise
                 finally:
                     await cm.__aexit__(None, None, None)
-                    self._release(base, index)
+                    self._release(base, index, leaf)
                     self._commit_usage(
                         base, index, final_usage, started=started,
                         first_token_s=first_token_s, stream=True,
-                        status=event_status,
+                        status=event_status, leaf=leaf, account=account,
                     )
                     if saw_done and event_status == "ok" and stream_error is None:
-                        self._record_success(base, index, expected_epoch=request_epoch)
+                        self._record_success(
+                        base, index, leaf=leaf, generation=generation,
+                        expected_epoch=request_epoch,
+                    )
                     # Preserve the pool's existing stream error accounting;
                     # event status above distinguishes cancellation/errors.
                     self._record_end(
-                        base, index, ok=True, error=None,
+                        base, index, ok=True, error=None, leaf=leaf,
                         ttft_s=first_token_s if completed else None,
                     )
 
@@ -1014,7 +1322,7 @@ class NimKeyPool:
         """Metrics for the dashboard. Never includes key material."""
         models_state: dict[str, Any] = {}
         routes = sticky = 0
-        for model in NIM_MODELS:
+        for model in self.models:
             accounts_state = {
                 label: self._leaf_state(model, index)
                 for index, label in enumerate(self.accounts)
@@ -1036,7 +1344,7 @@ class NimKeyPool:
         return {
             "configured": bool(self.keys),
             "accounts": len(self.keys),
-            "models": list(NIM_MODELS),
+            "models": list(self.models),
             "routes_total": routes,
             "sticky_routes": sticky,
             "models_state": models_state,
@@ -1053,7 +1361,7 @@ class NimKeyPool:
         return {
             "configured": bool(self.keys),
             "accounts": len(self.keys),
-            "models": list(NIM_MODELS),
+            "models": list(self.models),
             "last_error": newest[1] if newest else None,
             "last_error_age_s": (
                 round(time.time() - newest[0], 1) if newest else None
@@ -1065,7 +1373,7 @@ class NimKeyPool:
         if not self.keys:
             return []
         entries: list[dict[str, Any]] = []
-        for model in NIM_MODELS:
+        for model in self.models:
             entries.append(
                 {
                     "id": model,

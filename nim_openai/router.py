@@ -25,6 +25,11 @@ from .errors import OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
+from .nim_provider_settings import (
+    NimProviderSettings,
+    fetch_catalog as fetch_nim_catalog,
+    normalize_model_id as normalize_nim_model_id,
+)
 from .opencode_go import OpenCodeGoBackend
 from .opencode_go_settings import (
     OpenCodeGoSettings,
@@ -194,11 +199,19 @@ class RouterBackend:
                         exc,
                     )
         keys_file = cfg.router_api_keys_file or os.path.join(os.getcwd(), ".env")
+        self.nim_settings = NimProviderSettings(
+            getattr(cfg, "nim_provider_settings_file", ""),
+            seed_keys=load_api_keys(keys_file),
+        )
+        self._nim_settings_lock = asyncio.Lock()
+        self._nim_probe_generation = 0
         self.nim_pool = NimKeyPool(
-            cfg, load_api_keys(keys_file), self.usage_events
+            cfg, self.nim_settings.keys, self.usage_events,
+            models=self.nim_settings.models, labels=self.nim_settings.labels,
         )
         if self.nim_pool.keys:
-            log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), keys_file)
+            source = self.nim_settings.path if self.nim_settings.managed else keys_file
+            log.info("NIM API pool: %d accounts from %s", len(self.nim_pool.keys), source)
         self.opencode_go_settings = OpenCodeGoSettings(
             cfg.opencode_go_settings_file
         )
@@ -209,6 +222,249 @@ class RouterBackend:
         )
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
+
+    def nim_settings_snapshot(self) -> dict[str, Any]:
+        return self.nim_settings.snapshot()
+
+    def _clear_nim_probes(self, model: str | None = None) -> None:
+        models = {
+            candidate for candidate in (
+                *self._probes, *self._probe_history,
+                *self._probe_attempts, *self._probe_dispatch,
+            ) if candidate.startswith("nim/")
+        }
+        if model is not None:
+            models.intersection_update({model})
+        for candidate in models:
+            self._probes.pop(candidate, None)
+            self._probe_history.pop(candidate, None)
+            self._probe_dispatch.pop(candidate, None)
+            task = self._probe_attempts.pop(candidate, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def _apply_nim_reconfigure(
+        self, action: str, model: str | None = None,
+        account_index: int | None = None,
+    ) -> None:
+        self.nim_pool.reconfigure(
+            self.nim_settings.keys, self.nim_settings.models,
+            self.nim_settings.labels, action=action, model=model,
+            account_index=account_index,
+        )
+        self._nim_probe_generation += 1
+        if action == "delete_model" and model is not None:
+            self._clear_nim_probes(model)
+        else:
+            self._clear_nim_probes()
+
+    async def update_nim_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist first, then activate; old operations cannot affect a new generation."""
+        action = payload.get("action")
+        async with self._nim_settings_lock:
+            async with self.nim_pool._configuration_transaction():
+                before = self.nim_settings.state_snapshot()
+                previous_generation = self.nim_pool.generation
+                previous_probe_generation = self._nim_probe_generation
+                model = None
+                account_index = None
+                if action == "delete_key":
+                    label = payload.get("label")
+                    if isinstance(label, str) and label in self.nim_pool.accounts:
+                        account_index = self.nim_pool.accounts.index(label)
+                if action == "delete_model":
+                    model = normalize_nim_model_id(
+                        payload.get("model", payload.get("id"))
+                    )
+                try:
+                    if action == "sync_models":
+                        async with asyncio.timeout(15):
+                            entries = await fetch_nim_catalog(
+                                self.nim_pool._get_client(), timeout=15,
+                            )
+                        unlisted = self.nim_settings.sync_catalog(entries)
+                    else:
+                        self.nim_settings.update(payload)
+                    try:
+                        self._apply_nim_reconfigure(
+                            str(action), model, account_index,
+                        )
+                    except BaseException:
+                        self.nim_settings.restore(before)
+                        self.nim_settings.save()
+                        self._apply_nim_reconfigure("restore")
+                        raise
+                    snapshot = self.nim_settings_snapshot()
+                    if action == "sync_models":
+                        snapshot["sync"] = {
+                            "catalog_count": len(self.nim_settings.catalog),
+                            "unlisted_models": unlisted,
+                        }
+                    return snapshot
+                except BaseException:
+                    self.nim_settings.restore(before)
+                    if self.nim_pool.generation != previous_generation:
+                        self.nim_settings.save()
+                        self.nim_pool.reconfigure(
+                            self.nim_settings.keys, self.nim_settings.models,
+                            self.nim_settings.labels, action="restore",
+                        )
+                    self._nim_probe_generation = previous_probe_generation
+                    raise
+
+    async def test_nim_key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate with one isolated chat request, never with public metadata."""
+        from .nim_pool import account_labels
+
+        async with self._nim_settings_lock:
+            label = payload.get("label")
+            if not isinstance(label, str) or label not in account_labels(
+                len(self.nim_settings.keys)
+            ):
+                raise OpenAIError(
+                    "unknown account label", status_code=404, code="account_not_found",
+                )
+            if not self.nim_settings.models:
+                raise OpenAIError(
+                    "add a NIM model before testing a key",
+                    status_code=409, code="model_required",
+                )
+            index = account_labels(len(self.nim_settings.keys)).index(label)
+            model = self.nim_settings.models[0]
+        started = time.perf_counter()
+        try:
+            _, result = await self.nim_pool.probe_model(
+                model, {
+                    "model": f"{model}@{label}",
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                }, session=f"ses_nim_key_test_{uuid.uuid4().hex}",
+                timeout=30, max_tokens=1, pinned=index, account_test=True,
+            )
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise OpenAIError(
+                "NIM API Key test timed out after 30 seconds",
+                status_code=504, error_type="upstream_error",
+                code="key_test_timeout",
+            ) from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise OpenAIError(
+                "cannot reach the NIM chat endpoint",
+                status_code=502, error_type="upstream_error",
+                code="key_test_unreachable",
+            ) from exc
+        status = result.get("http_status")
+        if status in (401, 403):
+            raise OpenAIError(
+                "NIM API Key was rejected (HTTP 401/403)",
+                status_code=status, error_type="authentication_error",
+                code="key_test_unauthorized",
+            )
+        if status == 429:
+            raise OpenAIError(
+                "NIM API Key was accepted, but the test was rate limited",
+                status_code=429, error_type="rate_limit_error",
+                code="key_test_rate_limited", credential_valid=True,
+            )
+        if status is None:
+            error = str(result.get("error") or "").lower()
+            timed_out = "timeout" in error or "timed out" in error
+            raise OpenAIError(
+                "NIM API Key test timed out after 30 seconds" if timed_out
+                else "cannot reach the NIM chat endpoint",
+                status_code=504 if timed_out else 502,
+                error_type="upstream_error",
+                code="key_test_timeout" if timed_out else "key_test_unreachable",
+            )
+        if not result.get("ok") or status != 200:
+            if status == 404:
+                raise OpenAIError(
+                    "credential validation is inconclusive because the selected "
+                    "NIM model is unavailable; test another added model",
+                    status_code=502, error_type="upstream_error",
+                    code="key_test_inconclusive",
+                )
+            raise OpenAIError(
+                f"NIM API Key test returned HTTP {status}",
+                status_code=502, error_type="upstream_error",
+                code="key_test_failed",
+            )
+        # Catalog metadata is informational only and cannot make the test pass.
+        try:
+            entries = await fetch_nim_catalog(
+                self.nim_pool._get_client(), timeout=15,
+            )
+            model_count = len(entries)
+        except OpenAIError:
+            model_count = None
+        return {
+            "ok": True, "label": label, "model": model,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+            "model_count": model_count,
+        }
+
+    async def test_nim_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        async with self._nim_settings_lock:
+            model = normalize_nim_model_id(
+                str(payload.get("model") or "").partition("@")[0]
+            )
+            if model not in self.nim_settings.models:
+                raise OpenAIError(
+                    "model is not added to NIM", status_code=404, code="model_not_found",
+                )
+            if not self.nim_settings.keys:
+                raise OpenAIError(
+                    "add a NIM API Key before testing a model",
+                    status_code=409, code="api_key_required",
+                )
+            account = payload.get("account")
+            if account is not None:
+                body_model = f"{model}@{account}"
+            else:
+                body_model = model
+            _, pinned = self.nim_pool.resolve(body_model) or (None, None)
+        started = time.perf_counter()
+        try:
+            _, result = await self.nim_pool.probe_model(
+                model, {
+                    "model": body_model,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "stream_options": {"include_usage": True},
+                }, session=f"ses_nim_test_{uuid.uuid4().hex}",
+                timeout=self.cfg.nim_probe_timeout_s, max_tokens=32,
+                pinned=pinned, account_test=True,
+            )
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise OpenAIError(
+                "NIM model connectivity test timed out",
+                status_code=504, error_type="upstream_error",
+                code="model_test_timeout",
+            ) from exc
+        if not result.get("ok"):
+            error = "NIM model connectivity test timed out" if (
+                result.get("http_status") is None
+                and "timeout" in str(result.get("error") or "").lower()
+            ) else "NIM model connectivity test failed"
+            raise OpenAIError(
+                error,
+                status_code=504 if "timed out" in error else 502,
+                error_type="upstream_error", code=(
+                    "model_test_timeout" if "timed out" in error
+                    else "model_test_failed"
+                ),
+            )
+        return {
+            "ok": True, "model": model,
+            "account": str(result.get("account") or "–"),
+            "latency_ms": round(
+                float(result.get("elapsed_ms") or (time.perf_counter() - started) * 1000), 1,
+            ),
+            "ttft_ms": result.get("ttft_ms"),
+            "usage": result.get("usage") or (
+                {"completion_tokens": result["completion_tokens"]}
+                if result.get("completion_tokens") is not None else {}
+            ),
+            "completion_tokens": result.get("completion_tokens"),
+        }
 
     def opencode_go_settings_snapshot(self) -> dict[str, Any]:
         return self.opencode_go_settings.snapshot()
@@ -968,6 +1224,7 @@ class RouterBackend:
 
     async def _probe_model_once(self, provider: str, model: str) -> None:
         go_generation = self._go_probe_generation
+        nim_generation = self._nim_probe_generation
         nonce = uuid.uuid4().hex
         body = {
             "model": model,
@@ -1045,8 +1302,15 @@ class RouterBackend:
                     model, target, state["error"],
                 )
         except asyncio.CancelledError:
+            # Reconfiguration explicitly discards this attempt. Do not turn a
+            # late cancellation into fresh health, even for unusual upstreams
+            # that delay or suppress cancellation during stream cleanup.
+            if provider == "nim" and nim_generation != self._nim_probe_generation:
+                return
             raise
         except TimeoutError:
+            if provider == "nim" and nim_generation != self._nim_probe_generation:
+                return
             state = self._empty_probe_state(provider, model, status="unhealthy")
             state.update({
                 "target": target,
@@ -1058,6 +1322,8 @@ class RouterBackend:
             })
             log.warning("model probe failed model=%s: %s", model, state["error"])
         except Exception as exc:  # noqa: BLE001 - expose probe failures
+            if provider == "nim" and nim_generation != self._nim_probe_generation:
+                return
             state = self._empty_probe_state(provider, model, status="unhealthy")
             state.update({
                 "target": target,
@@ -1078,6 +1344,12 @@ class RouterBackend:
                 or model not in self.opencode_go.public_models
                 or not self.opencode_go.configured
             )
+        ):
+            return
+        if provider == "nim" and (
+            nim_generation != self._nim_probe_generation
+            or model not in self.nim_pool.models
+            or not self.nim_pool.keys
         ):
             return
         self._probes[model] = state

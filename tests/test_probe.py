@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from nim_openai import probe
@@ -179,6 +180,38 @@ async def test_stream_probe_reports_transport_error(monkeypatch) -> None:
     )
     assert result["ok"] is False
     assert "probe timed out" in result["error"]
+    assert result["tps"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "credential", "secret"),
+    [
+        ("Authorization", "Bearer synthetic-api-secret", "synthetic-api-secret"),
+        ("x-nim-monitor-probe", "synthetic-probe-credential", "synthetic-probe-credential"),
+    ],
+)
+async def test_stream_probe_redacts_credentials_from_transport_errors(
+    monkeypatch, header, credential, secret,
+) -> None:
+    fake_clock(monkeypatch, [1.0, 1.1])
+    url = f"https://{secret}@upstream.invalid/v1/chat/completions"
+
+    class BrokenClient:
+        def stream(self, *args: Any, **kwargs: Any):
+            raise httpx.ConnectError(f"connection failed for {url} using {credential}")
+
+    result = await probe.measure_stream(
+        BrokenClient(),  # type: ignore[arg-type]
+        url=url, payload={}, headers={header: credential}, timeout=250,
+    )
+    assert result["ok"] is False
+    assert secret not in result["error"]
+    assert result["error"].startswith("ConnectError: connection failed for https://")
+    assert "[redacted]" in result["error"]
+    assert "@upstream.invalid/v1/chat/completions" in result["error"]
+    assert "using [redacted]" in result["error"]
+    assert result["error"].count("[redacted]") == 2
     assert result["tps"] is None
 
 

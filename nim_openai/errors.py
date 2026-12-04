@@ -19,9 +19,11 @@ class OpenAIError(Exception):
         error_type: str | None = None,
         code: str | None = None,
         headers: dict[str, str] | None = None,
+        credential_valid: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
+        self.credential_valid = credential_valid
         if status_code is not None:
             self.status_code = status_code
         if error_type is not None:
@@ -31,13 +33,14 @@ class OpenAIError(Exception):
         self.headers = headers or {}
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "error": {
-                "message": self.message,
-                "type": self.error_type,
-                "code": self.code,
-            }
+        error = {
+            "message": self.message,
+            "type": self.error_type,
+            "code": self.code,
         }
+        if self.credential_valid is not None:
+            error["credential_valid"] = self.credential_valid
+        return {"error": error}
 
 
 class InvalidRequest(OpenAIError):

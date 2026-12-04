@@ -103,6 +103,10 @@ OPENCODE_GO_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]
     / "reports" / "router" / "opencode-go-settings.html"
 )
+NIM_SETTINGS_PAGE = (
+    Path(__file__).resolve().parents[1]
+    / "reports" / "router" / "nim-settings.html"
+)
 CONTEXT7_CACHE_PAGE = (
     Path(__file__).resolve().parents[1]
     / "context7_mcp" / "dashboard.html"
@@ -1861,6 +1865,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
 
     nim_models: list[dict] = []
     nim_scopes: list[str] = []
+    nim_labels = nim_state.get("labels") or {}
     for model in nim_state.get("models") or sorted(models_state):
         accounts_state = (models_state.get(model) or {}).get("accounts") or {}
         leaves = []
@@ -1901,7 +1906,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             })
         nim_models.append({
             "id": model,
-            "label": NIM_MODEL_LABELS.get(model, model),
+            "label": nim_labels.get(
+                model, NIM_MODEL_LABELS.get(model, model)
+            ),
             "scope": f"nim|{model}",
             "probe": model_probe(model),
             "probe_metrics": model_probe_metrics(model),
@@ -2487,6 +2494,9 @@ PAGE = """
       <span class="nav-icon" aria-hidden="true">I</span><span class="nav-label">Playground Images</span>
     </a>
     <span class="nav-section-label">Provider 设置</span>
+    <a class="nav-link" href="/nim-settings.html" title="NIM API 设置">
+      <span class="nav-icon" aria-hidden="true">N</span><span class="nav-label">NIM API</span>
+    </a>
     <a class="nav-link" href="/opencode-go-settings.html" title="OpenCode Go 设置">
       <span class="nav-icon" aria-hidden="true">Go</span><span class="nav-label">OpenCode Go</span>
     </a>
@@ -3137,6 +3147,7 @@ function providerHTML(p) {
         <span class="probe-summary">检测 TPS / TTFT · <span data-window-label>5min</span><strong data-ps="probe-tps">–</strong><span class="sub"> / </span><strong data-ps="probe-ttft">–</strong></span>
       </div>
       <div class="provider-actions">
+        ${p.id === "nim" ? `<a class="expand provider-settings-link" href="/nim-settings.html">Provider 设置</a>` : ""}
         ${p.id === "opencode-go" ? `<a class="expand provider-settings-link" href="/opencode-go-settings.html">Provider 设置</a>` : ""}
         <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
                 data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
@@ -4325,11 +4336,10 @@ def control_action(payload: dict) -> tuple[int, dict]:
         return exc.code, body
 
 
-def opencode_go_settings_action(
-    payload: dict | None,
-    path: str = "/control/opencode-go/settings",
+def _router_settings_action(
+    payload: dict | None, path: str, timeout: float,
 ) -> tuple[int, dict]:
-    """Forward Go settings and tests to the loopback router only."""
+    """Forward one fixed control path without forwarding browser credentials."""
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         f"{ROUTER_BASE}{path}",
@@ -4338,8 +4348,7 @@ def opencode_go_settings_action(
         method="GET" if data is None else "POST",
     )
     try:
-        # Model catalog sync may use the router's 20s upstream timeout.
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -4355,6 +4364,42 @@ def opencode_go_settings_action(
                 "code": "settings_unavailable",
             },
         }
+
+
+def opencode_go_settings_action(
+    payload: dict | None,
+    path: str = "/control/opencode-go/settings",
+) -> tuple[int, dict]:
+    """Forward Go settings and tests to the loopback router only."""
+    # Model catalog sync may use the router's 20s upstream timeout.
+    return _router_settings_action(payload, path, 30)
+
+
+NIM_SETTINGS_ROUTES = {
+    "/api/nim/settings": ("/control/nim/settings", 45),
+    "/api/nim/test": ("/control/nim/test", 300),
+    "/api/nim/test-key": ("/control/nim/test-key", 45),
+}
+NIM_UPSTREAM_TO_PUBLIC = {
+    upstream: public for public, (upstream, _) in NIM_SETTINGS_ROUTES.items()
+}
+PROTECTED_POST_ROUTES = {
+    "/api/opencode-go/settings",
+    "/api/opencode-go/test",
+    *NIM_SETTINGS_ROUTES,
+}
+
+
+def nim_settings_action(
+    payload: dict | None,
+    path: str = "/control/nim/settings",
+) -> tuple[int, dict]:
+    """Forward NIM controls with a timeout specific to the selected route."""
+    public_path = NIM_UPSTREAM_TO_PUBLIC.get(path)
+    if public_path is None:
+        return 404, {"error": {"message": "unknown NIM control endpoint"}}
+    _, timeout = NIM_SETTINGS_ROUTES[public_path]
+    return _router_settings_action(payload, path, timeout)
 
 
 def images_page() -> str:
@@ -4610,6 +4655,10 @@ class Handler(BaseHTTPRequestHandler):
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
+        elif path == "/api/nim/settings":
+            status, result = nim_settings_action(None)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
         elif path == "/api/stats":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
@@ -4660,6 +4709,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = b"<h1>opencode-go-settings.html not found</h1>"
             ctype = "text/html; charset=utf-8"
+        elif path == "/nim-settings.html":
+            if NIM_SETTINGS_PAGE.is_file():
+                body = NIM_SETTINGS_PAGE.read_bytes()
+            else:
+                body = b"<h1>nim-settings.html not found</h1>"
+            ctype = "text/html; charset=utf-8"
         elif path == "/how-to-connect.html":
             doc = Path(__file__).resolve().parents[1] / "reports" / "router" / "how-to-connect.html"
             if doc.is_file():
@@ -4683,11 +4738,12 @@ class Handler(BaseHTTPRequestHandler):
             "/api/control/models",
             "/api/opencode-go/settings",
             "/api/opencode-go/test",
+            *NIM_SETTINGS_ROUTES,
             *IMAGE_POST_ROUTES,
         }:
             self.send_error(404)
             return
-        if path in IMAGE_POST_ROUTES:
+        if path in IMAGE_POST_ROUTES or path in PROTECTED_POST_ROUTES:
             rejected = _same_origin_post(self.headers)
             if rejected is not None:
                 status, result = rejected
@@ -4743,6 +4799,9 @@ class Handler(BaseHTTPRequestHandler):
                     status, result = opencode_go_settings_action(
                         payload, "/control/opencode-go/test",
                     )
+                elif path in NIM_SETTINGS_ROUTES:
+                    upstream_path, _ = NIM_SETTINGS_ROUTES[path]
+                    status, result = nim_settings_action(payload, upstream_path)
                 else:
                     status, result = control_action(payload)
                 body = json.dumps(result).encode("utf-8")
