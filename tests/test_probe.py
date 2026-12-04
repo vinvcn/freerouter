@@ -223,10 +223,14 @@ async def test_credential_probe_skips_error_body_only_when_requested(
     fake_clock(monkeypatch, [1.0, 1.1])
 
     class BodyGuardResponse(FakeResponse):
+        body_read = False
+
         async def aread(self) -> bytes:
+            type(self).body_read = True
             raise AssertionError("credential test must not read the error body")
 
         async def aiter_bytes(self):
+            type(self).body_read = True
             raise AssertionError("credential test must not stream the error body")
 
     response = BodyGuardResponse(
@@ -238,7 +242,9 @@ async def test_credential_probe_skips_error_body_only_when_requested(
         skip_error_body=True,
     )
     assert result["http_status"] == status
-    assert "synthetic-body-secret" not in (result["error"] or "")
+    assert response.body_read is False
+    assert result["error"] == "incomplete upstream stream: missing [DONE]"
+    assert "synthetic-body-secret" not in result["error"]
 
     default = await probe.measure_stream(
         FakeClient(FakeResponse(
