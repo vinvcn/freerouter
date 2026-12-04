@@ -212,6 +212,10 @@ def test_enable_and_disable_four_nodes(tmp_path, monkeypatch) -> None:
                 if call == ("wrapper-start", KIMI, node)
             )
             assert tab_index < wrapper_index
+        # The last per-node sync can precede the final all-ready sync.
+        wait_until(
+            lambda: manager.snapshot()["models"][0]["operation"] is None
+        )
         assert payloads[-1]["models"][KIMI]["state"] == "ready"
         assert all(
             value == "ready"
@@ -219,7 +223,10 @@ def test_enable_and_disable_four_nodes(tmp_path, monkeypatch) -> None:
         )
 
         manager.set_desired(KIMI, False)
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "disabled")
+        wait_until(
+            lambda: manager.snapshot()["models"][0]["phase"] == "disabled"
+            and manager.snapshot()["models"][0]["operation"] is None
+        )
         assert not runtime.wrappers
         assert not runtime.tabs
         assert not runtime.chrome_ready

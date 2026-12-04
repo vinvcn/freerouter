@@ -48,6 +48,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends systemd xvfb xauth
 
+      - name: Install mihomo for systemd verification
+        run: |
+          mkdir -p "$TMPDIR"
+          version=v1.19.34
+          archive=mihomo-linux-amd64-compatible-$version.gz
+          curl --fail --location --retry 3 --output "$TMPDIR/$archive" \
+            "https://github.com/MetaCubeX/mihomo/releases/download/$version/$archive"
+          echo '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  '"$TMPDIR/$archive" \
+            | sha256sum --check
+          gzip --decompress --stdout "$TMPDIR/$archive" \
+            | sudo tee /usr/bin/verge-mihomo >/dev/null
+          sudo chmod 0755 /usr/bin/verge-mihomo
+
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
