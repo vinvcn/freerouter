@@ -29,6 +29,8 @@ def test_cli_parser_has_no_kimi_only_route_default():
     assert args.model is None
     assert args.freeze_idle is True
     assert args.idle_freeze_after_s == 300
+    assert args.max_concurrency == 5
+    assert build_parser().parse_args(["--max-concurrency", "2"]).max_concurrency == 2
     assert build_parser().parse_args(["--no-freeze-idle"]).freeze_idle is False
 
 

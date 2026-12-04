@@ -55,7 +55,7 @@ class Config:
     nim_monitor_probe_key: str | None = os.environ.get(
         "NIM_MONITOR_PROBE_KEY"
     )
-    max_concurrency: int = 2
+    max_concurrency: int = 5
     proxy: str | None = None
     connect_timeout: float = 15.0
     read_timeout: float = 300.0

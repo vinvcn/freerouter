@@ -198,6 +198,33 @@ async def test_queue_snapshot_tracks_waiting_and_released_slot() -> None:
 
 
 @pytest.mark.asyncio
+async def test_five_concurrent_streams_queue_sixth_until_release() -> None:
+    backend = make_limited_backend(5)
+    handles = [await backend.open_stream(request()) for _ in range(5)]
+    snapshot = backend.queue_snapshot()
+    assert snapshot["max_concurrency"] == 5
+    assert snapshot["in_use"] == 5
+    assert snapshot["free"] == 0
+    assert snapshot["queued"] == 0
+
+    sixth_task = asyncio.create_task(backend.open_stream(request()))
+    await wait_for_queued(backend, 1)
+    assert not sixth_task.done()
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 5
+    assert snapshot["free"] == 0
+    assert snapshot["queued"] == 1
+
+    await handles[0].close()
+    handles.append(await asyncio.wait_for(sixth_task, timeout=1))
+    for handle in handles[1:]:
+        await handle.close()
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0
+    assert snapshot["free"] == 5
+
+
+@pytest.mark.asyncio
 async def test_cancelled_waiter_leaves_no_queue_or_slot_behind() -> None:
     backend = make_limited_backend(1)
     first = await backend.open_stream(request())

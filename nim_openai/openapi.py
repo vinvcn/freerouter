@@ -167,7 +167,7 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                 "- Token minting is serialized (~0.4–0.5 s per token), so sustained "
                 "throughput is roughly 2 requests/second regardless of "
                 "`--max-concurrency`.\n"
-                "- Default in-flight limit is 2 (`--max-concurrency`). In router "
+                "- Default in-flight limit is 5 (`--max-concurrency`). In router "
                 "mode, automatic traffic waits in the router's admission queue "
                 "until any node frees a slot, so the request is not bound to one "
                 "wrapper's semaphore (`NIM_ROUTER_QUEUE_TIMEOUT_S`, default "

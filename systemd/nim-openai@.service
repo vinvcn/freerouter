@@ -14,7 +14,7 @@ Environment=PYTHONUNBUFFERED=1
 # has After= ordering only until ph-chrome is "started" (Type=simple, i.e.
 # immediately), so a single test would race the file and fail-start.
 ExecStartPre=/bin/sh -c 'timeout 90 sh -c "until [ -s %h/.local/share/nim-openai/instances/%i/ph-chrome.ws ]; do sleep 1; done" || { echo "nim-openai@%i: ph-chrome.ws not written within 90s" >&2; exit 1; }'
-ExecStart=/bin/sh -c 'FREEZE_ARGS="--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}"; if [ "${NIM_FREEZE_IDLE:-1}" = "0" ]; then FREEZE_ARGS="--no-freeze-idle"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port "$NIM_PORT" --max-concurrency 2 --proxy "$NIM_PH_PROXY" --cdp-transport ws --cdp-ws "$(cat "$NIM_INSTANCE_DIR/ph-chrome.ws")" $FREEZE_ARGS'
+ExecStart=/bin/sh -c 'FREEZE_ARGS="--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}"; if [ "${NIM_FREEZE_IDLE:-1}" = "0" ]; then FREEZE_ARGS="--no-freeze-idle"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port "$NIM_PORT" --max-concurrency 5 --proxy "$NIM_PH_PROXY" --cdp-transport ws --cdp-ws "$(cat "$NIM_INSTANCE_DIR/ph-chrome.ws")" $FREEZE_ARGS'
 StandardOutput=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
 StandardError=append:/home/pc/.local/share/nim-openai/instances/%i/wrapper.log
 Restart=on-failure

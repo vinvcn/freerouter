@@ -583,7 +583,7 @@ class LocalRuntime(BaseRuntime):
             "--port",
             str(model.ports[node.id]),
             "--max-concurrency",
-            "2",
+            "5",
             "--proxy",
             node.proxy,
             "--cdp-transport",
