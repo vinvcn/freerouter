@@ -64,6 +64,17 @@ class FakeRunner(SystemRunner):
         if args[:3] == ["git", "-C", str(ROOT)] or (len(args) > 1 and args[0] == "git"):
             if "rev-parse" in args:
                 return completed(args, stdout=self.commit + "\n")
+            if "ls-tree" in args:
+                return completed(
+                    args,
+                    stdout=(
+                        "requirements.lock\0config/deployment.example.json\0"
+                        "reports/private.txt\0tracked.txt\0app.py\0"
+                        "reports/router/nim-settings.html\0"
+                        "reports/router/opencode-go-settings.html\0"
+                        "reports/router/how-to-connect.html\0"
+                    ),
+                )
             if "archive" in args:
                 self.archive_args = args
                 return completed(args, stdout=self.archive, stderr=b"")
@@ -76,7 +87,7 @@ class FakeRunner(SystemRunner):
                 return completed(args, returncode=1, stderr="injected render failure")
             config = DeploymentConfig.load(Path(kwargs["env"]["FREEROUTER_ROOT"]))
             destination = Path(kwargs["env"]["FREEROUTER_UNIT_DIR"])
-            for name in config.expected_units(component):
+            for name in config.managed_units(component):
                 path = destination / name
                 if not path.exists():
                     self.write_text(path, f"[Unit]\nDescription={component}:{name}\n")
@@ -164,8 +175,64 @@ def test_build_uses_commit_archive_and_excludes_secrets_and_reports(tmp_path):
         builder.build("HEAD", output_root=root, skip_venv=True)
     assert not list((root / "releases").iterdir())
     assert not any("status" in args for args, _ in runner.commands)
-    assert ":(exclude).env" in runner.archive_args
-    assert ":(exclude)reports" in runner.archive_args
+    assert "reports/private.txt" not in runner.archive_args
+    assert "reports/router/nim-settings.html" in runner.archive_args
+
+
+def test_build_preserves_only_runtime_report_pages(tmp_path):
+    files = {
+        "requirements.lock": "demo==1.0\n",
+        "reports/router/nim-settings.html": "<main>provider settings</main>\n",
+        "reports/router/opencode-go-settings.html": "<main>provider settings</main>\n",
+        "reports/router/how-to-connect.html": "<main>connection guide</main>\n",
+    }
+    runner = FakeRunner(archive_for(files))
+    fixed = datetime(2026, 12, 3, 1, 2, 3, tzinfo=timezone.utc)
+    root = tmp_path / "production"
+    result = ReleaseBuilder(ROOT, runner=runner, now=lambda: fixed).build(
+        "HEAD", output_root=root, skip_venv=True
+    )
+    release = root / "releases" / result["release_id"]
+    for name in (
+        "nim-settings.html", "opencode-go-settings.html", "how-to-connect.html"
+    ):
+        assert (release / "reports/router" / name).is_file()
+    assert not (release / "reports/private.txt").exists()
+    assert "reports/private.txt" not in runner.archive_args
+    verify_release_integrity(release)
+
+
+def test_real_commit_archive_keeps_runtime_pages_and_drops_other_reports(tmp_path):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.name", "test"], check=True)
+    files = {
+        "requirements.lock": "demo==1.0\n",
+        "reports/router/nim-settings.html": "<main>provider settings</main>\n",
+        "reports/router/opencode-go-settings.html": "<main>provider settings</main>\n",
+        "reports/router/how-to-connect.html": "<main>connection guide</main>\n",
+        "reports/router/dashboard.png": "not-a-real-screenshot\n",
+        "reports/experiment/raw.json": "{}\n",
+    }
+    for name, content in files.items():
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repository), "commit", "-qm", "fixture"], check=True)
+    root = tmp_path / "deployment"
+    config_at(root)
+    result = ReleaseBuilder(repository, now=lambda: datetime(
+        2026, 12, 3, 1, 2, 3, tzinfo=timezone.utc
+    )).build("HEAD", output_root=root, skip_venv=True)
+    release = root / "releases" / result["release_id"]
+    for name in ("nim-settings.html", "opencode-go-settings.html", "how-to-connect.html"):
+        assert (release / "reports/router" / name).is_file()
+    assert not (release / "reports/router/dashboard.png").exists()
+    assert not (release / "reports/experiment/raw.json").exists()
+    verify_release_integrity(release)
 
 
 def test_build_writes_metadata_and_manifest_and_detects_tampering(tmp_path):
@@ -352,7 +419,8 @@ def test_lock_command_uses_direct_inputs_and_pip_freeze(tmp_path):
     class FreezeRunner(FakeRunner):
         def run(self, args, **kwargs):
             if "freeze" in args:
-                assert "--requirement" in args
+                assert args[0].endswith("venv/bin/python")
+                assert "--requirement" not in args
                 return completed(
                     args,
                     stdout="starlette==1.4.1\nmcp==2.0.0\nanyio==4.14.2\npip==26.0\n",
@@ -408,7 +476,7 @@ def test_retention_keeps_two_new_releases_and_current_targets(tmp_path):
     assert config.current("text").resolve() == config.release(ids[0])
 
 
-def test_verify_rejects_unexpected_configured_port_listeners(tmp_path):
+def test_verify_accepts_expected_listeners_but_rejects_unselected_ports(tmp_path):
     config = config_at(tmp_path)
     make_release(config)
     runner = FakeRunner()
@@ -416,7 +484,28 @@ def test_verify_rejects_unexpected_configured_port_listeners(tmp_path):
     report = Verifier(config, runner=runner).verify(RELEASE_ID)
     assert report["ports"]
     assert all(item["listening"] is True for item in report["ports"])
-    assert report["port_conflicts"] and report["ok"] is False
+    assert report["port_conflicts"] == []
+    assert report["unexpected_monitor_listeners"]
+    assert report["ok"] is False
+    runner.port_open = lambda host, port, timeout=0.25: port < 8400
+    report = Verifier(config, runner=runner).verify(RELEASE_ID)
+    assert report["missing_listeners"] == []
+    assert report["unexpected_monitor_listeners"] == []
+
+
+def test_live_deploy_checks_port_collisions_before_writes(tmp_path):
+    config = config_at(tmp_path)
+    make_release(config)
+    runner = FakeRunner()
+    runner.port_open = lambda host, port, timeout=0.25: True
+    installed = tmp_path / "installed"
+    with pytest.raises(RuntimeError, match="no release files or units changed"):
+        ReleaseManager(
+            config, runner=runner, unit_install_dir=installed, live_systemd=True
+        ).deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    assert not config.current("text").exists()
+    assert not (config.root / "units").exists()
+    assert not installed.exists()
 
 
 def test_lock_command_real_freeze_in_temp_venv(tmp_path):
@@ -451,6 +540,36 @@ def _transaction(config):
 
 def _systemctl_calls(runner):
     return [args for args, _ in runner.commands if args[:1] == ["systemctl"]]
+
+
+def test_text_instances_are_rendered_snapshotted_and_restored(tmp_path):
+    config = config_at(tmp_path)
+    make_release(config)
+    make_release(config, OTHER_ID)
+    instances = config.root / "runtime/text/instances"
+    retained = instances / "kimi-k3.1-pro-ph01"
+    retained.mkdir(parents=True)
+    (retained / "env").write_text("NIM_INSTANCE=kimi-k3.1-pro-ph01\nNIM_PORT=8000\n")
+    additional = instances / "ph01__step-5-preview"
+    additional.mkdir()
+    (additional / "env").write_text(
+        "NIM_CHROME_INSTANCE=kimi-k3.1-pro-ph01\nNIM_PORT=8201\n"
+    )
+    expected = config.managed_units("text")
+    assert r"nim-ph-chrome@kimi\x2dk3.1\x2dpro\x2dph01.service" in expected
+    assert r"nim-openai@kimi\x2dk3.1\x2dpro\x2dph01.service" in expected
+    assert r"nim-playground@ph01__step\x2d5\x2dpreview.service" in expected
+    runner = FakeRunner()
+    installed = tmp_path / "installed"
+    UnitRenderer(config, runner=runner).render(OTHER_ID, ("text",))
+    manager = ReleaseManager(config, runner=runner, unit_install_dir=installed)
+    manager.deploy(RELEASE_ID, ("text",), apply=True, install_units=True)
+    for name in expected:
+        assert (installed / name).is_file(), name
+    states = manager.renderer.snapshot(("text",))["components"]["text"]
+    assert set(states) == set(expected)
+    manager.rollback(OTHER_ID, ("text",), apply=True, install_units=True)
+    assert config.current("text").resolve() == config.release(OTHER_ID)
 
 
 def test_sandbox_deploy_never_touches_systemctl(tmp_path, monkeypatch):

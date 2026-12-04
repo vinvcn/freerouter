@@ -490,6 +490,9 @@ def test_manager_failure_recovers_pointer_and_installed_units(tmp_path, monkeypa
     previous = config.release(previous_id)
     e2e._make_runtime_python(release, sandbox)
     e2e._write_json(release / "config/deployment.example.json", config.data)
+    for scripts in e2e.RENDER_SCRIPTS.values():
+        for name in scripts:
+            (release / name).write_bytes((ROOT / name).read_bytes())
     e2e._refresh_release_integrity(release, release_id)
     e2e._clone_release(release, previous, previous_id, sandbox)
     e2e._prepare_old_state(config, previous_id)

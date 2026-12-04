@@ -75,19 +75,27 @@ class UnitRenderer:
                         f"{component} renderer failed: "
                         f"{result.stderr.strip() or result.stdout.strip()}"
                     )
-            missing = [
-                name
-                for name in self.config.expected_units(component)
-                if not (destination / name).is_file()
-            ]
-            if missing:
-                raise RuntimeError(
-                    f"{component} render incomplete: missing {', '.join(missing)}"
-                )
             results[component] = [
-                str(destination / name) for name in self.config.expected_units(component)
+                str(destination / name)
+                for name in self.rendered_units(release_id, component)
             ]
         return results
+
+    def rendered_units(self, release_id: str, component: str) -> tuple[str, ...]:
+        directory = self.config.unit_dir(component, release_id)
+        required = set(self.config.expected_units(component))
+        actual = {
+            path.name for path in directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        } if directory.is_dir() else set()
+        missing = required - actual
+        if missing:
+            raise RuntimeError(
+                f"{component} render incomplete: missing {', '.join(sorted(missing))}"
+            )
+        # The renderer owns systemd escaping. Do not duplicate it in Python or
+        # pick up unrelated live unit names from a broad glob.
+        return tuple(sorted(actual))
 
     def _environment(self, component: str, release: Path, destination: Path) -> dict[str, str]:
         spec = self.config.data["components"][component]
@@ -125,7 +133,18 @@ class UnitRenderer:
         observer = self.observer
         for component in components:
             units = {}
-            for unit in self.config.expected_units(component):
+            names = set(self.config.managed_units(component))
+            # Preserve already-installed escaped instance units that are not in
+            # the freshly derived set (for example after a model is removed).
+            if component == "text" and self.install_dir.is_dir():
+                names.update(
+                    path.name for path in self.install_dir.iterdir()
+                    if path.is_file() and not path.is_symlink()
+                    and path.name.startswith(
+                        ("nim-openai@", "nim-playground@", "nim-ph-chrome@")
+                    )
+                )
+            for unit in sorted(names):
                 path = self.install_dir / unit
                 regular = path.is_file() and not path.is_symlink()
                 if self.live:
@@ -183,7 +202,7 @@ class UnitRenderer:
         if not self.install_dir.is_absolute():
             raise RuntimeError("unit installation directory must be absolute")
         self.runner.mkdir(self.install_dir)
-        for unit in self.config.expected_units(component):
+        for unit in self.rendered_units(release_id, component):
             source = self.config.unit_dir(component, release_id) / unit
             if not source.is_file() or source.is_symlink():
                 raise RuntimeError(f"refusing to install an invalid rendered unit: {source}")

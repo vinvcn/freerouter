@@ -214,6 +214,16 @@ def test_examples_test_fixtures_docs_and_ignored_files_pass(tmp_path: Path) -> N
     assert "router.env" not in result.stderr
 
 
+def test_documented_credential_is_not_hidden_by_test_or_doc_path(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    leaked = repo / "docs" / "example.txt"
+    leaked.parent.mkdir()
+    leaked.write_text("NVIDIA_API_KEY=sk-live-looking-value-123456789\n")
+    result = _gate(repo)
+    assert result.returncode == 1
+    assert "sk-live-looking-value-123456789" not in result.stdout + result.stderr
+
+
 def test_private_key_content_never_printed(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     (repo / "tls.txt").write_text(

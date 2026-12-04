@@ -14,10 +14,12 @@ from freerouter_release.config import (
     live_systemd_enabled,
     require_production_opt_in,
 )
+from freerouter_release.observe import Observer
 from freerouter_release.runner import SystemRunner
 from freerouter_release.units import UnitRenderer
 from freerouter_release.util import (
     read_current,
+    configured_ports,
     utc_now,
     validate_port_policy,
     validate_release_id,
@@ -67,6 +69,32 @@ class ReleaseManager:
         if errors:
             raise RuntimeError("invalid port policy: " + "; ".join(errors))
 
+    def _check_port_collisions(self, release_id: str, components: tuple[str, ...]) -> None:
+        if not self.live:
+            return
+        current = {
+            component: read_current(self.config.current(component)).get("release_id")
+            for component in components
+        }
+        # Reapplying the selected release may restart its own listeners. A
+        # different release needs free target ports before the first write.
+        candidates = {
+            component for component in components
+            if current[component] != release_id and component != "monitor"
+        }
+        observer = Observer(self.config, runner=self.runner)
+        conflicts = [
+            item
+            for component in candidates
+            for item in configured_ports(self.config.data, (component,))[component]
+            if observer.listener(item["port"])["listening"] is True
+        ]
+        if conflicts:
+            raise RuntimeError(
+                "target ports are already occupied; no release files or units changed: "
+                + ", ".join(str(item["port"]) for item in conflicts)
+            )
+
     def _pointer_snapshot(self, component: str) -> dict:
         link = self.config.current(component)
         return {
@@ -110,6 +138,7 @@ class ReleaseManager:
         if not apply:
             return plan
         verify_release_integrity(self.config.release(release_id))
+        self._check_port_collisions(release_id, components)
         lock = self.config.root / self.config.policy["deploy_lock"]
         with self.runner.exclusive_lock(lock):
             transaction = self._begin("deploy", release_id, components, install_units)
@@ -158,6 +187,7 @@ class ReleaseManager:
                 "unit_actions": self._unit_actions(install_units),
             }
         verify_release_integrity(self.config.release(release_id))
+        self._check_port_collisions(release_id, components)
         lock = self.config.root / self.config.policy["deploy_lock"]
         with self.runner.exclusive_lock(lock):
             transaction = self._begin("rollback", release_id, components, install_units)

@@ -22,6 +22,14 @@ from freerouter_release.util import (
     sha256,
 )
 
+# These self-contained pages are runtime assets, not disposable lab reports.
+# Keep the rest of reports/ (screenshots, captures and raw experiments) out.
+RUNTIME_REPORT_ASSETS = (
+    "reports/router/nim-settings.html",
+    "reports/router/opencode-go-settings.html",
+    "reports/router/how-to-connect.html",
+)
+
 # Exclusions are applied to git archive and repeated after extraction.
 EXCLUDED_PATHS = (
     ".env",
@@ -50,6 +58,8 @@ SECRET_SUFFIXES = (".pem", ".p12", ".pfx", ".key", ".keystore", ".cookie", ".coo
 
 
 def excluded(path: str) -> bool:
+    if path in RUNTIME_REPORT_ASSETS:
+        return False
     parts = Path(path).parts
     lowered = [part.lower() for part in parts]
     if any(part in {".worktree", ".tmp", "reports"} for part in parts):
@@ -61,7 +71,12 @@ def excluded(path: str) -> bool:
             return True
         if part.startswith(".env"):
             return True
-        if "cookie" in part or "credential" in part or "secret" in part:
+        if "cookie" in part or "credential" in part:
+            return True
+        # Scripts which detect or describe secrets are source code, not secret
+        # artifacts. Actual secret-bearing names are rejected by SECRET_NAMES,
+        # private-key suffixes and the separate content gate.
+        if "secret" in part and Path(path).suffix.lower() not in {".py", ".js", ".sh", ".md"}:
             return True
         if "chrome" in part and any(
             word in part for word in ("profile", "cookie", "login", "session", "history")
@@ -73,6 +88,8 @@ def excluded(path: str) -> bool:
 def validate_tree(root: Path) -> None:
     for path in root.rglob("*"):
         relative = path.relative_to(root).as_posix()
+        if path.is_dir() and not path.is_symlink():
+            continue
         if relative == ".venv" or relative.startswith(".venv/"):
             # The generated virtualenv legitimately uses relative symlinks
             # (bin/python -> python3, lib64 -> lib); it is rebuilt per release
@@ -124,14 +141,16 @@ class ReleaseBuilder:
         destination = config.release(release_id)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(destination)
+        # Git pathspec exclusions cannot be selectively re-included. Select the
+        # commit's files first, so non-runtime reports never enter the archive.
+        listing = self._git("ls-tree", "-r", "--name-only", "-z", commit)
+        source_paths = [
+            path for path in listing.stdout.split("\0") if path and not excluded(path)
+        ]
+        if not source_paths:
+            raise RuntimeError("commit has no files eligible for a release")
         archive = self._git(
-            "archive",
-            "--format=tar",
-            commit,
-            "--",
-            ".",
-            *(f":(exclude){path}" for path in EXCLUDED_PATHS),
-            text=False,
+            "archive", "--format=tar", commit, "--", *source_paths, text=False
         )
         self.runner.extract_tar(archive.stdout, destination)
         try:

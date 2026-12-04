@@ -300,8 +300,25 @@ def content_rules(data: bytes | None, path_text: str = "") -> list[str]:
         value = match.group("quoted") or match.group("bare") or ""
         # Test fixtures legitimately contain synthetic credentials; path rules
         # for real artifacts still apply unless the file is itself a fixture.
-        if _clean_scalar(value) and not fixture:
+        cleaned = _clean_scalar(value)
+        if cleaned and not fixture:
             return ["credential-assignment"]
+        if cleaned and fixture and not re.search(
+            r"(?:synthetic|fixture|not[-_ ]real|dummy|fake|example|placeholder)",
+            cleaned,
+            re.IGNORECASE,
+        ) and not (
+            re.fullmatch(r"[A-Za-z0-9_.\-,\[\]()\s'\"]+", cleaned)
+            and re.match(
+                r"(?:test|sample|fake|dummy|k[0-9]+(?:,k[0-9]+)*$|secret$|"
+                r"bytes\(|headers\[|pg_call\[|must-never|same$)",
+                cleaned,
+                re.IGNORECASE,
+            )
+        ):
+            # Docs/tests are not a blanket hiding place. Only clearly labelled
+            # disposable values are tolerated; never print the matched value.
+            return ["credential-assignment-in-test-or-doc"]
     return []
 
 

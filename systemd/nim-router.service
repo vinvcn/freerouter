@@ -12,6 +12,7 @@ Environment=NIM_ROUTER_API_KEYS_FILE=__CONFIG__/router.env
 Environment=NIM_ROUTER_LIFECYCLE_STATE=__STATE__/lifecycle/router-state.json
 Environment=NIM_RATE_LIMIT_STATE_FILE=__STATE__/nim-rate-limit-state.json
 Environment=NIM_OPENCODE_GO_SETTINGS_FILE=__CONFIG__/opencode-go-settings.json
+Environment=NIM_PROVIDER_SETTINGS_FILE=__CONFIG__/nim-provider-settings.json
 # Cap the NIM cooldown backoff schedule: a limited account is re-probed at
 # most every 15 minutes instead of slipping to the 12h/6h checkpoint tail.
 Environment=NIM_RECOVERY_PROBE_MAX_INTERVAL_S=900

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -106,6 +107,11 @@ class LifecycleConfig:
     # it can never end up blocked waiting for a manual retry.
     capacity_retry_delays_s: tuple[float, ...] = (30.0, 60.0, 120.0)
     systemd_unit_dir: str = "~/.config/systemd/user"
+    # Unified releases pin dynamic units to the selected current symlink. A
+    # missing optional value preserves the legacy local-development behavior.
+    unit_release_root: Path | None = None
+    unit_logs_root: Path | None = None
+    unit_python: Path | None = None
 
     @property
     def state_dir(self) -> Path:
@@ -776,6 +782,23 @@ class SystemdRuntime(BaseRuntime):
         body = body.replace(
             "__INSTANCE_DIR__", str(self.config.instance_dir(model, node)),
         )
+        if self.config.unit_release_root is not None:
+            body = body.replace("__RELEASE__", str(self.config.unit_release_root))
+            body = body.replace("__RUNTIME__", str(self.config.runtime_root))
+            body = body.replace(
+                "__PYTHON__",
+                str(self.config.unit_python or self.config.unit_release_root / ".venv/bin/python"),
+            )
+            body = body.replace(
+                "__LOGS__",
+                str(self.config.unit_logs_root or self.config.runtime_root / "logs"),
+            )
+        unresolved = re.findall(r"__[A-Z][A-Z0-9_]*__", body)
+        if unresolved:
+            raise RuntimeError(
+                "dynamic playground unit has unresolved placeholders: "
+                + ", ".join(sorted(set(unresolved)))
+            )
         unit_dir.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(body, encoding="utf-8")
         self._run(["systemctl", "--user", "daemon-reload"], timeout=30)
@@ -996,6 +1019,21 @@ def load_config(path: str | Path) -> LifecycleConfig:
         retry_delays_s=tuple(float(value) for value in retry),
         systemd_unit_dir=str(
             raw.get("systemd_unit_dir") or "~/.config/systemd/user"
+        ),
+        unit_release_root=(
+            Path(str(raw["unit_release_root"])).expanduser()
+            if raw.get("unit_release_root")
+            else None
+        ),
+        unit_logs_root=(
+            Path(str(raw["unit_logs_root"])).expanduser()
+            if raw.get("unit_logs_root")
+            else None
+        ),
+        unit_python=(
+            Path(str(raw["unit_python"])).expanduser()
+            if raw.get("unit_python")
+            else None
         ),
     )
 

@@ -185,6 +185,20 @@ for env_file in "$INSTANCES_DIR"/*__*/env; do
          -e "s|__INSTANCE_DIR__|$instance_dir|g" "$UNIT_DIR/$unit"
   echo "linked $unit -> nim-ph-chrome@${chrome_instance}.service"
 done
+
+# Retained Chrome/wrapper pairs are part of the same immutable Release. Do not
+# infer them from live unit globs: only managed runtime env files participate.
+for env_file in "$INSTANCES_DIR"/*/env; do
+  [ "$RENDER_ONLY" -eq 1 ] || break
+  [ -f "$env_file" ] || continue
+  name=$(basename "$(dirname "$env_file")")
+  [[ "$name" == *"__"* ]] && continue
+  escaped=$(systemd-escape "$name")
+  for template in nim-ph-chrome@.service nim-openai@.service; do
+    unit=${template/@.service/@${escaped}.service}
+    render_unit "$UNIT_DIR/$template" "$UNIT_DIR/$unit"
+  done
+done
 if [ "$RENDER_ONLY" -eq 1 ]; then
   echo "rendered text units in $UNIT_DIR"
   exit 0

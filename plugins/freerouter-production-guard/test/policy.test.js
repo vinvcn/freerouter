@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { audit, ProductionDenied, scanShell, _internals } from "../guard.js";
+import { audit, evaluatePermission, ProductionDenied, scanShell, _internals } from "../guard.js";
 import { loadGuard, permissionDecision, toolDecision } from "./harness.js";
 
 const { module: plugin, hooks, cleanup } = await loadGuard();
-const shell = (command, cwd) => toolDecision(hooks, "shell", { command, ...(cwd ? { cwd } : {}) });
+// OpenCode's real Shell tool calls the working-directory field `workdir`.
+const shell = (command, workdir) => toolDecision(hooks, "shell", { command, ...(workdir ? { workdir } : {}) });
 const write = (target, tool = "write", cwd) => toolDecision(hooks, tool, { path: target, ...(cwd ? { cwd } : {}) });
 
 // Only in-memory checks below. No command string in this suite is executed.
@@ -163,6 +164,23 @@ test("existing symlinks into production are denied; sandbox e2e paths pass", asy
   assert.equal(await toolDecision(hooks, "shell", { command: "python3 -m freerouter_release.cli deploy candidate --components text --apply --root .tmp/e2e/services/freerouter", cwd: sandbox }), "deny", "--apply is denied even for a sandbox release CLI");
   assert.equal(await toolDecision(hooks, "shell", { command: "python3 -m freerouter_release.cli deploy candidate --components text --dry-run --root .tmp/e2e/services/freerouter", cwd: sandbox }), "allow");
   assert.equal(await toolDecision(hooks, "shell", { command: "mkdir -p .tmp/e2e && printf ok > .tmp/e2e/result.txt", cwd: sandbox }), "allow");
+});
+
+test("real Shell workdir field resolves production writes and stays compatible with cwd", async () => {
+  const production = "/home/pc/services/freerouter";
+  assert.equal(await toolDecision(hooks, "shell", {
+    command: "printf changed > current/text", workdir: production,
+  }), "deny");
+  assert.equal(await toolDecision(hooks, "shell", {
+    command: "printf changed > relative-output", workdir: production,
+  }), "deny");
+  assert.equal(await toolDecision(hooks, "shell", {
+    command: "printf ok > relative-output", cwd: "/tmp/opencode/sandbox",
+  }), "allow");
+  assert.equal(evaluatePermission({
+    action: "shell", resources: ["printf changed > current/text"],
+    effect: "allow", metadata: { workdir: production },
+  }).decision, "deny");
 });
 
 test("shell writes through production paths and production cwd deny", async () => {

@@ -66,6 +66,67 @@ class DeploymentConfig:
             units.append(spec["unit"])
         return tuple(units)
 
+    def managed_text_instances(self) -> tuple[str, ...]:
+        """Return only runtime instances rendered by nim-systemd.sh.
+
+        Additional model instances deliberately require NIM_CHROME_INSTANCE;
+        unrelated historical directories and arbitrary live unit globs are not
+        part of a release transaction.
+        """
+        if "text" not in self.data["components"]:
+            return ()
+        runtime = self.root / self.data["components"]["text"].get(
+            "runtime_root", "runtime/text"
+        )
+        instances = runtime / "instances"
+        if not instances.is_dir():
+            return ()
+        retained = []
+        additional = []
+        for env in sorted(instances.glob("*/env")):
+            if not env.is_file() or env.is_symlink():
+                continue
+            name = env.parent.name
+            values = dict(
+                line.split("=", 1)
+                for line in env.read_text(encoding="utf-8").splitlines()
+                if "=" in line and not line.startswith("#")
+            )
+            if "__" in name:
+                if values.get("NIM_CHROME_INSTANCE"):
+                    additional.append(name)
+            else:
+                retained.append(values.get("NIM_INSTANCE") or name)
+        return tuple(retained + additional)
+
+    @staticmethod
+    def systemd_escape(value: str) -> str:
+        """Escape instance names exactly as systemd-escape's path subset does."""
+        escaped = ""
+        for index, character in enumerate(value):
+            if (
+                character.isalnum() and character.isascii()
+                or character in ":_.\\"
+                and not (index == 0 and character == ".")
+            ):
+                escaped += character
+            else:
+                escaped += "".join(f"\\x{byte:02x}" for byte in character.encode())
+        return escaped.replace("/", "-")
+
+    def managed_units(self, component: str) -> tuple[str, ...]:
+        units = list(self.expected_units(component))
+        if component == "text":
+            for name in self.managed_text_instances():
+                escaped = self.systemd_escape(name)
+                if "__" in name:
+                    units.append(f"nim-playground@{escaped}.service")
+                else:
+                    units.extend(
+                        (f"nim-ph-chrome@{escaped}.service", f"nim-openai@{escaped}.service")
+                    )
+        return tuple(dict.fromkeys(units))
+
     def health_endpoints(self, component: str) -> tuple[tuple[str, str], ...]:
         ports = self.data["components"][component]["ports"]
         if component == "text":

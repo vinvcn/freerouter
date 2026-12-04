@@ -475,6 +475,84 @@ def test_desired_state_persists_across_store_reload(tmp_path) -> None:
     assert payload["models"][KIMI] is True
 
 
+def test_dynamic_playground_unit_renders_unified_release_paths(tmp_path) -> None:
+    config = make_config(tmp_path)
+    config = LifecycleConfig(
+        **{
+            **config.__dict__,
+            "unit_release_root": tmp_path / "current/text",
+            "unit_logs_root": tmp_path / "logs",
+            "unit_python": tmp_path / "current/text/.venv/bin/python",
+        }
+    )
+    template_dir = config.repo_root / "systemd"
+    template_dir.mkdir()
+    (template_dir / "nim-playground@.service").write_text(
+        "WorkingDirectory=__RELEASE__\n"
+        "Environment=__RUNTIME__ __PYTHON__ __LOGS__\n"
+        "EnvironmentFile=__INSTANCE_DIR__/env\n"
+        "Requires=nim-ph-chrome@__CHROME_INSTANCE__.service\n",
+        encoding="utf-8",
+    )
+    unit_dir = tmp_path / "rendered-units"
+    config = LifecycleConfig(
+        **{**config.__dict__, "systemd_unit_dir": str(unit_dir)}
+    )
+    runtime = SystemdRuntime(config)
+    calls = []
+    runtime._run = lambda args, **kwargs: calls.append(args) or type(
+        "Result", (), {"returncode": 0, "stdout": "instance", "stderr": ""}
+    )()
+    runtime._ensure_playground_unit(config.models[1], config.nodes[0])
+    units = list(unit_dir.glob("nim-playground@*.service"))
+    assert len(units) == 1
+    body = units[0].read_text(encoding="utf-8")
+    assert str(config.unit_release_root) in body
+    assert str(config.runtime_root) in body
+    assert str(config.unit_logs_root) in body
+    assert str(config.unit_python) in body
+    assert "__RELEASE__" not in body
+    assert "__CHROME_INSTANCE__" not in body
+    assert calls[-1] == ["systemctl", "--user", "daemon-reload"]
+
+
+def test_dynamic_playground_unit_refuses_unresolved_placeholders(tmp_path) -> None:
+    config = make_config(tmp_path)
+    template_dir = config.repo_root / "systemd"
+    template_dir.mkdir()
+    (template_dir / "nim-playground@.service").write_text(
+        "WorkingDirectory=__RELEASE__\n"
+        "Requires=nim-ph-chrome@__CHROME_INSTANCE__.service\n",
+        encoding="utf-8",
+    )
+    unit_dir = tmp_path / "rendered-units"
+    config = LifecycleConfig(
+        **{**config.__dict__, "systemd_unit_dir": str(unit_dir)}
+    )
+    runtime = SystemdRuntime(config)
+    runtime._run = lambda args, **kwargs: type(
+        "Result", (), {"returncode": 0, "stdout": "instance", "stderr": ""}
+    )()
+    with pytest.raises(RuntimeError, match="unresolved placeholders"):
+        runtime._ensure_playground_unit(config.models[1], config.nodes[0])
+    assert not unit_dir.exists()
+
+
+def test_load_config_reads_dynamic_unit_release_layout(tmp_path) -> None:
+    raw = json.loads(
+        (Path(__file__).resolve().parents[1] / "config/lifecycle.example.json").read_text()
+    )
+    raw["unit_release_root"] = str(tmp_path / "current/text")
+    raw["unit_logs_root"] = str(tmp_path / "logs")
+    raw["unit_python"] = str(tmp_path / "current/text/.venv/bin/python")
+    path = tmp_path / "lifecycle.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = load_config(path)
+    assert config.unit_release_root == tmp_path / "current/text"
+    assert config.unit_logs_root == tmp_path / "logs"
+    assert config.unit_python == tmp_path / "current/text/.venv/bin/python"
+
+
 def test_load_config_validates_port_coverage(tmp_path) -> None:
     raw = {
         "runtime": "local",

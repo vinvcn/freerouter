@@ -141,7 +141,7 @@ def seed_cache(path):
         store=store,
         upstream=Upstream(),
         secret=SECRET,
-        credential="private-key",
+        credential="synthetic-private-key",
     )
     args = {"query": "secret query text", "libraryId": "/org/docs"}
     asyncio.run(proxy.call_tool("query-docs", args))

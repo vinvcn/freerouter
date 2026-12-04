@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 
 from freerouter_release.config import require_production_opt_in
@@ -60,18 +61,32 @@ def write_lock(
         repository / "requirements-context7-mcp.txt",
     ]
     direct, source_hash = direct_requirements(paths)
-    result = runner.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "freeze",
-            "--all",
-            *(argument for path in paths for argument in ("--requirement", str(path))),
-        ],
-        cwd=repository,
-        check=False,
-    )
+    # Resolve and freeze in an isolated environment, never the caller's site
+    # packages. TemporaryDirectory contains no repository or production path.
+    with tempfile.TemporaryDirectory(prefix="freerouter-lock-") as temporary:
+        python = Path(temporary) / "venv/bin/python"
+        created = runner.run(
+            [sys.executable, "-m", "venv", str(python.parent.parent)],
+            cwd=repository,
+            check=False,
+        )
+        if created.returncode:
+            raise RuntimeError(created.stderr or "cannot create lock virtualenv")
+        installed_result = runner.run(
+            [
+                str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                *(argument for path in paths for argument in ("--requirement", str(path))),
+            ],
+            cwd=repository,
+            check=False,
+        )
+        if installed_result.returncode:
+            raise RuntimeError(installed_result.stderr or "lock dependency install failed")
+        result = runner.run(
+            [str(python), "-m", "pip", "freeze", "--all"],
+            cwd=repository,
+            check=False,
+        )
     if result.returncode:
         raise RuntimeError(result.stderr or "pip freeze failed")
     installed: dict[str, str] = {}

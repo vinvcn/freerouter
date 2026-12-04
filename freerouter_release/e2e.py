@@ -19,6 +19,7 @@ import tempfile
 from freerouter_release.build import ReleaseBuilder, verify_release_integrity
 from freerouter_release.config import COMPONENTS, DeploymentConfig, live_unit_dir
 from freerouter_release.operations import ReleaseManager
+from freerouter_release.units import RENDER_SCRIPTS
 from freerouter_release.util import configured_ports, release_files
 
 SANDBOX_PARENT = Path("/tmp/opencode")
@@ -269,6 +270,18 @@ def _clone_release(
 
 
 def _prepare_old_state(config: DeploymentConfig, previous_id: str) -> None:
+    instances = config.root / "runtime/text/instances"
+    retained = instances / "kimi-k3.1-pro-sandbox01"
+    retained.mkdir(parents=True, exist_ok=True)
+    (retained / "env").write_text(
+        "NIM_INSTANCE=kimi-k3.1-pro-sandbox01\nNIM_PORT=21733\n", encoding="utf-8"
+    )
+    additional = instances / "sandbox01__step-5-preview"
+    additional.mkdir(parents=True, exist_ok=True)
+    (additional / "env").write_text(
+        "NIM_CHROME_INSTANCE=kimi-k3.1-pro-sandbox01\nNIM_PORT=21738\n",
+        encoding="utf-8",
+    )
     manager = ReleaseManager(
         config,
         unit_install_dir=config.root / "installed-units",
@@ -287,7 +300,7 @@ def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
     port_pattern = re.compile(r"(?<![0-9])(?:8[0-9]{3}|2[0-9]{4})(?![0-9])")
     unit_count = 0
     for component in COMPONENTS:
-        for name in config.expected_units(component):
+        for name in config.managed_units(component):
             unit = config.unit_dir(component, previous_id) / name
             require(
                 unit.is_file() and not unit.is_symlink(),
@@ -319,7 +332,8 @@ def _assert_rendered_units(config: DeploymentConfig, previous_id: str) -> None:
                             f"production/out-of-claim port in {unit}: {match}",
                         )
             unit_count += 1
-    require(unit_count == 20, f"unexpected rendered unit count: {unit_count}")
+    expected_count = sum(len(config.managed_units(component)) for component in COMPONENTS)
+    require(unit_count == expected_count, f"unexpected rendered unit count: {unit_count}")
 
 
 def _assert_transaction(transaction: dict, operation: str, release_id: str) -> None:
@@ -338,7 +352,7 @@ def _assert_installs(config: DeploymentConfig, release_id: str) -> int:
     _contained(installed, config.root)
     count = 0
     for component in COMPONENTS:
-        for name in config.expected_units(component):
+        for name in config.managed_units(component):
             source = config.unit_dir(component, release_id) / name
             target = installed / name
             require(
@@ -351,7 +365,8 @@ def _assert_installs(config: DeploymentConfig, release_id: str) -> int:
                 f"stale installed unit: {target}",
             )
             count += 1
-    require(count == 20, f"unexpected installed unit count: {count}")
+    expected_count = sum(len(config.managed_units(component)) for component in COMPONENTS)
+    require(count == expected_count, f"unexpected installed unit count: {count}")
     return count
 
 
@@ -411,6 +426,18 @@ def run_e2e(
         # The archive's default config is also sandbox-only: shell launchers
         # query it before honoring the manager's explicit root override.
         _write_json(release / "config/deployment.example.json", config.data)
+        # The immutable application comes from the requested commit, while the
+        # outer rehearsal may exercise its current renderer safety fixes. Keep
+        # this explicit and hashed in the report; exact-commit final acceptance
+        # runs with a clean tree, so these copies equal that commit's scripts.
+        source_root = Path(__file__).resolve().parents[1]
+        rehearsal_scripts = {}
+        for scripts in RENDER_SCRIPTS.values():
+            for name in scripts:
+                source = source_root / name
+                target = release / name
+                target.write_bytes(source.read_bytes())
+                rehearsal_scripts[name] = hashlib.sha256(source.read_bytes()).hexdigest()
         _refresh_release_integrity(release, release_id)
         _clone_release(release, previous, previous_id, sandbox)
         _prepare_old_state(config, previous_id)
@@ -484,6 +511,7 @@ def run_e2e(
                 "ok": True,
                 "ref": ref,
                 "commit": built["commit"],
+                "rehearsal_renderer_scripts": rehearsal_scripts,
                 "release_id": release_id,
                 "rollback_release_id": previous_id,
                 "unit_install_dir": str(manager.install_dir),
@@ -495,7 +523,9 @@ def run_e2e(
                     "build_from_commit": True,
                     "skip_venv_render_python_offline": True,
                     "components": list(COMPONENTS),
-                    "rendered_units": 20,
+                    "rendered_units": sum(
+                        len(config.managed_units(component)) for component in COMPONENTS
+                    ),
                     "installed_units": installed_count,
                     "deploy_pointers_verified": True,
                     "rollback_pointers_verified": True,

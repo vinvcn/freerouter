@@ -40,7 +40,8 @@ fi
 # Python files are already covered by ruff and pytest; bash -n only shell scripts.
 bash -n scripts/nim-stack.sh scripts/nim-systemd.sh scripts/xvfb-prestart.sh \
   scripts/image-systemd.sh scripts/image-operations.sh scripts/ttft-monitor-systemd.sh \
-  scripts/install-guardrail-hooks.sh scripts/guardrail-hooks/pre-commit
+  scripts/install-guardrail-hooks.sh scripts/guardrail-hooks/pre-commit \
+  scripts/migrate-production-data.sh
 
 # OpenCode guard tests are offline and use mock hooks, never the live server.
 if command -v node >/dev/null 2>&1 && [[ -d plugins/freerouter-production-guard ]]; then

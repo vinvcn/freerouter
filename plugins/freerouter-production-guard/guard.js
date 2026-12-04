@@ -506,7 +506,8 @@ export function scanShell(command, cwd = "/home/pc/projects/intercept_nvidia_nim
 }
 
 export function scanShellResource(resource, metadata = {}, fsApi = fs) {
-  const cwd = metadata.cwd ?? metadata.directory ?? metadata.input?.cwd ??
+  const cwd = metadata.workdir ?? metadata.cwd ?? metadata.directory ??
+    metadata.input?.workdir ?? metadata.input?.cwd ??
     metadata.worktree ?? "/home/pc/projects/intercept_nvidia_nim_web/.worktree";
   if (typeof cwd !== "string" || cwd.includes("$") || cwd.includes("\0") ||
       !path.isAbsolute(cwd) || protectedPath(cwd, "/", fsApi) === "unresolved") {
@@ -517,7 +518,8 @@ export function scanShellResource(resource, metadata = {}, fsApi = fs) {
 
 export function evaluateTool(event, options = {}) {
   const fsApi = options.fs ?? fs;
-  const suppliedCwd = event.input?.cwd ?? event.cwd ?? event.directory ?? options.cwd;
+  const suppliedCwd = event.input?.workdir ?? event.input?.cwd ?? event.workdir ??
+    event.cwd ?? event.directory ?? options.workdir ?? options.cwd;
   const cwd = typeof suppliedCwd === "string" && suppliedCwd ? suppliedCwd : "/home/pc/projects/intercept_nvidia_nim_web/.worktree";
   if (["shell", "bash", "execute", "sh"].includes(event.tool)) {
     if (!path.isAbsolute(cwd) || protectedPath(cwd, "/", fsApi) === "unresolved") {
@@ -593,7 +595,8 @@ export function evaluatePermission(event, options = {}) {
 }
 
 function evaluateEditPermission(event, metadata, options) {
-  const cwd = metadata.cwd ?? metadata.directory ?? metadata.input?.cwd ?? options.cwd ??
+  const cwd = metadata.workdir ?? metadata.cwd ?? metadata.directory ??
+    metadata.input?.workdir ?? metadata.input?.cwd ?? options.workdir ?? options.cwd ??
     "/home/pc/projects/intercept_nvidia_nim_web/.worktree";
   if (typeof cwd !== "string" || cwd.includes("$") || cwd.includes("\0")) {
     return deny("unresolved-suspicious", "Edit permission event has no trustworthy cwd.");

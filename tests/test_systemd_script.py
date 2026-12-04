@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -81,6 +82,86 @@ def run_script(
     return result, log.read_text() if log.exists() else ""
 
 
+def test_migration_preserves_provider_settings_for_router_restart(tmp_path: Path) -> None:
+    if shutil.which("rsync") is None:
+        pytest.skip("rsync is required by the production migration script")
+    home = tmp_path / "home"
+    root = tmp_path / "freerouter"
+    legacy = tmp_path / "legacy-text"
+    legacy_images = tmp_path / "legacy-images"
+    legacy_monitor = tmp_path / "legacy-monitor"
+    (legacy / "lifecycle").mkdir(parents=True)
+    legacy_images.mkdir()
+    legacy_monitor.mkdir()
+    migration_env = {
+        **os.environ,
+        "HOME": str(home),
+        "FREEROUTER_ROOT": str(root),
+        "FREEROUTER_LEGACY_TEXT": str(legacy),
+        "FREEROUTER_LEGACY_IMAGES": str(legacy_images),
+        "FREEROUTER_LEGACY_MONITOR": str(legacy_monitor),
+    }
+    payload = {
+        "version": 1,
+        "keys": ["fixture-only-key"],
+        "models": ["nim/fixture/model"],
+        "catalog": ["nim/fixture/model"],
+        "labels": {},
+        "listed": {"nim/fixture/model": True},
+        "catalog_synced_ts": None,
+    }
+    (legacy / "nim-provider-settings.json").write_text(json.dumps(payload), encoding="utf-8")
+    (legacy / "opencode-go-settings.json").write_text("{}\n", encoding="utf-8")
+    (legacy / "router.env").write_text("NIM_API_KEYS=fixture-only-key\n", encoding="utf-8")
+    image_key = legacy_images / "image-api-key"
+    image_key.write_text("fixture-image-key\n", encoding="utf-8")
+    image_key.chmod(0o600)
+    script = ROOT / "scripts/migrate-production-data.sh"
+    dry_run = subprocess.run(
+        ["bash", str(script)], cwd=ROOT, env=migration_env,
+        text=True, capture_output=True, check=False,
+    )
+    assert dry_run.returncode == 0
+    assert not root.exists()
+    completed = subprocess.run(
+        ["bash", str(script), "--apply"], cwd=ROOT, env=migration_env,
+        text=True, capture_output=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    destination = root / "config/nim-provider-settings.json"
+    assert destination.stat().st_mode & 0o777 == 0o600
+    assert json.loads(destination.read_text(encoding="utf-8")) == payload
+    assert json.loads((legacy / "nim-provider-settings.json").read_text()) == payload
+    assert list((root / "backups").glob("config-before-migration-*/nim-provider-settings.json"))
+    assert (root / "config/router.env").read_bytes() == (legacy / "router.env").read_bytes()
+    assert (root / "config/image-api-key").read_bytes() == image_key.read_bytes()
+    assert (root / "config/image-api-key").stat().st_mode & 0o777 == 0o600
+    # Upstream's loader is optional before rebasing; when present, a fresh
+    # instance must read this migrated file instead of router.env seed keys.
+    try:
+        from nim_openai.nim_provider_settings import NimProviderSettings
+    except ImportError:
+        return
+    restored = NimProviderSettings(str(destination), seed_keys=[])
+    assert restored.keys == payload["keys"]
+    assert restored.models == payload["models"]
+    assert (ROOT / "systemd/nim-router.service").read_text().count(
+        "Environment=NIM_PROVIDER_SETTINGS_FILE=__CONFIG__/nim-provider-settings.json"
+    ) == 1
+
+
+def test_migration_refuses_real_production_root_in_agent_context() -> None:
+    script = ROOT / "scripts/migrate-production-data.sh"
+    completed = subprocess.run(
+        ["bash", str(script), "--apply"], cwd=ROOT,
+        env={key: value for key, value in os.environ.items() if key != "FREEROUTER_ROOT"},
+        text=True, capture_output=True, check=False,
+    )
+    assert completed.returncode != 0
+    assert "refusing production filesystem writes" in completed.stderr
+    assert not Path("/home/pc/services/freerouter").exists()
+
+
 def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
     for name in (
         "nim-openai.service",
@@ -137,6 +218,10 @@ def test_render_only_uses_release_layout_without_systemctl_or_probe_keys(
     router = (units / "nim-router.service").read_text()
     assert "--port 8011" in router
     assert "NIM_ROUTER_INSTANCES_DIR=" + str(tmp_path / "root/runtime/text/instances") in router
+    assert (
+        "NIM_PROVIDER_SETTINGS_FILE="
+        + str(tmp_path / "root/config/nim-provider-settings.json")
+    ) in router
     dashboard = (units / "nim-dashboard.service").read_text()
     assert "NIM_IMAGE_URL=http://127.0.0.1:8300" in dashboard
     assert "NIM_EGRESS_MONITOR_URL=http://127.0.0.1:8400" in dashboard

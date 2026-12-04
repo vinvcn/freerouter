@@ -39,7 +39,7 @@ class Verifier:
         renderer = UnitRenderer(self.config, runner=self.runner)
         unit_drift = []
         for component in current_components:
-            for name in self.config.expected_units(component):
+            for name in renderer.rendered_units(release_id, component):
                 expected = self.config.unit_dir(component, release_id) / name
                 installed = renderer.install_dir / name
                 if not expected.is_file():
@@ -55,14 +55,26 @@ class Verifier:
         units = {
             component: {
                 name: self.observer.unit_state(component, name)
-                for name in self.config.expected_units(component)
+                for name in renderer.rendered_units(release_id, component)
             }
             for component in current_components
         }
         for name, state in units.get("monitor", {}).items():
             if state["enabled"] == "enabled" or state["active"] == "active":
                 errors.append(f"monitor must remain disabled and stopped: {name}")
-        port_conflicts = [item for item in ports if item["listening"] is True]
+        # After deployment, a configured listener is desired, not a conflict.
+        # Pre-deploy collision checks run before any pointer/unit mutation.
+        port_conflicts = []
+        missing_listeners = [
+            item for item in ports
+            if item["component"] in current_components
+            and item["component"] != "monitor"
+            and item["listening"] is not True
+        ]
+        unexpected_monitor_listeners = [
+            item for item in ports
+            if item["component"] == "monitor" and item["listening"] is True
+        ]
         unhealthy = [
             {"component": component, **check}
             for component, checks in health.items()
@@ -75,10 +87,18 @@ class Verifier:
             "port_policy_errors": errors,
             "ports": ports,
             "port_conflicts": port_conflicts,
+            "missing_listeners": missing_listeners,
+            "unexpected_monitor_listeners": unexpected_monitor_listeners,
             "unit_drift": unit_drift,
             "health": health,
             "unhealthy": unhealthy,
-            "ok": not errors and not unit_drift and not port_conflicts and not unhealthy,
+            "ok": (
+                not errors
+                and not unit_drift
+                and not missing_listeners
+                and not unexpected_monitor_listeners
+                and not unhealthy
+            ),
             "units": units,
             "current_components": current_components,
         }
