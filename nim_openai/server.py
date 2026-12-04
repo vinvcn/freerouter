@@ -126,6 +126,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     ) -> None:
         if monitor_probe or not request_counted:
             return
+        if status == "cancelled" or status == "ok" and not completed:
+            metrics.record_cancel(
+                stream=is_stream,
+                duration_s=time.perf_counter() - started,
+            )
+            return
         # Streamed requests report tokens incrementally via record_tokens,
         # so only non-stream (or untracked remainder) tokens go here.
         ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
@@ -134,6 +140,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             status=status,
             duration_s=time.perf_counter() - started,
             ttft_s=first_token_s if completed else None,
+            request_completion_tokens=_usage_tokens(usage)[1] if is_stream else None,
             prompt_tokens=ptok,
             completion_tokens=ctok,
             reasoning_tokens=rtok,
@@ -184,6 +191,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         nonlocal first_token_s
                         error_text = None
                         completed = False
+                        cancelled = False
                         detector = SseTokenDetector()
                         try:
                             async for chunk in original_stream:
@@ -193,6 +201,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             if first_token_s is None and detector.finish():
                                 first_token_s = time.perf_counter() - started
                             completed = True
+                        except (asyncio.CancelledError, GeneratorExit):
+                            cancelled = True
+                            raise
                         except Exception as exc:
                             error_text = f"{type(exc).__name__}: {exc}"
                             raise
@@ -200,7 +211,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             _finish(
                                 "error" if error_text else "ok",
                                 error=error_text,
-                                completed=completed,
+                                completed=completed and not cancelled,
                             )
 
                     response.body_iterator = tracked_stream()
@@ -252,6 +263,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             nonlocal first_token_s
             error_text: str | None = None
             completed = False
+            cancelled = False
             seen_ptok = seen_ctok = seen_rtok = 0
 
             def _track_usage() -> None:
@@ -275,6 +287,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     yield sse_event(chunk)
                 yield "data: [DONE]\n\n"
                 completed = True
+            except (asyncio.CancelledError, GeneratorExit):
+                cancelled = True
+                raise
             except Exception as exc:
                 # Headers are already sent; close the stream and log.
                 error_text = f"{type(exc).__name__}: {exc}"
@@ -285,7 +300,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 _finish(
                     "error" if error_text else "ok",
                     error=error_text,
-                    completed=completed,
+                    completed=completed and not cancelled,
                 )
 
         response_headers = {
@@ -579,6 +594,15 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+async def request_metric_events_endpoint(request: Request) -> JSONResponse:
+    metrics: Metrics = request.app.state.metrics
+    try:
+        since = max(0, int(request.query_params.get("since", "0")))
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid since"}, status_code=400)
+    return JSONResponse(metrics.request_metric_events(since))
+
+
 async def usage_events_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     log = getattr(backend, "usage_events", None)
@@ -624,6 +648,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/healthz", health_endpoint, methods=["GET"]),
             Route("/health", health_endpoint, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
+            Route("/request-metric-events", request_metric_events_endpoint, methods=["GET"]),
             Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
             Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),

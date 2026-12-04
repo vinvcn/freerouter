@@ -4,6 +4,7 @@
 // named series; both forms are normalized here.
 function drawTtftEmpty(canvas) {
   hideChartTooltip(canvas);
+  canvas._chartHover = null;
   const {ctx, w, h} = prepare(canvas);
   ctx.fillStyle = "#8b949e"; ctx.font = "10px sans-serif";
   ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -108,6 +109,8 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
     ctx.fillStyle = "#8b949e"; ctx.font = tickFont; ctx.textAlign = "center";
     ctx.fillText(compact ? "TPS 0" : "TPS 0 · 窗口内无输出 tokens", left + plotW / 2, top + plotH - 5);
   }
+  // Compatibility for standalone chart consumers and minimal test harnesses.
+  // The full dashboard replaces this with its synchronized overlay handlers.
   canvas.onmousemove = event => {
     const pos = chartPoint(canvas, event);
     let nearest = null;
@@ -127,6 +130,17 @@ function drawTtftCombo(canvas, tpsSeries, ttftSeries, opts = {}) {
       `${shortDateTime(nearest.point[0])} · ${nearest.name || "TPS"} · ${value}`);
   };
   canvas.onmouseleave = () => hideChartTooltip(canvas);
+  canvas._chartHover = {
+    t0, t1, left, right, top, bottom, label: "窗口吞吐 / TTFT",
+    values: timestamp => [...tps, ...ttft].map(series => {
+      const point = series.values.reduce((nearest, item) =>
+        Math.abs(item[0] - timestamp) < Math.abs(nearest[0] - timestamp) ? item : nearest, series.values[0]);
+      const value = point.length >= 3
+        ? `${fmtTtftMs(point[1])} · ${point[2]} 条样本`
+        : `${Number(point[1]).toFixed(2)} tokens/s`;
+      return `${series.name || "TPS"} ${value}`;
+    }),
+  };
 }
 
 function drawTtftSpark(canvas, tpsPoints, ttftPoints, metrics) {
