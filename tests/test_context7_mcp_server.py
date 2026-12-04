@@ -104,6 +104,7 @@ async def test_remote_client_headers_and_tool_result_round_trip(monkeypatch):
         assert upstream._client is not None
     assert captured["headers"] == {"Authorization": "Bearer private-key"}
     assert captured["timeout"].read == 12
+    assert captured["trust_env"] is False
     assert upstream._client is None
     # Calls outside an explicit context are lazy, not an error.
     await upstream.call_tool("query-docs", {})

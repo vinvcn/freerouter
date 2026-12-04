@@ -38,7 +38,9 @@ class RemoteContext7:
         try:
             headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
             http_client = await stack.enter_async_context(
-                httpx2.AsyncClient(headers=headers, timeout=self.timeout)
+                httpx2.AsyncClient(
+                    headers=headers, timeout=self.timeout, trust_env=False,
+                )
             )
             transport = streamable_http_client(self.endpoint, http_client=http_client)
             return stack, await stack.enter_async_context(Client(transport))
