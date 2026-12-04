@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""FreeRouter release command; resolves its package from the immutable release."""
+
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from freerouter_release.cli import main  # noqa: E402
+
+raise SystemExit(main())

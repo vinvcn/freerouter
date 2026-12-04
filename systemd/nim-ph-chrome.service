@@ -6,13 +6,13 @@ Before=nim-openai.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+WorkingDirectory=__RELEASE__
 Environment=DISPLAY=:0
 Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
 Environment=NIM_PH_PROXY=http://127.0.0.1:17897
 Environment=NIM_PH_CHROME_PORT=9333
-ExecStart=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py start
-ExecStop=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py stop
+ExecStart=__RELEASE__/scripts/ph_chrome.py start
+ExecStop=__RELEASE__/scripts/ph_chrome.py stop
 TimeoutStartSec=120
 TimeoutStopSec=20
 # Chrome lives outside this one-shot's lifecycle; nim-stack.sh handles

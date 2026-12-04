@@ -51,8 +51,15 @@ async def test_no_proxy_keeps_environment_behaviour(monkeypatch) -> None:
     await client.close()
 
 
-def test_config_proxy_defaults_to_none() -> None:
+def test_config_library_default_keeps_environment_proxy() -> None:
     assert Config().proxy is None
+
+
+def test_cli_proxy_defaults_to_deployment_for_playground() -> None:
+    from nim_openai.__main__ import build_parser
+
+    args = build_parser().parse_args(["--backend", "playground"])
+    assert args.proxy is None  # resolved per-backend in main()
 
 
 def test_cli_proxy_argument() -> None:

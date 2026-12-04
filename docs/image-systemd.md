@@ -244,6 +244,16 @@ with access restricted to the operator.
 
 ## Isolated rehearsal result — 2026-12-01
 
+> Note (2026-12-03): "isolated" here refers to process/port isolation for the
+> images stack. After the 2026-12-03 incident (a rehearsal Deploy applied to
+> live user units — see `reports/incidents/2026-12-03-nim-stack-restart.md` in
+> the main checkout), all `freerouter-release` deploys run in sandbox mode by
+> default and never call `systemctl --user` unless the explicit
+> `--live-systemd` interlock is set. That interlock is not human authorization:
+> production changes must be run by a person in a separate session. Unit files
+> are installed only under the configured install dir; the legacy live
+> environment variable no longer enables this path.
+
 A zero-generation rehearsal was authorized and completed in this worktree using
 `21240–21269`, display `:13`, and the independent
 `.tmp/systemd-rehearsal/runtime`. Candidate unit files were installed only for

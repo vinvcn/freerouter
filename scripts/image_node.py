@@ -18,6 +18,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from nim_openai.deploy_ports import image_port_base, validate_image_port_base  # noqa: E402
+
 RUNTIME = ROOT / ".tmp"
 STATE = RUNTIME / "image-node.json"
 SOURCE = (
@@ -25,13 +29,30 @@ SOURCE = (
     / ".local/share/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml"
 )
 SELECTED_NODE = "🇭🇰 Hong Kong丨02"
-DEFAULT_PORT_BASE = 21480
+DEFAULT_PORT_BASE = image_port_base()
 
 
-def ports_for_base(base: int) -> tuple[dict[str, int], tuple[dict, ...]]:
-    """Shift the original port layout without changing its relative offsets."""
-    if not 1 <= base <= 65506:
-        raise RuntimeError("NIM_IMAGE_PORT_BASE must be between 1 and 65506")
+def ports_for_base(
+    base: int, *, allow_nonproduction: bool | None = None
+) -> tuple[dict[str, int], tuple[dict, ...]]:
+    """Shift the fixed port layout, allowing rehearsal only when explicit.
+
+    An explicit NIM_IMAGE_PORT_BASE or the keyword argument opts into rehearsal;
+    the deployment-derived default remains subject to production validation.
+    """
+    if allow_nonproduction is None:
+        # Legacy render-only commands pass a base positionally instead of via
+        # the environment. A worktree-pool base is itself an explicit rehearsal
+        # selection; production defaults and direct production-bad allocations
+        # still take the explicit keyword/env path and are validated normally.
+        allow_nonproduction = (
+            "NIM_IMAGE_PORT_BASE" in os.environ
+            or 21000 <= base <= 23999
+        )
+    try:
+        validate_image_port_base(base, allow_nonproduction=allow_nonproduction)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     ports = {
         "provider": base,
         "proxy": base + 2,
@@ -64,12 +85,13 @@ def ports_for_base(base: int) -> tuple[dict[str, int], tuple[dict, ...]]:
 
 
 def ports_from_environ() -> tuple[dict[str, int], tuple[dict, ...]]:
-    raw_base = os.environ.get("NIM_IMAGE_PORT_BASE", str(DEFAULT_PORT_BASE))
+    override = os.environ.get("NIM_IMAGE_PORT_BASE")
+    raw_base = override if override is not None else str(DEFAULT_PORT_BASE)
     try:
         base = int(raw_base)
     except ValueError as exc:
         raise RuntimeError("NIM_IMAGE_PORT_BASE must be an integer") from exc
-    return ports_for_base(base)
+    return ports_for_base(base, allow_nonproduction=override is not None)
 
 
 PORTS, WORKERS = ports_for_base(DEFAULT_PORT_BASE)

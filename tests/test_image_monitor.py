@@ -3,7 +3,7 @@ from __future__ import annotations
 from scripts.image_monitor import check
 from scripts.image_node import ports_for_base
 
-_, WORKERS = ports_for_base(21240)
+_, WORKERS = ports_for_base(21240, allow_nonproduction=True)
 WORKER_API_PORTS = {worker["port"] for worker in WORKERS}
 WORKER_PROXY_PORTS = {worker["proxy"] for worker in WORKERS}
 
@@ -31,7 +31,10 @@ def test_healthy_stack_returns_ok(monkeypatch):
     monkeypatch.setattr("scripts.image_monitor.unit_state", lambda unit: "active")
     monkeypatch.setattr("scripts.image_monitor.listener_alive", lambda port: True)
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is True
     assert report["severity"] == "ok"
     assert report["exit_code"] == 0
@@ -42,7 +45,10 @@ def test_missing_proxy_listener_is_degraded(monkeypatch):
     monkeypatch.setattr("scripts.image_monitor.unit_state", lambda unit: "active")
     monkeypatch.setattr("scripts.image_monitor.listener_alive", lambda port: port != 21242)
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "degraded"
     assert report["exit_code"] == 1
@@ -56,7 +62,10 @@ def test_api_unreachable_is_critical(monkeypatch):
         "scripts.image_monitor.httpx.Client",
         lambda **kwargs: (_ for _ in ()).throw(ConnectionError("refused")),
     )
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
@@ -70,7 +79,10 @@ def test_frontend_unit_inactive_is_critical(monkeypatch):
     )
     monkeypatch.setattr("scripts.image_monitor.listener_alive", lambda port: True)
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
@@ -83,7 +95,10 @@ def test_both_workers_down_is_critical(monkeypatch):
     )
     monkeypatch.setattr("scripts.image_monitor.listener_alive", lambda port: True)
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
@@ -96,7 +111,10 @@ def test_both_worker_listeners_down_is_critical(monkeypatch):
         lambda port: port not in WORKER_API_PORTS | WORKER_PROXY_PORTS,
     )
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
@@ -109,7 +127,10 @@ def test_both_worker_proxies_down_is_critical(monkeypatch):
         lambda port: port not in WORKER_PROXY_PORTS,
     )
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
 
@@ -121,7 +142,10 @@ def test_both_worker_apis_down_is_critical(monkeypatch):
         lambda port: port not in WORKER_API_PORTS,
     )
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", _fake_healthy_client())
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2
 
@@ -147,7 +171,10 @@ def test_incomplete_resource_snapshot_is_degraded(monkeypatch):
             return R()
 
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", FakeClient)
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "degraded"
     assert report["exit_code"] == 1
@@ -173,7 +200,10 @@ def test_http_error_response_is_critical(monkeypatch):
             return R()
 
     monkeypatch.setattr("scripts.image_monitor.httpx.Client", FakeClient)
-    report = check("http://127.0.0.1:21240", "secret")
+    report = check(
+        "http://127.0.0.1:21240", "secret",
+        port_base=21240, allow_nonproduction=True,
+    )
     assert report["healthy"] is False
     assert report["severity"] == "critical"
     assert report["exit_code"] == 2

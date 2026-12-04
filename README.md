@@ -223,7 +223,7 @@ listeners:
   - name: nim-openai-out
     type: mixed
     listen: 127.0.0.1
-    port: 17897
+    port: 8110
     proxy: "🇵🇭 Philippines丨01"
 ```
 
@@ -253,8 +253,8 @@ python3 scripts/ph_chrome.py recreate-tabs  # rebuild stuck tabs (stop the wrapp
 It launches a separate Chrome with:
 
 - `--user-data-dir=~/.local/share/nim-openai/chrome-ph-profile`
-- `--remote-debugging-port=9333`
-- `--proxy-server=http://127.0.0.1:17897`
+- `--remote-debugging-port=8100`
+- `--proxy-server=http://127.0.0.1:8110`
 
 Tabs are labeled with their public model and node. `NIM_PLAYGROUND_PAGES`
 selects enabled registry models; unverified models stay disabled. `start`
@@ -308,11 +308,11 @@ cd /home/pc/projects/intercept_nvidia_nim_web
 WS=$(cat ~/.local/share/nim-openai/ph-chrome.ws)
 python3 -m nim_openai --backend playground --port 8000 \
   --max-concurrency 2 \
-  --proxy http://127.0.0.1:17897 \
+  --proxy http://127.0.0.1:8110 \
   --cdp-transport ws --cdp-ws "$WS"
 ```
 
-`/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
+`/health` now includes `"proxy": "http://127.0.0.1:8110"`. Without `--proxy`,
 the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
 ### Hidden production display (Xvfb)
@@ -349,7 +349,7 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 |---|---|
 | `NIM_INSTANCE` | instance name, `<model>-<proxy-node>` |
 | `NIM_PORT` | wrapper listen port (`8000`, `8001`, …) |
-| `NIM_PH_CHROME_PORT` | Chrome CDP port (`9333`, `9334`, …) |
+| `NIM_PH_CHROME_PORT` | Chrome CDP port (`8100`, `8102`, …) |
 | `NIM_PH_PROXY` | proxy URL for this instance's Chrome and wrapper |
 | `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
 | `NIM_TAB_LABEL` | Playground tab title |
@@ -390,8 +390,8 @@ releases it immediately). Monitor probes never create or refresh affinity.
 |---|---|---|
 | `playground/moonshotai/kimi-k3.1-pro` | enabled | 8000 / 8001 / 8002 / 8003 |
 | `playground/z-ai/glm-5-3-flash` | disabled: upstream 504; no production wrappers | reserved 7901 / 7902 / 7903 / 7904 |
-| `playground/stepfun-ai/step-5-preview` | disabled by default; controller opt-in | 7911 / 7912 / 7913 / 7914 |
-| `playground/thinkingmachines/inkling-2-small` | disabled by default; controller opt-in | reserved 7921 / 7922 / 7923 / 7924 |
+| `playground/stepfun-ai/step-5-preview` | disabled by default; controller opt-in | 8201 / 8202 / 8204 / 8203 |
+| `playground/thinkingmachines/inkling-2-small` | disabled by default; controller opt-in | reserved 8211 / 8212 / 8214 / 8213 |
 | `nim/z-ai/glm-5.3-flash` | official NIM API pool | router only |
 | `nim/moonshotai/kimi-k3.1-pro` | official NIM API pool | router only |
 | `nim/nvidia/nemotron-3.5-super-vl-120b-a12b` | official NIM API pool | router only |
@@ -433,10 +433,10 @@ Current Chrome-owning instances:
 
 | Instance | Wrapper | Chrome CDP | Proxy listener |
 |---|---:|---:|---|
-| `kimi-k3.1-pro-ph01` | `8000` | `9333` | `17897` → 🇵🇭 Philippines丨01 |
-| `kimi-k3.1-pro-vietnam01` | `8001` | `9334` | `17898` → 🇻🇳 Vietnam丨01 |
-| `kimi-k3.1-pro-malaysia01` | `8002` | `9335` | `17899` → 🇲🇾 Malaysia丨01 |
-| `kimi-k3.1-pro-thailand01` | `8003` | `9336` | `17900` → 🇹🇭 Thailand丨01 |
+| `kimi-k3.1-pro-ph01` | `8000` | `8100` | `8110` → 🇵🇭 Philippines丨01 |
+| `kimi-k3.1-pro-vietnam01` | `8001` | `8102` | `8111` → 🇻🇳 Vietnam丨01 |
+| `kimi-k3.1-pro-malaysia01` | `8002` | `8103` | `8112` → 🇲🇾 Malaysia丨01 |
+| `kimi-k3.1-pro-thailand01` | `8003` | `8104` | `8113` → 🇹🇭 Thailand丨01 |
 
 | Unit | Type | Role |
 |---|---|---|
@@ -519,7 +519,7 @@ waiting, stop that node's wrappers and rebuild the tabs yourself:
 systemctl --user stop 'nim-openai@*' 'nim-playground@*'   # wrappers for this node
 NIM_INSTANCE=kimi-k3.1-pro-ph01 \
 NIM_INSTANCE_DIR=~/.local/share/nim-openai/instances/kimi-k3.1-pro-ph01 \
-NIM_PH_CHROME_PORT=9333 NIM_PH_PROXY=http://127.0.0.1:17897 \
+NIM_PH_CHROME_PORT=8100 NIM_PH_PROXY=http://127.0.0.1:8110 \
 scripts/ph_chrome.py recreate-tabs
 ```
 

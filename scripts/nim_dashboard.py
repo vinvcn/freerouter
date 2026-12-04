@@ -33,6 +33,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from nim_openai.deploy_ports import monitor_dashboard_url  # noqa: E402
 from nim_openai.models import model_by_public_id, model_for_instance  # noqa: E402
 from nim_openai.request_metrics import (  # noqa: E402
     FIELDS,
@@ -110,7 +111,7 @@ EGRESS_MONITOR_NODE_SCRIPT = Path(__file__).with_name(
     "egress_monitor_node.js"
 ).read_text(encoding="utf-8")
 EGRESS_MONITOR_URL = os.environ.get(
-    "NIM_EGRESS_MONITOR_URL", "http://127.0.0.1:21043"
+    "NIM_EGRESS_MONITOR_URL", monitor_dashboard_url()
 )
 OPENCODE_GO_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]

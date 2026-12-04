@@ -155,6 +155,10 @@ def test_operations_shell_respects_explicit_release_python(tmp_path: Path):
 
 def test_systemd_shell_respects_explicit_release_python(tmp_path: Path):
     runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    key = runtime / "image-api-key"
+    key.write_text("fixture-not-a-production-secret\n", encoding="utf-8")
+    key.chmod(0o600)
     units = tmp_path / "units"
     source = tmp_path / "subscription.yaml"
     source.write_text(

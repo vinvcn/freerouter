@@ -13,15 +13,17 @@ After=nim-xvfb.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
-EnvironmentFile=/home/pc/.local/share/nim-openai/instances/%i/env
-Environment=NIM_DISPLAY=:0
-Environment=NIM_XAUTHORITY=/run/user/1000/gdm/Xauthority
+WorkingDirectory=__RELEASE__
+EnvironmentFile=__RUNTIME__/instances/%i/env
+Environment=NIM_DISPLAY=:99
+Environment=NIM_XAUTHORITY=__RUNTIME__/xvfb/Xauthority
 Environment=DISPLAY=${NIM_DISPLAY}
 Environment=XAUTHORITY=${NIM_XAUTHORITY}
-ExecStartPre=/bin/sh -c 'test -s %h/.local/share/nim-openai/instances/%i/env'
-ExecStart=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py serve
-ExecStop=/home/pc/projects/intercept_nvidia_nim_web/scripts/ph_chrome.py stop
+ExecStartPre=/bin/sh -c 'test -s __RUNTIME__/instances/%i/env'
+ExecStart=__PYTHON__ __RELEASE__/scripts/ph_chrome.py serve
+ExecStop=__PYTHON__ __RELEASE__/scripts/ph_chrome.py stop
+StandardOutput=append:__LOGS__/ph-chrome.log
+StandardError=append:__LOGS__/ph-chrome.log
 TimeoutStartSec=120
 TimeoutStopSec=20
 KillMode=control-group

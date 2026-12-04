@@ -4,6 +4,11 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .deploy_ports import DEFAULT_NODE, text_wrapper_port
+
+
+DEFAULT_PORT = text_wrapper_port(DEFAULT_NODE)
+
 
 BUILDAPI_URL = (
     "https://buildapi.ngc.nvidia.com/v2/predict/models/"
@@ -22,7 +27,7 @@ DEFAULT_SEED = 0
 class Config:
     backend: str = "playground"
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = int(os.environ.get("NIM_PORT", str(DEFAULT_PORT)))
 
     # playground backend
     cdp_transport: str = "auto"  # auto | ws | harness
@@ -56,6 +61,8 @@ class Config:
         "NIM_MONITOR_PROBE_KEY"
     )
     max_concurrency: int = 2
+    # Only the Playground CLI supplies the deployment proxy; library users and
+    # the official NIM backend keep the historical environment-proxy default.
     proxy: str | None = None
     connect_timeout: float = 15.0
     read_timeout: float = 300.0

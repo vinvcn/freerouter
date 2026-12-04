@@ -18,6 +18,31 @@ import image_node
 from image_node import configure_egress, ports_for_base, wait_port
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ROOT = Path(os.environ.get("FREEROUTER_ROOT", ROOT))
+DEFAULT_RELEASE = Path(
+    os.environ.get("FREEROUTER_RELEASE", DEFAULT_ROOT / "current/images")
+)
+DEFAULT_RUNTIME = Path(
+    os.environ.get(
+        "FREEROUTER_RUNTIME_DIR",
+        os.environ.get("NIM_IMAGE_RUNTIME_DIR", DEFAULT_ROOT / "runtime/images"),
+    )
+)
+LEGACY_RUNTIME = os.environ.get("NIM_IMAGE_RUNTIME_DIR") and not os.environ.get(
+    "FREEROUTER_ROOT"
+)
+DEFAULT_CONFIG = Path(
+    os.environ.get(
+        "FREEROUTER_CONFIG_DIR",
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "config"),
+    )
+)
+DEFAULT_LOGS = Path(
+    os.environ.get(
+        "FREEROUTER_LOGS_DIR",
+        str(DEFAULT_RUNTIME) if LEGACY_RUNTIME else str(DEFAULT_ROOT / "logs"),
+    )
+)
 UNIT_NAMES = (
     "nim-image-xvfb.service",
     "nim-image-mihomo@1.service",
@@ -31,8 +56,18 @@ UNIT_NAMES = (
 
 
 def render_units(
-    root: Path, python: Path, base: int, display: str, runtime: Path
+    root: Path,
+    python: Path,
+    base: int,
+    display: str,
+    runtime: Path,
+    *,
+    config: Path | None = None,
+    logs: Path | None = None,
 ) -> dict[str, str]:
+    config = config or runtime
+    logs = logs or runtime
+    key = config / "image-api-key"
     ports, workers = ports_for_base(base)
     if not display.startswith(":") or not display[1:].isdigit():
         raise RuntimeError("NIM_IMAGE_DISPLAY must be a numeric display, such as :13")
@@ -47,6 +82,8 @@ def render_units(
         "SendSIGKILL=yes\n"
         "UMask=0077\n"
         "NoNewPrivileges=true\n"
+        f"StandardOutput=append:{logs}/images.log\n"
+        f"StandardError=append:{logs}/images.log\n"
     )
     units = {
         "nim-image-xvfb.service": f"""[Unit]
@@ -68,10 +105,10 @@ Wants=nim-image-worker@1.service nim-image-worker@2.service
 After=nim-image-worker@1.service nim-image-worker@2.service
 
 [Service]
-{common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {runtime}/image-api-key
+{common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {key}
 Environment=NIM_IMAGE_PORT_BASE={base}
-ExecStart={python} -m nim_openai.image_main --port {ports['provider']} --proxy http://127.0.0.1:{workers[0]['proxy']} --output-dir {runtime}/output --state-dir {runtime}/state/frontend --local-api-key-file {runtime}/image-api-key --chrome-profile {runtime / workers[0]['profile']},{runtime / workers[1]['profile']} --idle-freeze-after-s 120 --worker-url http://127.0.0.1:{workers[0]['port']} --worker-url http://127.0.0.1:{workers[1]['port']}
-ExecStartPost={python} {root}/scripts/image_probe.py --key-file {runtime}/image-api-key --wait 120
+ExecStart={python} -m nim_openai.image_main --port {ports['provider']} --proxy http://127.0.0.1:{workers[0]['proxy']} --output-dir {runtime}/output --state-dir {runtime}/state/frontend --local-api-key-file {key} --chrome-profile {runtime / workers[0]['profile']},{runtime / workers[1]['profile']} --idle-freeze-after-s 120 --worker-url http://127.0.0.1:{workers[0]['port']} --worker-url http://127.0.0.1:{workers[1]['port']}
+ExecStartPost={python} {root}/scripts/image_probe.py --key-file {key} --wait 120
 TimeoutStartSec=150
 
 [Install]
@@ -117,9 +154,9 @@ After=nim-image-chrome@{index}.service
 Before=nim-image-frontend.service
 
 [Service]
-{common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {runtime}/image-api-key
+{common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {key}
 Environment=NIM_IMAGE_PORT_BASE={base}
-ExecStart={python} -m nim_openai.image_main --port {worker['port']} --cdp-port {worker['cdp']} --proxy http://127.0.0.1:{worker['proxy']} --output-dir {runtime}/output --state-dir {runtime}/state/{worker['id']} --local-api-key-file {runtime}/image-api-key --chrome-profile {profile} --idle-freeze-after-s 120 --node-label {worker['node']}
+ExecStart={python} -m nim_openai.image_main --port {worker['port']} --cdp-port {worker['cdp']} --proxy http://127.0.0.1:{worker['proxy']} --output-dir {runtime}/output --state-dir {runtime}/state/{worker['id']} --local-api-key-file {key} --chrome-profile {profile} --idle-freeze-after-s 120 --node-label {worker['node']}
 """
     return units
 
@@ -184,17 +221,27 @@ def create_key(path: Path) -> None:
 def render(args: argparse.Namespace) -> None:
     reject_symlink_path(args.runtime)
     reject_symlink_path(args.unit_dir)
+    reject_symlink_path(args.config)
+    reject_symlink_path(args.logs)
     root = args.root.resolve()
     runtime = args.runtime.resolve()
     python = args.python.absolute()
     unit_dir = args.unit_dir.resolve()
-    for path in (root, runtime, python):
+    for path in (root, runtime, python, args.config, args.logs):
         if any(character.isspace() for character in str(path)):
             raise RuntimeError(f"unit path must not contain whitespace: {path}")
     real_unit_dir = (Path.home() / ".config/systemd/user").resolve()
     if unit_dir == real_unit_dir or real_unit_dir in unit_dir.parents:
         raise RuntimeError("render-only refuses to write the real user unit directory")
-    units = render_units(root, python, args.port_base, args.display, runtime)
+    units = render_units(
+        root,
+        python,
+        args.port_base,
+        args.display,
+        runtime,
+        config=args.config.resolve(),
+        logs=args.logs.resolve(),
+    )
     if set(units) != set(UNIT_NAMES):
         raise RuntimeError("unit set is incomplete")
 
@@ -219,15 +266,26 @@ def render(args: argparse.Namespace) -> None:
     finally:
         image_node.RUNTIME = previous_runtime
         image_node.SOURCE = previous_source
-    key = runtime / "image-api-key"
+    key = args.config.resolve() / "image-api-key"
+    private_directory(key.parent)
+    private_directory(args.logs.resolve())
     if not key.exists() and not key.is_symlink():
+        # Only the explicit unified-release contract may bootstrap a private
+        # key. Bare developer/test invocations must never create secret
+        # artifacts in the source checkout's config/ directory.
+        if "FREEROUTER_ROOT" not in os.environ:
+            raise RuntimeError(
+                f"missing private Images API key: {key}; provide a 0600 key in "
+                "a temporary runtime or set the explicit FREEROUTER_ROOT contract"
+            )
         create_key(key)
     require_private_file(key)
     if not key.read_text(encoding="utf-8").strip():
         raise RuntimeError(f"{key} must not be empty")
     for name, content in units.items():
-        write_rendered(unit_dir / name, content)
-        print(f"rendered {unit_dir / name}")
+        target = unit_dir / name
+        write_rendered(target, content)
+        print(f"rendered {target}")
 
 
 def wait_display(display: str, timeout: float = 30) -> None:
@@ -274,11 +332,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     render_parser = commands.add_parser("render-only")
-    render_parser.add_argument("--root", type=Path, default=ROOT)
-    render_parser.add_argument("--runtime", type=Path, default=ROOT / ".tmp")
+    render_parser.add_argument("--root", type=Path, default=DEFAULT_RELEASE)
+    render_parser.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
+    render_parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    render_parser.add_argument("--logs", type=Path, default=DEFAULT_LOGS)
     render_parser.add_argument("--unit-dir", type=Path, required=True)
     render_parser.add_argument("--python", type=Path, default=Path(sys.executable))
-    render_parser.add_argument("--port-base", type=int, default=21240)
+    render_parser.add_argument("--port-base", type=int, default=image_node.DEFAULT_PORT_BASE)
     render_parser.add_argument("--display", default=":13")
     render_parser.add_argument("--egress-source", type=Path)
     wait_parser = commands.add_parser("wait-port")

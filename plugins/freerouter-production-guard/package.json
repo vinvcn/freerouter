@@ -1,0 +1,23 @@
+{
+  "name": "freerouter-production-guard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenCode 2.2.5 anti-footgun guard for FreeRouter production resources",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./guard": "./guard.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node --check guard.js && node --check index.js && node --check cli.js && node --test test/*.test.js",
+    "list-rules": "node cli.js --list-rules",
+    "self-check": "node cli.js --self-check"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.2.1"
+  },
+  "engines": {
+    "node": ">=22.15"
+  }
+}

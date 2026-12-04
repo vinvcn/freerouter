@@ -48,7 +48,7 @@ def test_cache_key_canonicalizes_object_order_only():
 
 
 def test_principal_is_keyed_and_does_not_store_credential():
-    credential = "secret-api-key"
+    credential = "synthetic-secret-api-key"
     first = principal_id(SECRET, credential)
     assert first == hmac.new(SECRET, credential.encode(), hashlib.sha256).hexdigest()
     assert credential not in first

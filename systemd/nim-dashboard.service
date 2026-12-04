@@ -5,7 +5,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/pc/.pyenv/versions/3.13.14/bin/python3 /home/pc/projects/intercept_nvidia_nim_web/scripts/nim_dashboard.py
+WorkingDirectory=__RELEASE__
+Environment=NIM_INSTANCES_DIR=__RUNTIME__/instances
+Environment=NIM_DASHBOARD_PORT=__DASHBOARD_PORT__
+Environment=NIM_ROUTER_PORT=__ROUTER_PORT__
+Environment=NIM_LIFECYCLE_URL=http://127.0.0.1:__LIFECYCLE_PORT__
+Environment=NIM_EGRESS_MONITOR_URL=http://127.0.0.1:__MONITOR_PORT__
+Environment=NIM_IMAGE_URL=http://127.0.0.1:__IMAGE_PORT__
+Environment=NIM_IMAGE_API_KEY_FILE=__CONFIG__/image-api-key
+Environment=NIM_OPENCODE_GO_SETTINGS_FILE=__CONFIG__/opencode-go-settings.json
+Environment=FREEROUTER_DEPLOYMENT_CONFIG=__CONFIG__/deployment.json
+ExecStart=__PYTHON__ __RELEASE__/scripts/nim_dashboard.py
+StandardOutput=append:__LOGS__/dashboard.log
+StandardError=append:__LOGS__/dashboard.log
 Restart=on-failure
 RestartSec=5
 

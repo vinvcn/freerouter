@@ -7,11 +7,21 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=__ROOT__
+WorkingDirectory=__RELEASE__
 Environment=PYTHONUNBUFFERED=1
-ExecStartPre=/usr/bin/test -s %h/.local/share/nim-openai-lab/ttft-lab/continuous/nodes.json
-ExecStartPre=/usr/bin/test -s %h/.local/share/nim-openai/xvfb/Xauthority
+Environment=FREEROUTER_DEPLOYMENT_CONFIG=__DEPLOYMENT_CONFIG__
+Environment=TTFT_MONITOR_LAB=__LAB__
+Environment=TTFT_MONITOR_SOURCE=__SOURCE__
+Environment=TTFT_MONITOR_XAUTHORITY=__XAUTHORITY__
+Environment=TTFT_MONITOR_DASHBOARD_PORT=__DASHBOARD_PORT__
+Environment=TTFT_MONITOR_API_PORT=__API_PORT__
+Environment=TTFT_MONITOR_PROXY_PORTS=__PROXY_PORTS__
+Environment=TTFT_MONITOR_CHROME_PORTS=__CHROME_PORTS__
+ExecStartPre=/usr/bin/test -s __NODES__
+ExecStartPre=/usr/bin/test -s __XAUTHORITY__
 ExecStart=__PYTHON__ -m ttft_monitor serve
+StandardOutput=append:__LOGS__/monitor.log
+StandardError=append:__LOGS__/monitor.log
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=30

@@ -375,10 +375,10 @@ def load_image_node():
 def test_port_layout_can_shift_to_the_worktree_allocation(monkeypatch):
     module = load_image_node()
     assert module.PORTS == {
-        "provider": 21480, "proxy": 21482, "proxy_control": 21483, "cdp": 21509,
+        "provider": 8300, "proxy": 8302, "proxy_control": 8303, "cdp": 8329,
     }
-    assert [worker["port"] for worker in module.WORKERS] == [21484, 21485]
-    assert [worker["cdp"] for worker in module.WORKERS] == [21509, 21507]
+    assert [worker["port"] for worker in module.WORKERS] == [8304, 8305]
+    assert [worker["cdp"] for worker in module.WORKERS] == [8329, 8327]
 
     monkeypatch.setenv("NIM_IMAGE_PORT_BASE", "21240")
     ports, workers = module.ports_from_environ()

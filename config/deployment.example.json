@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "name": "freerouter",
+  "root": "/home/pc/services/freerouter",
+  "release_retention": 2,
+  "default_mode": "dry-run",
+  "components": {
+    "text": {
+      "current_link": "current/text",
+      "data_root": "state/text",
+      "runtime_root": "runtime/text",
+      "display": ":99",
+      "ports": {
+        "dashboard": 8010,
+        "router": 8011,
+        "lifecycle": 8012,
+        "cdp": {
+          "ph01": 8100,
+          "vietnam01": 8102,
+          "malaysia01": 8103,
+          "thailand01": 8104
+        },
+        "proxy": {
+          "ph01": 8110,
+          "vietnam01": 8111,
+          "malaysia01": 8112,
+          "thailand01": 8113
+        },
+        "wrappers": {
+          "playground/moonshotai/kimi-k3.1-pro": {
+            "ph01": 8000,
+            "vietnam01": 8001,
+            "malaysia01": 8002,
+            "thailand01": 8003
+          },
+          "playground/stepfun-ai/step-5-preview": {
+            "ph01": 8201,
+            "vietnam01": 8202,
+            "malaysia01": 8203,
+            "thailand01": 8204
+          },
+          "playground/thinkingmachines/inkling-2-small": {
+            "ph01": 8211,
+            "vietnam01": 8212,
+            "malaysia01": 8213,
+            "thailand01": 8214
+          }
+        }
+      },
+      "units": [
+        "nim-xvfb.service",
+        "nim-router.service",
+        "nim-dashboard.service",
+        "nim-lifecycle.service",
+        "nim-ph-chrome@.service",
+        "nim-openai@.service",
+        "nim-playground@.service"
+      ],
+      "external_dependencies": {
+        "kimaki_bridge": {
+          "managed": false,
+          "owner": "kimaki.service",
+          "listen": "172.25.0.1:8012",
+          "target": "127.0.0.1:8011",
+          "note": "Owned by Kimaki. Do not stop, reconfigure or restart it during freerouter releases."
+        }
+      }
+    },
+    "images": {
+      "current_link": "current/images",
+      "runtime_dir": "runtime/images",
+      "display": ":13",
+      "port_base": 8300,
+      "ports": {
+        "frontend": 8300,
+        "worker1_api": 8304,
+        "worker2_api": 8305,
+        "worker1_proxy": 8302,
+        "worker1_proxy_control": 8303,
+        "worker2_proxy": 8306,
+        "worker2_proxy_control": 8307,
+        "worker1_cdp": 8329,
+        "worker2_cdp": 8327
+      },
+      "units": [
+        "nim-image-xvfb.service",
+        "nim-image-mihomo@1.service",
+        "nim-image-mihomo@2.service",
+        "nim-image-chrome@1.service",
+        "nim-image-chrome@2.service",
+        "nim-image-worker@1.service",
+        "nim-image-worker@2.service",
+        "nim-image-frontend.service"
+      ],
+      "operations_units": [
+        "nim-image-monitor.service",
+        "nim-image-monitor.timer",
+        "nim-image-retention.service",
+        "nim-image-retention.timer"
+      ],
+      "retention_hours": 24,
+      "retention_execute": true
+    },
+    "monitor": {
+      "current_link": "current/monitor",
+      "runtime_dir": "runtime/monitor",
+      "enabled": false,
+      "ports": {
+        "dashboard": 8400,
+        "api": 8401,
+        "proxy": [8402, 8403, 8404],
+        "cdp": [8405, 8406, 8407]
+      },
+      "unit": "ttft-egress-monitor.service"
+    }
+  },
+  "policy": {
+    "production_port_range": [8000, 8999],
+    "forbidden_worktree_pool": [21000, 23999],
+    "reserved_out_of_band": [8020, 8021, 8080, 8088, 8090, 8101, 8200, 8501, 8766, 8787, 8848],
+    "deploy_lock": "state/deploy.lock",
+    "secrets_never_in_release": [
+      ".env",
+      "router.env",
+      "image-api-key",
+      "NIM_MONITOR_PROBE_KEY",
+      "NIM_API_KEYS",
+      "chrome profiles",
+      "browser cookies"
+    ]
+  }
+}

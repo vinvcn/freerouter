@@ -38,6 +38,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from nim_openai.cdp import CDPClient  # noqa: E402
+from nim_openai.deploy_ports import (  # noqa: E402
+    DEFAULT_NODE,
+    text_cdp_port,
+    text_proxy_url,
+)
 from nim_openai.models import PLAYGROUND_MODELS, PlaygroundModel  # noqa: E402
 from nim_openai.nebula_raf import (  # noqa: E402
     navigate_with_nebula_control,
@@ -59,6 +64,14 @@ def _env_str(key: str, default: str) -> str:
 # Instance-aware paths: when NIM_INSTANCE is set, all state lives under
 # instances/<name>/ so multiple instances never share runtime files.
 INSTANCE = os.environ.get("NIM_INSTANCE", "default")
+DEPLOYMENT_NODE = next(
+    (
+        node
+        for node in ("thailand01", "malaysia01", "vietnam01", "ph01")
+        if INSTANCE.endswith(f"-{node}")
+    ),
+    DEFAULT_NODE,
+)
 INSTANCE_DIR = Path(
     os.environ.get(
         "NIM_INSTANCE_DIR",
@@ -75,10 +88,10 @@ PROFILE_DIR = Path(
     )
 ).expanduser()
 DATA_DIR = PROFILE_DIR.parent
-DEBUG_PORT = int(os.environ.get("NIM_PH_CHROME_PORT", "9333"))
-PROXY_URL = os.environ.get(
-    "NIM_PH_PROXY", "http://127.0.0.1:17897"
+DEBUG_PORT = int(
+    os.environ.get("NIM_PH_CHROME_PORT", str(text_cdp_port(DEPLOYMENT_NODE)))
 )
+PROXY_URL = os.environ.get("NIM_PH_PROXY", text_proxy_url(DEPLOYMENT_NODE))
 PROXY_HOST = "127.0.0.1"
 PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1])
 INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")

@@ -51,12 +51,14 @@ if [ -f "$INSTANCE_ENV" ]; then
   PORT=$(grep -E '^NIM_PORT=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
   PROXY=$(grep -E '^NIM_PH_PROXY=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
 fi
+DEFAULT_PROXY=$(python3 -c \
+  'from nim_openai.deploy_ports import text_proxy_url; print(text_proxy_url())')
 PORT="${PORT:-8000}"
-PROXY="${PROXY:-http://127.0.0.1:17897}"
+PROXY="${PROXY:-$DEFAULT_PROXY}"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 CHROME_UNIT="nim-ph-chrome@${NODE_INSTANCE}.service"
 if [[ "$INSTANCE" == *"__"* ]]; then
-  WRAPPER_UNIT="nim-playground@$(systemd-escape "$INSTANCE").service"
+  WRAPPER_UNIT="nim-playground@$(systemd-escape --mangle "$INSTANCE")"
 else
   WRAPPER_UNIT="nim-openai@${INSTANCE}.service"
 fi
@@ -176,7 +178,7 @@ list_instances() {
     if [[ "$name" == *"__"* ]]; then
       node_name="kimi-k3.1-pro-${name%%__*}"
       chrome_st=$(systemctl --user is-active "nim-ph-chrome@${node_name}.service" 2>/dev/null || echo "-")
-      wrapper_st=$(systemctl --user is-active "nim-playground@$(systemd-escape "$name").service" 2>/dev/null || echo "-")
+      wrapper_st=$(systemctl --user is-active "nim-playground@$(systemd-escape --mangle "$name")" 2>/dev/null || echo "-")
     else
       chrome_st=$(systemctl --user is-active "nim-ph-chrome@${name}.service" 2>/dev/null || echo "-")
       wrapper_st=$(systemctl --user is-active "nim-openai@${name}.service" 2>/dev/null || echo "-")

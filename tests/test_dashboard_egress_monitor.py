@@ -188,7 +188,7 @@ def test_separate_monitor_page_and_http_proxy_preserve_main_routes(monitor_upstr
             assert text in html, text
         assert "__EGRESS_MONITOR_URL__" not in html
         assert "__EGRESS_MONITOR_PAGE__" not in html
-        assert "21043" not in html
+        assert "8400" not in html
         for forbidden in (
             'fetch("/api/egress-monitor/pause"', 'fetch("/api/egress-monitor/stop"',
             'id="monitor-stop"', 'id="monitor-switch"', "一键切换", "/api/stats",
@@ -203,7 +203,7 @@ def test_separate_monitor_page_and_http_proxy_preserve_main_routes(monitor_upstr
         ):
             assert text in diagnostics, text
         for forbidden in (
-            "__EGRESS_MONITOR_DIAGNOSTICS__", "/api/stats", "21043",
+            "__EGRESS_MONITOR_DIAGNOSTICS__", "/api/stats", "8400",
             "/api/egress-monitor/node?hours", 'method: "POST"',
             "/api/egress-monitor/pause", "/api/egress-monitor/stop",
         ):
@@ -217,7 +217,7 @@ def test_separate_monitor_page_and_http_proxy_preserve_main_routes(monitor_upstr
         ):
             assert text in node_page, text
         for forbidden in (
-            "__EGRESS_MONITOR_NODE__", "/api/stats", "21043", "/api/egress-monitor/state",
+            "__EGRESS_MONITOR_NODE__", "/api/stats", "8400", "/api/egress-monitor/state",
         ):
             assert forbidden not in node_page, forbidden
         with urllib.request.urlopen(
