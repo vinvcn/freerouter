@@ -216,6 +216,40 @@ async def test_stream_probe_redacts_credentials_from_transport_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 429])
+async def test_credential_probe_skips_error_body_only_when_requested(
+    monkeypatch, status,
+) -> None:
+    fake_clock(monkeypatch, [1.0, 1.1])
+
+    class BodyGuardResponse(FakeResponse):
+        async def aread(self) -> bytes:
+            raise AssertionError("credential test must not read the error body")
+
+        async def aiter_bytes(self):
+            raise AssertionError("credential test must not stream the error body")
+
+    response = BodyGuardResponse(
+        status, payload={"error": {"message": "synthetic-body-secret"}},
+    )
+    client = FakeClient(response)
+    result = await probe.measure_stream(
+        client, url="http://test", payload={}, headers={}, timeout=250,
+        skip_error_body=True,
+    )
+    assert result["http_status"] == status
+    assert "synthetic-body-secret" not in (result["error"] or "")
+
+    default = await probe.measure_stream(
+        FakeClient(FakeResponse(
+            status, payload={"error": {"message": "synthetic-body-secret"}},
+        )),
+        url="http://test", payload={}, headers={}, timeout=250,
+    )
+    assert default["error"] == "synthetic-body-secret"
+
+
+@pytest.mark.asyncio
 async def test_stream_probe_rejects_sse_error_before_done(monkeypatch) -> None:
     fake_clock(monkeypatch, [1.0, 1.2, 1.5])
     client = FakeClient(FakeResponse(chunks=(
