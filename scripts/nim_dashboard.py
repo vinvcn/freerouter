@@ -1906,21 +1906,29 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 },
                 **payload([scope]),
             })
-        # next recovery = soonest probe across cooling accounts; None if none.
+        # next recovery = soonest probe across cooling accounts only;
+        # available accounts have no pending probe and must not skew it.
         next_probe = min(
             (
                 a.get("next_recovery_probe_in_s")
                 for a in accounts_state.values()
-                if a.get("next_recovery_probe_in_s") is not None
+                if a.get("rate_limit_state", "available") != "available"
+                and a.get("next_recovery_probe_in_s") is not None
             ),
             default=None,
         )
+        probe = model_probe(model)
+        # A model is only "all available" when no account is cooling AND the
+        # latest model probe is not reporting an upstream/auth failure.
+        probe_status = probe.get("status") or "unknown"
         health = {
             "total_accounts": total_accounts,
             "cooling_accounts": cooling_accounts,
             "pool_exhausted": total_accounts > 0
             and cooling_accounts == total_accounts,
             "next_recovery_in_s": next_probe,
+            "probe_status": probe_status,
+            "probe_error": probe.get("error"),
         }
         nim_models.append({
             "id": model,
@@ -3181,17 +3189,24 @@ function modelHealthHTML(m) {
   const h = m.health;
   if (!h || !h.total_accounts) return "";
   if (h.pool_exhausted) {
-    const next = h.next_recovery_in_s != null ? ` · 最近恢复探测 ${formatCoverage(h.next_recovery_in_s)}` : "";
-    return `<div class="model-health-banner pool-exhausted" data-health="${esc(m.scope)}">
+    const next = h.next_recovery_in_s != null ? ` · 距下次恢复探测 ${formatCoverage(h.next_recovery_in_s)}` : "";
+    return `<div class="model-health-banner pool-exhausted">
       <span class="dot down"></span><strong>全账号冷却</strong> · ${h.cooling_accounts}/${h.total_accounts} 个账号限流中，自动路由已暂停${next}
     </div>`;
   }
   if (h.cooling_accounts > 0) {
-    return `<div class="model-health-banner cooling" data-health="${esc(m.scope)}">
+    return `<div class="model-health-banner cooling">
       <span class="dot warn"></span>${h.cooling_accounts}/${h.total_accounts} 个账号限流中 · 其余账号正常
     </div>`;
   }
-  return `<div class="model-health-banner healthy" data-health="${esc(m.scope)}">
+  // No account cooling, but the model probe may still report an upstream or
+  // auth failure — do not equate "not rate limited" with "healthy".
+  if (h.probe_status === "unhealthy") {
+    return `<div class="model-health-banner cooling">
+      <span class="dot warn"></span>${h.total_accounts} 个账号未限流 · 探测异常${h.probe_error ? `：${esc(h.probe_error)}` : ""}
+    </div>`;
+  }
+  return `<div class="model-health-banner healthy">
     <span class="dot ok"></span>${h.total_accounts} 个账号全部可用
   </div>`;
 }

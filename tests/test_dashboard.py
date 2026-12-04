@@ -874,6 +874,8 @@ def test_api_stats_builds_provider_hierarchy(dash, monkeypatch) -> None:
         "cooling_accounts": 1,
         "pool_exhausted": False,
         "next_recovery_in_s": 600.0,
+        "probe_status": "healthy",
+        "probe_error": None,
     }
     assert glm["probe"]["tps"] == 7.5 and glm["probe"]["ttft_ms"] == 420
     assert glm["probe"]["target"] == "@account-2"
@@ -936,6 +938,30 @@ def _health_account(state: str, probe_in: float | None) -> dict:
                 "pool_exhausted": False, "next_recovery_in_s": None,
             },
         ),
+        # "probing" (cooling + recovery in flight) still counts as cooling,
+        # because the account is not eligible for automatic routing.
+        (
+            {
+                "account-1": _health_account("probing", 60.0),
+                "account-2": _health_account("probing", 90.0),
+            },
+            {
+                "total_accounts": 2, "cooling_accounts": 2,
+                "pool_exhausted": True, "next_recovery_in_s": 60.0,
+            },
+        ),
+        # An available account with a stale next_probe must not skew the
+        # soonest-probe figure, which only aggregates cooling accounts.
+        (
+            {
+                "account-1": _health_account("available", 5.0),
+                "account-2": _health_account("cooling", 300.0),
+            },
+            {
+                "total_accounts": 2, "cooling_accounts": 1,
+                "pool_exhausted": False, "next_recovery_in_s": 300.0,
+            },
+        ),
     ],
 )
 def test_nim_model_health_rollup(dash, monkeypatch, accounts, expected) -> None:
@@ -956,7 +982,8 @@ def test_nim_model_health_rollup(dash, monkeypatch, accounts, expected) -> None:
     stats = dash.api_stats(1)
     nim = next(p for p in stats["providers"] if p["id"] == "nim")
     glm = nim["models"][0]
-    assert glm["health"] == expected
+    for key, value in expected.items():
+        assert glm["health"][key] == value, key
 
 
 def test_probe_metrics_hierarchy_is_separate_from_business(dash, monkeypatch) -> None:
