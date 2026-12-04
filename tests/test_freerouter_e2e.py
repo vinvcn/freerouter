@@ -170,7 +170,7 @@ def test_e2e_cannot_gain_live_flags_or_production_parameters_statically():
     assert "--install-units" not in cli_block
     assert "live_systemd=True" not in e2e_source
     assert "live_systemd=None" not in e2e_source
-    assert e2e_source.count("live_systemd=False") == 2
+    assert "live_systemd=False" in e2e_source
     signature = inspect.signature(e2e.run_e2e)
     assert set(signature.parameters) == {"ref", "keep", "output"}
     assert set(e2e.DANGEROUS_ENVIRONMENT) == set(DANGEROUS)

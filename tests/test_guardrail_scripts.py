@@ -152,6 +152,19 @@ def test_secret_paths_staged_unstaged_and_untracked(tmp_path: Path) -> None:
         assert "example\n" not in result.stderr
 
 
+def test_probe_key_and_unreviewable_binary_fail_closed(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "probe.env").write_text("NIM_MONITOR_PROBE_KEY=not-a-real-production-key\n")
+    result = _gate(repo)
+    assert result.returncode == 1
+    assert "not-a-real-production-key" not in result.stdout + result.stderr
+    (repo / "probe.env").unlink()
+    (repo / "blob.bin").write_bytes(b"binary\0unscanned")
+    result = _gate(repo)
+    assert result.returncode == 1
+    assert "binary-content-requires-manual-review" in result.stderr
+
+
 def test_staged_secret_survives_clean_worktree_and_content_is_omitted(
     tmp_path: Path,
 ) -> None:

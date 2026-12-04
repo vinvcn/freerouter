@@ -370,6 +370,62 @@ def _assert_installs(config: DeploymentConfig, release_id: str) -> int:
     return count
 
 
+def _exercise_failure_recovery(
+    config: DeploymentConfig, release_id: str, previous_id: str
+) -> dict:
+    """Inject one real file-copy failure after the pointer has changed."""
+    manager = ReleaseManager(
+        config,
+        unit_install_dir=config.root / "installed-units",
+        live_systemd=False,
+    )
+    original_copy = manager.runner.copy_file
+    attempted = []
+
+    def fail_after_pointer(source, destination):
+        attempted.append(str(destination))
+        if Path(source) == config.unit_dir("text", release_id) / "nim-router.service":
+            raise RuntimeError("injected e2e copy failure")
+        return original_copy(source, destination)
+
+    manager.runner.copy_file = fail_after_pointer
+    try:
+        manager.deploy(release_id, ("text",), apply=True, install_units=True)
+    except RuntimeError as exc:
+        require("injected e2e copy failure" in str(exc), "unexpected recovery failure")
+    else:
+        raise SandboxAssertionError("failure injection did not fail the deployment")
+    require(attempted, "injected failure never reached unit installation")
+    require(
+        config.current("text").resolve() == config.release(previous_id),
+        "failed deploy did not restore the previous pointer",
+    )
+    require(
+        config.managed_units("text"),
+        "managed instance fixture missing during failure recovery",
+    )
+    for name in manager.renderer.rendered_units(previous_id, "text"):
+        expected = config.unit_dir("text", previous_id) / name
+        installed = config.root / "installed-units" / name
+        require(installed.read_bytes() == expected.read_bytes(), f"recovery drift: {name}")
+    transactions = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (config.root / "state/transactions").glob("*.json")
+    ]
+    recovered = [
+        item for item in transactions
+        if item["status"] == "rolled_back" and item["operation"] == "deploy"
+    ]
+    require(recovered, "no rolled_back transaction was persisted")
+    return {
+        "status": "rolled_back",
+        "pointer_restored": True,
+        "installed_units_restored": True,
+        "zero_systemd": True,
+        "injected_failure": "unit copy after pointer switch",
+    }
+
+
 def run_e2e(
     ref: str = "HEAD",
     *,
@@ -485,6 +541,7 @@ def run_e2e(
             "rollback pointers do not select the previous release",
         )
         installed_count = _assert_installs(config, previous_id)
+        failure_recovery = _exercise_failure_recovery(config, release_id, previous_id)
         real_units = live_unit_dir().resolve()
         install_dir = manager.install_dir.resolve()
         require(
@@ -518,6 +575,7 @@ def run_e2e(
                 "ports": ports,
                 "deploy": deploy,
                 "rollback": rollback,
+                "failure_recovery": failure_recovery,
                 "assertions": {
                     "status": "passed",
                     "build_from_commit": True,
@@ -529,6 +587,7 @@ def run_e2e(
                     "installed_units": installed_count,
                     "deploy_pointers_verified": True,
                     "rollback_pointers_verified": True,
+                    "failure_recovery_verified": True,
                     "sandbox_install_content_verified": True,
                     "claimed_port_range": list(SANDBOX_PORTS),
                     "configured_port_count": len(ports),

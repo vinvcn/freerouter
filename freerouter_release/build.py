@@ -181,11 +181,31 @@ class ReleaseBuilder:
             files = release_files(destination)
             manifest = "".join(f"{sha256(destination / name)}  {name}\n" for name in files)
             self.runner.write_text(destination / "SHA256SUMS", manifest)
+            if not skip_venv:
+                metadata["runtime_inventory"] = self._runtime_inventory(destination)
+                self.runner.write_json(destination / "release.json", metadata)
             metadata["source_files"] = len(files)
             return metadata
         except BaseException:
             self.runner.remove_tree(destination)
             raise
+
+    @staticmethod
+    def _runtime_inventory(destination: Path) -> dict:
+        """Fingerprint generated venv metadata without hashing host symlinks.
+
+        The virtualenv is rebuilt, not immutable source. Package METADATA files
+        still provide a useful tamper check and complete package inventory.
+        """
+        packages = {}
+        for metadata_path in sorted(destination.glob(".venv/lib/python*/site-packages/*.dist-info/METADATA")):
+            relative = metadata_path.relative_to(destination).as_posix()
+            packages[relative] = sha256(metadata_path)
+        return {
+            "python_executable": ".venv/bin/python",
+            "package_metadata": packages,
+            "scope": "generated virtualenv; host interpreter symlinks are platform-owned",
+        }
 
     def _build_venv(self, destination: Path, lock: Path) -> None:
         self.runner.run([sys.executable, "-m", "venv", str(destination / ".venv")])
@@ -221,6 +241,18 @@ def verify_release_integrity(release: Path) -> dict:
             errors.append(f"checksum mismatch: {name}")
     if sha256(release / "requirements.lock") != metadata["dependencies"]["sha256"]:
         errors.append("dependency lock hash does not match release.json")
+    if metadata.get("virtualenv"):
+        inventory = metadata.get("runtime_inventory") or {}
+        expected_packages = inventory.get("package_metadata") or {}
+        if inventory.get("python_executable") != ".venv/bin/python" or not expected_packages:
+            errors.append("generated virtualenv package inventory is missing")
+        actual_packages = {
+            path.relative_to(release).as_posix(): sha256(path)
+            for path in release.glob(".venv/lib/python*/site-packages/*.dist-info/METADATA")
+            if path.is_file() and not path.is_symlink()
+        }
+        if actual_packages != expected_packages:
+            errors.append("generated virtualenv package metadata drift")
     if errors:
         raise RuntimeError("release integrity failed: " + "; ".join(errors))
     return {"ok": True, "files": len(manifest), "release": metadata}

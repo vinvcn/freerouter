@@ -183,6 +183,16 @@ test("real Shell workdir field resolves production writes and stays compatible w
   }).decision, "deny");
 });
 
+test("env -C and git -C use command semantics without blocking source reads", async () => {
+  const production = "/home/pc/services/freerouter";
+  assert.equal(await shell(`env -C ${production} sh -c 'printf changed > current/text'`), "deny");
+  assert.equal(await shell(`env --chdir=${production} printf changed > relative-output`), "deny");
+  assert.equal(await shell(`git -C ${production} status --short`), "allow");
+  assert.equal(await shell(`git --git-dir ${production}/.git show HEAD:README.md`), "allow");
+  assert.equal(await shell(`cp ${production}/config/deployment.json /tmp/opencode/inspection.json`), "allow");
+  assert.equal(await shell(`cp /tmp/opencode/inspection.json ${production}/config/deployment.json`), "deny");
+});
+
 test("shell writes through production paths and production cwd deny", async () => {
   assert.equal(await shell("cp /tmp/sandbox/file /home/pc/services/freerouter/file"), "deny");
   assert.equal(await shell("tee /home/pc/.config/systemd/user/freerouter.service"), "deny");

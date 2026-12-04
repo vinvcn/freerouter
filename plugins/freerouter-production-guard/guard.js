@@ -374,8 +374,48 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
   const text = args.join(" ");
   const name = executable(args[0] ?? "");
   if (name === "git") {
-    const subcommand = args.slice(1).find((token) => !token.startsWith("-"));
-    if (["status", "diff", "log", "show", "rev-parse", "ls-files", "grep", "blame", "branch", "remote", "describe"].includes(subcommand)) return ALLOW;
+    let subcommand;
+    for (let index = 1; index < args.length; index += 1) {
+      const token = args[index];
+      if (["-C", "--git-dir", "--work-tree", "-c", "--exec-path"].includes(token)) {
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("-") || token.includes("=")) continue;
+      subcommand = token;
+      break;
+    }
+    if (["status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "grep", "blame", "branch", "remote", "describe"].includes(subcommand)) return ALLOW;
+  }
+  if (["cp", "scp", "install"].includes(name)) {
+    // Source reads are safe; only the final destination is a write target.
+    // Preserve this narrow rule so copying a production file to /tmp remains
+    // possible for inspection, never the reverse.
+    const operands = [];
+    for (let index = 1; index < args.length; index += 1) {
+      const token = args[index];
+      if (["-t", "--target-directory", "--backup", "--suffix"].includes(token)) {
+        if (["-t", "--target-directory"].includes(token)) operands.push(args[index + 1]);
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("--target-directory=")) {
+        operands.push(valueAfterEquals(token));
+      } else if (!token.startsWith("-")) {
+        operands.push(token);
+      }
+    }
+    const destination = operands.at(-1);
+    if (!destination || destination.includes("$") || destination.includes("`")) {
+      return deny("unresolved-suspicious", "Copy destination cannot be resolved safely.");
+    }
+    for (const source of operands.slice(0, -1)) {
+      if (typeof source === "string" && /[$`]/.test(source)) {
+        return deny("unresolved-suspicious", "Copy source cannot be resolved safely.");
+      }
+    }
+    const result = protectedPath(destination, cwd, fsApi);
+    return result ? deny(result === "protected" ? "production-write" : "unresolved-suspicious", "Copy destination targets production or cannot be resolved.") : ALLOW;
   }
   const writing = UNSAFE_WRITE_COMMANDS.has(name) ||
     args.some((token) => token === ">" || token.startsWith(">") ||
@@ -422,16 +462,55 @@ function shellWriteDecision(args, cwd, fsApi, indirect) {
 }
 
 function scanSegment(segment, cwd, fsApi, inheritedIndirect = false) {
-  const { args, nested, suspicious } = unwrap(segment);
+  let effectiveCwd = cwd;
+  const unwrapped = unwrap(segment);
+  let { args } = unwrapped;
+  const { nested, suspicious } = unwrapped;
+  // GNU env can change directory before executing its payload. Inspect the raw
+  // prefix too: unwrap() intentionally removes wrapper options from its args.
+  if (executable(segment[0] ?? "") === "env") {
+    for (let index = 1; index < segment.length; index += 1) {
+      const token = segment[index];
+      if (["-C", "--chdir"].includes(token)) {
+        const target = segment[index + 1];
+        if (!target || target.includes("$") || target.includes("`")) {
+          return deny("unresolved-suspicious", "env -C has no statically resolvable directory.");
+        }
+        effectiveCwd = path.resolve(effectiveCwd, target);
+        break;
+      }
+      if (token.startsWith("--chdir=")) {
+        const target = valueAfterEquals(token);
+        if (!target || target.includes("$") || target.includes("`")) {
+          return deny("unresolved-suspicious", "env --chdir has no statically resolvable directory.");
+        }
+        effectiveCwd = path.resolve(effectiveCwd, target);
+        break;
+      }
+      if (token === "--") break;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+      if (token.startsWith("-")) continue;
+      break;
+    }
+  }
+  if (effectiveCwd !== cwd && protectedPath(effectiveCwd, "/", fsApi) === "protected" &&
+      /(?:^|\s)sh\s+-c\s/.test(segment.join(" "))) {
+    return deny("production-write", "env -C enters production before a nested shell payload.");
+  }
   if (!args.length) return ALLOW;
   const environment = releaseDecision(segment);
   if (environment.decision === "deny") return environment;
   if (suspicious) return deny("unresolved-suspicious", "Shell wrapper or privilege escalation prevents safe command analysis.");
   for (const command of nested) {
-    const result = scanShell(command, cwd, fsApi, true);
+    const result = scanShell(command, effectiveCwd, fsApi, false);
     if (result.decision === "deny") return result;
   }
-  if (nested.length) return ALLOW;
+  if (nested.length) {
+    if (protectedPath(effectiveCwd, "/", fsApi) === "protected") {
+      return deny("production-write", "A shell payload runs from a production directory after env -C.");
+    }
+    return shellWriteDecision(["sh", "-c", ...nested], effectiveCwd, fsApi, true);
+  }
   const name = executable(args[0] ?? "");
   if (name === "cd") {
     if (!args[1] || args[1].includes("$") || args[1].includes("`")) {
@@ -468,7 +547,7 @@ function scanSegment(segment, cwd, fsApi, inheritedIndirect = false) {
   if (["dbus-send", "gdbus", "busctl", "qdbus", "dbus"].includes(name)) return dbusDecision(args, indirect);
   for (const decision of [
     processDecision(args, indirect), releaseDecision(args), clashDecision(args),
-    shellWriteDecision(args, cwd, fsApi, indirect),
+    shellWriteDecision(args, effectiveCwd, fsApi, indirect),
   ]) {
     if (decision.decision === "deny") return decision;
   }

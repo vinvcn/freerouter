@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import struct
 import subprocess
 import sys
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
@@ -34,7 +36,7 @@ _PRIVATE_KEY_NAME_RE = re.compile(
 _ASSIGNMENT_RE = re.compile(
     r"^[\t ]*(?:export[\t ]+)?[\"']?"
     r"(?:(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|API_KEYS|ACCESS_TOKEN|AUTH_TOKEN|"
-    r"REFRESH_TOKEN|SECRET|CLIENT_SECRET|PASSWORD|PASSWD|CREDENTIAL|"
+    r"REFRESH_TOKEN|SECRET|CLIENT_SECRET|PASSWORD|PASSWD|CREDENTIAL|NIM_MONITOR_PROBE_KEY|"
     r"PRIVATE_KEY)|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
     r"password|passwd|private[_-]?key|credential)"
     r"[\"']?[\t ]*[:=][\t ]*"
@@ -43,7 +45,7 @@ _ASSIGNMENT_RE = re.compile(
     r"|"
     r"^[\t ]*(?:export[\t ]+)?"
     r"(?:(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|API_KEYS|ACCESS_TOKEN|AUTH_TOKEN|"
-    r"REFRESH_TOKEN|SECRET|CLIENT_SECRET|PASSWORD|PASSWD|CREDENTIAL|"
+    r"REFRESH_TOKEN|SECRET|CLIENT_SECRET|PASSWORD|PASSWD|CREDENTIAL|NIM_MONITOR_PROBE_KEY|"
     r"PRIVATE_KEY)|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|"
     r"password|passwd|private[_-]?key|credential)"
     r"[\t ]*[:=][\t ]*(?P<bare>[^\s,;#\r\n]+)[\t ]*(?:#.*)?$",
@@ -246,6 +248,37 @@ def _read_index_blob(root: Path, object_id: str) -> bytes | None:
     return result.stdout
 
 
+def _binary_is_metadata_only(data: bytes) -> bool:
+    """Accept pixel-only PNGs after inspecting every textual metadata chunk."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    seen_end = False
+    while offset + 12 <= len(data):
+        size = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind = data[offset + 4:offset + 8]
+        end = offset + 12 + size
+        if end > len(data):
+            return False
+        payload = data[offset + 8:offset + 8 + size]
+        if kind in {b"tEXt", b"zTXt", b"iTXt"}:
+            if kind == b"zTXt":
+                _, separator, compressed = payload.partition(b"\0")
+                if not separator or len(compressed) < 2:
+                    return False
+                try:
+                    payload = zlib.decompress(compressed[1:])
+                except zlib.error:
+                    return False
+            if content_rules(payload, "metadata.txt"):
+                return False
+        offset = end
+        if kind == b"IEND":
+            seen_end = True
+            break
+    return seen_end and offset == len(data)
+
+
 def _read_worktree(root: Path, path: str) -> bytes | None:
     candidate = root.joinpath(*PurePosixPath(path).parts)
     try:
@@ -284,8 +317,8 @@ def _clean_scalar(raw: str) -> str:
 
 
 def content_rules(data: bytes | None, path_text: str = "") -> list[str]:
-    """Scan at most one small text file; never return matched secret material."""
-    if data is None or len(data) > MAX_CONTENT_BYTES or b"\0" in data:
+    """Scan one text file; never return matched secret material."""
+    if data is None or b"\0" in data:
         return []
     try:
         text = data.decode("utf-8")
@@ -374,10 +407,22 @@ def scan(root: Path) -> tuple[list[Finding], int, list[str]]:
                 continue
             blob = _read_index_blob(root, object_id)
             if blob is None:
-                skipped.append(f"{path}:{source}:oversized-content-not-scanned")
-            else:
+                streamed = _run_git(root, "cat-file", "blob", object_id)
+                if streamed.returncode:
+                    raise RuntimeError(_error_message("git cat-file blob", streamed))
+                blob = streamed.stdout
+            if _binary_is_metadata_only(blob):
                 checked += 1
-                add(path, source, content_rules(blob, path), content=True)
+            elif b"\0" in blob:
+                skipped.append(f"{path}:{source}:binary-content-requires-manual-review")
+            else:
+                try:
+                    blob.decode("utf-8")
+                except UnicodeDecodeError:
+                    skipped.append(f"{path}:{source}:non-utf8-content-requires-manual-review")
+                else:
+                    checked += 1
+                    add(path, source, content_rules(blob, path), content=True)
 
         worktree_sources = sources.intersection({"unstaged", "untracked"})
         # Also inspect a tracked file with local changes even when it is staged.
@@ -388,12 +433,24 @@ def scan(root: Path) -> tuple[list[Finding], int, list[str]]:
             source = "untracked" if "untracked" in worktree_sources else "unstaged"
             add(path, source, rules, content=False)
             if data is None:
-                skipped.append(
-                    f"{path}:{source}:oversized-symlink-or-missing-content-not-scanned"
-                )
-            else:
-                checked += 1
-                add(path, source, content_rules(data, path), content=True)
+                candidate = root.joinpath(*PurePosixPath(path).parts)
+                if candidate.is_symlink() or not candidate.is_file():
+                    skipped.append(f"{path}:{source}:symlink-or-missing-content-not-scanned")
+                else:
+                    data = candidate.read_bytes()
+            if data is not None:
+                if _binary_is_metadata_only(data):
+                    checked += 1
+                elif b"\0" in data:
+                    skipped.append(f"{path}:{source}:binary-content-requires-manual-review")
+                else:
+                    try:
+                        data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        skipped.append(f"{path}:{source}:non-utf8-content-requires-manual-review")
+                    else:
+                        checked += 1
+                        add(path, source, content_rules(data, path), content=True)
     return findings, checked, sorted(set(skipped))
 
 
@@ -419,14 +476,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = {
-        "status": "FAIL" if findings else "PASS",
+        "status": "FAIL" if findings or skipped else "PASS",
         "git_root": str(root),
         "files_scanned": checked,
         "findings": [asdict(finding) for finding in findings],
         "skipped": skipped,
         "limits": {
             "max_content_bytes": MAX_CONTENT_BYTES,
-            "content": "small UTF-8 text only; values are never printed",
+            "content": "UTF-8 text and PNG metadata; other binary files fail closed; values never printed",
         },
     }
     if args.json:
@@ -438,12 +495,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"{finding.rule}: {finding.detail}",
                 file=sys.stderr,
             )
+        for skipped_item in skipped:
+            print(f"UNREVIEWED ARTIFACT: {skipped_item}", file=sys.stderr)
         print(
             f"secret-artifact gate: {report['status']} "
-            f"({len(findings)} findings; {checked} content snapshots checked)",
-            file=sys.stderr if findings else sys.stdout,
+            f"({len(findings)} findings; {len(skipped)} skipped; "
+            f"{checked} content snapshots checked)",
+            file=sys.stderr if findings or skipped else sys.stdout,
         )
-    return int(bool(findings))
+    return int(bool(findings or skipped))
 
 
 if __name__ == "__main__":

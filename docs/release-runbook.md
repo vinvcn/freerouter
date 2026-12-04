@@ -62,10 +62,17 @@ $R/bin/freerouter-release verify <release-id>
   rollback 写入也有独立联锁；不带 live 时，即使不传 `--install-units` 也不会改
   `current/*`、创建 Release 或写事务。临时 `--root` 的 sandbox 不受影响。
 - live 模式下 `install_units` 行为不变：按各 unit 之前的 enabled/active 状态
-  恢复（operations units 先 stop 后恢复、monitor 永远不 enable）。
+  恢复（operations units 先 stop 后恢复、monitor 永远不 enable）。实际 text
+  wrapper/Chrome 实例从受管 `runtime/text/instances/*/env` 派生，使用 systemd
+  转义名纳入同一事务；不根据宽泛 `nim-*` 通配符推断或重启无关服务。
+- 切换到不同 Release 前会检查目标端口占用；有占用时在写 Release 文件、指针或
+  unit 前失败。重复应用当前 Release 可重启其自身监听。部署后的预期监听属于
+  成功条件，不再记为端口冲突。
 - 三通道独立；Monitor 默认不发布、不启用。
 - 失败仅回滚本次已变更组件；旧指针、unit、启停状态存于 `state/transactions/`
-  （含 `unit_actions`：`live` / `skipped-sandbox` / `not-requested`）。
+  （含 `unit_actions`：`live` / `skipped-sandbox` / `not-requested`）。文件恢复
+  成功不代表 live systemd 必然恢复成功；任何恢复异常都记录为 `recovery_failed`，
+  必须停止扩张并由人工按事务逐项核验，不能宣称事务具有无条件回滚保证。
 - 回滚：`rollback --to <release-id> --components <...> --apply --live-systemd`，不删除任何数据。
 
 ## 3. 首次生产迁移（一次性维护窗口）
@@ -75,7 +82,7 @@ $R/bin/freerouter-release verify <release-id>
 1. 从干净 commit 构建候选 Release，记录 `release.json` 与 SHA256。
 2. 全量 ruff＋pytest、systemd 严格校验通过。
 3. 隔离 runtime 完成 render/dry-run/rollback 演练。
-4. 数据复制：`~/.local/share/nim-openai` → `runtime/text`＋`state/text`；`/home/pc/services/nim-images/runtime` → `runtime/images`；Monitor 数据 → `runtime/monitor`。哈希与权限校验通过，旧目录保留。
+4. 数据复制：`~/.local/share/nim-openai` → `runtime/text`＋`state/text`；`/home/pc/services/nim-images/runtime` → `runtime/images`；Monitor 数据 → `runtime/monitor`。`router.env`、NIM/OpenCode Go provider settings 与 Image key 另复制到私有 `config/`（`0600`），保留时间戳备份。哈希与权限校验通过，旧目录保留。`scripts/migrate-production-data.sh` 默认 dry-run，真实 root 的 `--apply` 同样带防误操作联锁；它不属于人工上线授权。
 
 维护窗口执行顺序：
 
@@ -95,7 +102,7 @@ $R/bin/freerouter-release verify <release-id>
 ## 4. 上线 Go/No-Go 清单（D0）
 
 - [ ] 三通道 dry-run 全绿，回滚演练通过。
-- [ ] 进程 Release ID 可查；无“路径即版本”。
+- [ ] `current/*` 解析到预期 Release ID，`release.json` 与事务记录一致；运行进程路径通过 `current` 定位（尚无异步进程内版本查询接口）。
 - [ ] 端口矩阵与本文件一致；`8101` 等带外端口未被使用。
 - [ ] 生产监听不再占用 `21000–23999`。
 - [ ] Image `8300` 全链路（前端/worker/代理/CDP/Dashboard/监控）一致。
@@ -143,9 +150,20 @@ node plugins/freerouter-production-guard/cli.js --self-check
 bash scripts/install-guardrail-hooks.sh --dry-run
 ```
 
-`e2e-run` 只验证文件级 build/render/deploy/rollback，使用缩减的沙箱拓扑和
-`21720–21749` 配置端口，不启动 Chrome/mihomo/Xvfb、不监听端口、不验证真实服务。
-`--ref HEAD` 只归档 commit；验收未提交修复时必须先形成候选 commit 并记录其哈希。
+`e2e-run` 只验证文件级 build/render/deploy/rollback，以及一次“切指针后复制 unit
+失败”的故障恢复，使用缩减的沙箱拓扑和 `21720–21749` 配置端口，不启动
+Chrome/mihomo/Xvfb、不监听端口、不验证真实服务。`--ref HEAD` 只归档 commit；验收
+未提交修复时必须先形成候选 commit 并记录其哈希。开发中的 rehearsal 可显式覆盖
+renderer 脚本；最终验收必须在干净工作树上运行，使这些脚本与候选 commit 完全一致。
+
+`SHA256SUMS` 覆盖 Release 源文件与 `requirements.lock`。生成 venv 不是逐文件不可变
+源码：宿主解释器 symlink 属于平台；`release.json` 另记录 lock 哈希与安装包的
+`*.dist-info/METADATA` 哈希，部署前检查包元数据漂移，不能据此宣称覆盖 venv 内全部
+可执行内容。密钥扫描检查 UTF-8 文本与 PNG 文本元数据；其他二进制、非 UTF-8 或不可读
+内容会列为未审查并使闸门失败，不会以 skipped 继续 PASS。
+
+隔离快照/journal 比较仅是有限窗口佐证：无法发现“修改后恢复”，记录缺失也不等于
+绝对零副作用。它不替代独立 Linux 用户、OS 沙箱或真实环境验收。
 
 ### 尚未由仓库自动完成
 
@@ -161,3 +179,6 @@ bash scripts/install-guardrail-hooks.sh --dry-run
 - Image worker 故障不牵连 peer；Xvfb/mihomo 失联走既有 `BindsTo` 链。
 - 外部告警未配置前，Image 监控仅写 journal，不承诺 pager。
 - 旧 Release 由显式清理命令处理，默认保留最近 2 个。
+- `systemd/nim-openai.service` 与 `systemd/nim-ph-chrome.service` 是 legacy 手工入口，
+  仍引用 `17897/9333`；统一渲染器不使用这两个模板。它们不属于统一生产 8xxx 路径，
+  不得以本 Runbook 的发布命令启用；旧接口的独立迁移不在本次范围内。
