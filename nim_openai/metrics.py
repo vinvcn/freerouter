@@ -16,6 +16,14 @@ import time
 from collections import deque
 from typing import Any
 
+from .request_metrics import (
+    RequestMetricEventLog,
+    add_request_metrics,
+    empty_request_metrics,
+    request_metric_sample,
+    request_metrics_totals,
+)
+
 WINDOWS_S = (1.0, 10.0, 60.0)
 
 
@@ -40,6 +48,8 @@ class Metrics:
         self._active_requests = 0
         self._ttft_ms_total = 0.0
         self._ttft_samples_total = 0
+        self._request_metrics = empty_request_metrics()
+        self._request_metric_events = RequestMetricEventLog(max_events=max_events)
         self._last_error: str | None = None
         self._last_error_ts: float | None = None
 
@@ -95,6 +105,12 @@ class Metrics:
             )
             self._prune(now)
 
+    def record_cancel(self, *, stream: bool, duration_s: float) -> None:
+        """Drain a client-cancelled request without creating a success sample."""
+        self.record_end(
+            stream=stream, status="cancelled", duration_s=duration_s,
+        )
+
     def record_end(
         self,
         *,
@@ -105,6 +121,7 @@ class Metrics:
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
         ttft_s: float | None = None,
+        request_completion_tokens: int | None = None,
         error: str | None = None,
         counted: bool = True,
     ) -> None:
@@ -127,7 +144,7 @@ class Metrics:
                 self._active_streams = max(0, self._active_streams - 1)
             if not counted:
                 return
-            if not ok:
+            if not ok and status != "cancelled":
                 self._errors_total += 1
                 self._last_error = error or status
                 self._last_error_ts = now
@@ -136,11 +153,23 @@ class Metrics:
             if ttft_ms is not None:
                 self._ttft_ms_total += ttft_ms
                 self._ttft_samples_total += 1
+            if ok:
+                tokens = (
+                    completion_tokens if request_completion_tokens is None
+                    else request_completion_tokens
+                )
+                request_sample = request_metric_sample(
+                    completion_tokens=tokens,
+                    duration_s=duration_s, ttft_s=ttft_s, stream=stream,
+                )
+                add_request_metrics(self._request_metrics, request_sample)
+                self._request_metric_events.record(request_sample, end_ts=now)
             self._events.append(
                 {
                     "kind": "end",
                     "ts": now,
                     "ok": ok,
+                    "status": status,
                     "dur": max(0.0, float(duration_s)),
                     "ptok": max(0, int(prompt_tokens)),
                     "ctok": max(0, int(completion_tokens)),
@@ -159,6 +188,9 @@ class Metrics:
             self._events.popleft()
 
     # -- reporting ------------------------------------------------------
+
+    def request_metric_events(self, since: int = 0) -> dict[str, Any]:
+        return self._request_metric_events.snapshot(since)
 
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
@@ -181,7 +213,7 @@ class Metrics:
                     if ev["kind"] == "start":
                         reqs += 1
                     elif ev["kind"] == "end":
-                        if not ev["ok"]:
+                        if not ev["ok"] and ev.get("status") != "cancelled":
                             errs += 1
                         durs.append(ev["dur"])
                         if ev["ttft_ms"] is not None:
@@ -215,6 +247,7 @@ class Metrics:
                 "completion_tokens_total": self._completion_tokens_total,
                 "ttft_ms_total": round(self._ttft_ms_total, 3),
                 "ttft_samples_total": self._ttft_samples_total,
+                **request_metrics_totals(self._request_metrics),
                 "last_error": self._last_error,
                 "last_error_age_s": (
                     round(now - self._last_error_ts, 1)

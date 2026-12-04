@@ -33,6 +33,12 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
 from .probe import empty_measurement, upstream_error_text
+from .request_metrics import (
+    add_request_metrics,
+    empty_request_metrics,
+    request_metric_sample,
+    request_metrics_totals,
+)
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 from .usage_events import UsageEventLog
 
@@ -129,6 +135,7 @@ class _Leaf:
         "sticky",
         "ttft_ms_total",
         "ttft_samples",
+        "request_metrics",
         "last_error",
         "last_error_ts",
         "rate_limit_state",
@@ -154,6 +161,7 @@ class _Leaf:
         self.sticky = 0
         self.ttft_ms_total = 0.0
         self.ttft_samples = 0
+        self.request_metrics = empty_request_metrics()
         self.last_error: str | None = None
         self.last_error_ts: float | None = None
         self.rate_limit_state = "available"
@@ -898,6 +906,12 @@ class NimKeyPool:
                 started=started, first_token_s=first_token_s, stream=stream,
                 status=status, usage=usage,
             )
+        if status == "ok" and "completion_tokens" in usage:
+            add_request_metrics(self._leaf(model, index).request_metrics, request_metric_sample(
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                duration_s=max(0.0, time.perf_counter() - started),
+                ttft_s=first_token_s, stream=stream,
+            ))
 
     def _record_end(
         self, model: str, index: int, *, ok: bool, error: str | None,
@@ -1279,6 +1293,7 @@ class NimKeyPool:
             "sticky_routes": leaf.sticky,
             "ttft_ms_total": round(leaf.ttft_ms_total, 3),
             "ttft_samples_total": leaf.ttft_samples,
+            **request_metrics_totals(leaf.request_metrics),
             "ttft_ms_avg": (
                 round(leaf.ttft_ms_total / leaf.ttft_samples, 3)
                 if leaf.ttft_samples else None

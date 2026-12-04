@@ -966,12 +966,40 @@ TTFT limits: it is measured inside the serving process, so it excludes
 the client→proxy network hop; queueing and captcha/token work before the
 first token are included. Only completed streams contribute, so a stream
 that is cancelled after its first token never enters the average.
-Windows use sample-weighted means only (no p50/p95), and the dashboard
-quantizes cumulative counters to its one-second poll. The first sample
-seen after a process starts has no baseline and is not counted; later
-samples are. When integrating with the monitor-probe feature, keep the
-signed probe exclusion so synthetic health probes never enter business
-TTFT samples.
+The legacy trend uses sample-weighted means and keeps its existing
+one-second counter quantization. The separate completed-request cards use
+`GET /request-metric-events?since=<seq>` for exact completion-time buckets.
+That endpoint retains up to 20,000 successful requests or 48 hours, returns
+only new sequence numbers, and never includes monitor probes, failures or
+cancellations. A restart or expired cursor discards incompatible local event
+history. Older wrappers without this endpoint retain counter-based GTPS/TPS
+and TTFT mean/sigma over the precise 30-minute history; their P90 is `null`,
+not inferred from bucket averages.
+
+New request-metric definitions:
+
+- **GTPS** = completion tokens / (request end − first valid token). Its
+  numerator includes only streaming requests with a measured generation
+  interval. The overall value is the sum of those tokens divided by the sum
+  of generation intervals; the per-request average is the arithmetic mean of
+  individual GTPS values. TTFT is excluded from generation time.
+- **TPS** = completion tokens / full request duration. It includes TTFT but
+  excludes idle time between requests. Successful non-stream requests enter
+  TPS only. Overall and per-request averages use their corresponding raw
+  totals, never averages of bucket or provider averages.
+- **TTFT** cards show total wait, sample-weighted mean, population sigma
+  (`÷ n`), P30 and P90 with linear interpolation. Thirty-second buckets show
+  the mean bar, mean±sigma interval, P30 dashed line/circle, P90 diamond and
+  sample count. Sigma intervals are omitted for `n < 2`. Raw TTFT samples
+  across all selected nodes and providers are combined before P30/P90; bucket
+  percentiles are never averaged.
+- Every request belongs wholly to the bucket containing its `end_ts`.
+  Empty buckets stay empty. The existing time-attributed chart remains
+  labelled **窗口吞吐** for comparison; it is not the new per-request TPS.
+  Hovering a new bucket exposes its raw token/time/sample totals and formula.
+
+When integrating with the monitor-probe feature, keep the signed probe
+exclusion so synthetic health probes never enter business TTFT samples.
 
 ```bash
 systemctl --user status nim-dashboard.service   # installed by nim-systemd.sh

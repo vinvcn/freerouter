@@ -108,7 +108,7 @@ attempt、完成摘要和 active request map 均有界；窗口事件按时间�
 ./scripts/check.sh
 ```
 
-最终结果：**810 passed**；Ruff、shell 语法和 systemd 校验通过。
+最终结果（合入当时最新 `origin/main` 后）：**848 passed**；Ruff、shell 语法和 systemd 校验通过。账本/Router/Server 相关回归为 **190 passed**。
 
 ## 5. 尚未完成 / 不得误读
 

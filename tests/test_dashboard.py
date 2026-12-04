@@ -341,12 +341,14 @@ def test_stats_json_coalesces_concurrent_builds(dash, monkeypatch) -> None:
 
 def test_window_controls_stick_without_freezing_title(dash) -> None:
     page = dash.PAGE
-    assert '.window-sticky { position: sticky; top: 0; z-index: 60;' in page
+    assert '.window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 0 14px;' in page
     assert '.dashboard-title-bar { padding-bottom: 12px; }' in page
     assert '.sidebar { z-index: 80; }' in page
     assert 'scroll-margin-top: 72px;' in page
     assert '@media (max-width: 650px)' in page
+    assert '.window-sticky { margin: 0 0 12px; padding: 0 12px; }' in page
     assert '.window-sticky .window-controls { justify-content: flex-start; }' in page
+    assert 'max-height: min(42vh, 320px); overflow-x: hidden; overflow-y: auto;' in page
     header_end = page.index("</header>")
     sticky_start = page.index('<div class="window-sticky" id="window-sticky">')
     selector_start = page.index('id="window-selector"')
@@ -1990,7 +1992,10 @@ def test_http_routes(dash) -> None:
             assert "t0 === t1 ? left + plotW / 2" in html
             assert "shortTime(ts, t1 - t0 <= 180)" in html
             assert "drawStackedBars(cv, lines, opts)" in html
-            assert html.count("showChartTooltip(canvas, event,") == 6
+            # Standalone fallbacks remain, while the overview uses shared hover.
+            assert html.count("showChartTooltip(canvas, event,") >= 2
+            assert "window.redrawUnifiedHover" in html
+            assert "unified-chart-overlay" in html
             assert 'canvas.onmouseleave = () => hideChartTooltip(canvas)' in html
             assert 'role", "tooltip"' in html
             assert 'drawTtftSpark(tr.querySelector("canvas.spark"), seriesOf(m).tps, seriesOf(m).ttft, metrics)' in html

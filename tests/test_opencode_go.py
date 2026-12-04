@@ -1030,6 +1030,64 @@ async def test_stream_cancellation_marks_partial_usage_as_cancelled(
 
 
 @pytest.mark.asyncio
+async def test_stream_sse_error_is_not_overwritten_by_normal_eof(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+        b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9}}\n\n',
+        b'data: {"error":{"message":"upstream generation failed"}}\n\n',
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await backend.proxy_chat({
+        "model": GO_MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    assert b"upstream generation failed" in body
+    event = (await client.get("/usage-events")).json()["events"][0]
+    assert event["status"] == "error"
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.request_metrics["request_duration_samples"] == 0
+    assert leaf.request_metrics["request_gtps_samples"] == 0
+    assert leaf.errors == 1
+    assert leaf.last_error is not None
+    assert "upstream generation failed" in leaf.last_error
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_sse_error_remains_error_when_client_closes(
+    tmp_path, monkeypatch,
+) -> None:
+    stream = FakeStreamResponse(200, (
+        b'data: {"usage":{"prompt_tokens":7,"completion_tokens":9}}\n\n',
+        b'data: {"error":{"message":"upstream generation failed"}}\n\n',
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: stream},
+    )
+    response = await backend.proxy_chat({
+        "model": GO_MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    iterator = response.body_iterator
+    assert (await iterator.__anext__()).find(b'"usage"') >= 0
+    assert b"upstream generation failed" in await iterator.__anext__()
+    await iterator.aclose()
+    event = (await client.get("/usage-events")).json()["events"][0]
+    assert event["status"] == "error"
+    leaf = backend.opencode_go._leaves[GO_MODEL]
+    assert leaf.request_metrics["request_duration_samples"] == 0
+    assert leaf.errors == 1
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
 async def test_stream_records_ttft_when_client_stops_after_done(
     tmp_path, monkeypatch,
 ) -> None:
