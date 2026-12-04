@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      HOME: ${{ runner.temp }}/freerouter-home
-      TMPDIR: ${{ runner.temp }}/freerouter-tmp
+      HOME: ${{ github.workspace }}/.ci-home
+      TMPDIR: ${{ github.workspace }}/.ci-tmp
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
