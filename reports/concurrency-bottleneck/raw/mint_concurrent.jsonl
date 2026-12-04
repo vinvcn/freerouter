@@ -1,0 +1,10 @@
+{"index": 0, "mode": "concurrent", "mint_ok": true, "token_len": 1950, "token_fingerprint": "4b91c9f44b57", "started_ts": 1796294525.5136175, "mint_ms": 366, "completed_ts": 1796294525.8791475}
+{"index": 1, "mode": "concurrent", "mint_ok": true, "token_len": 1963, "token_fingerprint": "f36d92bd891c", "started_ts": 1796294525.5194778, "mint_ms": 652, "completed_ts": 1796294526.1713297}
+{"index": 2, "mode": "concurrent", "mint_ok": true, "token_len": 1947, "token_fingerprint": "0c2043b230f6", "started_ts": 1796294525.5194855, "mint_ms": 1022, "completed_ts": 1796294526.5412486}
+{"index": 3, "mode": "concurrent", "mint_ok": true, "token_len": 1946, "token_fingerprint": "ad0ba52124e9", "started_ts": 1796294525.5194874, "mint_ms": 1382, "completed_ts": 1796294526.9017065}
+{"index": 4, "mode": "concurrent", "mint_ok": true, "token_len": 1962, "token_fingerprint": "77c2545c223c", "started_ts": 1796294525.5194926, "mint_ms": 31813, "completed_ts": 1796294557.332399}
+{"index": 5, "mode": "concurrent", "mint_ok": true, "token_len": 1940, "token_fingerprint": "aa33ca516aaf", "started_ts": 1796294525.5194936, "mint_ms": 32137, "completed_ts": 1796294557.656979}
+{"index": 6, "mode": "concurrent", "mint_ok": true, "token_len": 1939, "token_fingerprint": "5ad9074f4c46", "started_ts": 1796294525.5194948, "mint_ms": 32461, "completed_ts": 1796294557.980484}
+{"index": 7, "mode": "concurrent", "mint_ok": true, "token_len": 2006, "token_fingerprint": "3d90d9fc751a", "started_ts": 1796294525.5194955, "mint_ms": 32772, "completed_ts": 1796294558.2917848}
+{"index": 8, "mode": "concurrent", "mint_ok": true, "token_len": 1948, "token_fingerprint": "f12a70354052", "started_ts": 1796294525.5194962, "mint_ms": 33080, "completed_ts": 1796294558.5997465}
+{"index": 9, "mode": "concurrent", "mint_ok": true, "token_len": 1944, "token_fingerprint": "59ef50a8af5b", "started_ts": 1796294525.519497, "mint_ms": 33364, "completed_ts": 1796294558.8830087}

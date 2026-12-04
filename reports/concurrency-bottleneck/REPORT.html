@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>Kimi Playground 并发瓶颈归因报告</title>
+  <style>
+    :root {
+      --paper: #f3efe6;
+      --sheet: #fffdf8;
+      --ink: #252a28;
+      --muted: #686b64;
+      --line: #ded7c9;
+      --line-strong: #c9beac;
+      --accent: #9d3f29;
+      --accent-soft: #f4e4da;
+      --green: #315b50;
+      --green-soft: #e8efeb;
+      --orange: #bb633e;
+      --orange-soft: #f4e7dc;
+      --code: #f4f0e8;
+      --serif: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "STSong", "SimSun", Georgia, serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--paper);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.78;
+      -webkit-font-smoothing: antialiased;
+    }
+    .report {
+      width: min(1160px, calc(100% - 40px));
+      margin: 32px auto 56px;
+      padding: 58px 64px 48px;
+      background: var(--sheet);
+      border: 1px solid var(--line);
+      box-shadow: 0 16px 50px rgba(63, 52, 35, 0.07);
+    }
+    .eyebrow {
+      margin: 0 0 14px;
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.15em;
+      text-transform: uppercase;
+    }
+    h1, h2, h3 {
+      font-family: var(--serif);
+      line-height: 1.35;
+      color: #202724;
+    }
+    h1 {
+      margin: 0;
+      max-width: 850px;
+      font-size: clamp(34px, 5vw, 55px);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+    .subtitle {
+      margin: 18px 0 0;
+      max-width: 840px;
+      color: var(--muted);
+      font-size: 17px;
+    }
+    .rule {
+      height: 4px;
+      width: 72px;
+      margin: 28px 0;
+      background: var(--accent);
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 1.5fr 1.3fr;
+      gap: 18px;
+      margin-top: 32px;
+      padding-top: 24px;
+      border-top: 1px solid var(--line);
+    }
+    .meta-item span {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+    }
+    .meta-item p { margin: 0; font-size: 14px; line-height: 1.6; }
+
+    .tldr {
+      margin: 42px 0 36px;
+      padding: 28px 30px 26px;
+      background: #faf3e9;
+      border: 1px solid #e4cfba;
+      border-left: 6px solid var(--accent);
+    }
+    .tldr-label {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+    }
+    .tldr-label::after { content: ""; height: 1px; flex: 1; background: #dfc5ae; }
+    .tldr > p { margin: 0; font-size: 18px; line-height: 1.8; }
+    .tldr strong, .key { color: var(--accent); }
+    .rank-title {
+      margin: 24px 0 12px;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+    }
+    .rank {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 20px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      counter-reset: rank;
+    }
+    .rank li {
+      position: relative;
+      min-width: 0;
+      padding-top: 12px;
+      border-top: 2px solid #d9c4b1;
+      counter-increment: rank;
+    }
+    .rank li::before {
+      content: "0" counter(rank);
+      display: block;
+      margin-bottom: 4px;
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 800;
+    }
+    .rank li:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      top: 30px;
+      right: -17px;
+      color: #a89480;
+      font-weight: 700;
+    }
+    .rank b { display: block; font-size: 14px; line-height: 1.5; }
+    .rank small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .rank .excluded::before { color: var(--green); }
+    .rank .excluded { border-top-color: #9eb5aa; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin: 0 0 36px;
+    }
+    .metric {
+      padding: 18px 20px;
+      border: 1px solid var(--line);
+      background: #fffefa;
+    }
+    .metric strong {
+      display: block;
+      color: var(--accent);
+      font-family: var(--serif);
+      font-size: 29px;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+    }
+    .metric span { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+
+    .toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px 18px;
+      margin: 0 0 48px;
+      padding: 18px 22px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      font-size: 13px;
+    }
+    .toc b { margin-right: 6px; font-family: var(--serif); font-size: 15px; }
+    a { color: var(--accent); text-underline-offset: 3px; }
+    .toc a { color: #4e5651; text-decoration: none; }
+    .toc a:hover { color: var(--accent); text-decoration: underline; }
+
+    section { margin: 0 0 54px; scroll-margin-top: 20px; }
+    h2 {
+      margin: 0 0 24px;
+      padding-bottom: 12px;
+      border-bottom: 2px solid #333c37;
+      font-size: 29px;
+      letter-spacing: -0.01em;
+    }
+    h2 .section-no { margin-right: 10px; color: var(--accent); font-family: var(--mono); font-size: 17px; }
+    h3 { margin: 34px 0 16px; font-size: 21px; }
+    h3 .sub-no { color: var(--accent); font-family: var(--mono); font-size: 14px; margin-right: 8px; }
+    p { margin: 12px 0; }
+    ul, ol { padding-left: 1.5em; }
+    li { margin: 7px 0; }
+    li::marker { color: var(--accent); font-weight: 700; }
+    code {
+      padding: 0.12em 0.35em;
+      background: var(--code);
+      border-radius: 3px;
+      font-family: var(--mono);
+      font-size: 0.9em;
+      overflow-wrap: anywhere;
+    }
+    pre {
+      margin: 20px 0;
+      padding: 20px 22px;
+      overflow-x: auto;
+      background: #f1eee6;
+      border-left: 3px solid var(--green);
+      color: #343a36;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.75;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    pre code { padding: 0; background: none; }
+    .lead-conclusion {
+      margin: 20px 0;
+      padding: 20px 24px;
+      background: var(--accent-soft);
+      border: 1px solid #e6cbbb;
+      font-size: 17px;
+    }
+    .note {
+      margin: 18px 0;
+      padding: 15px 18px;
+      background: #f5f3ec;
+      border-left: 3px solid #a99b84;
+      color: #50534d;
+      font-size: 14px;
+    }
+    .verdict {
+      margin: 20px 0;
+      padding: 18px 22px;
+      background: var(--green-soft);
+      border: 1px solid #cadbd2;
+    }
+    .verdict p { margin: 0; }
+
+    .table-wrap { margin: 18px 0 24px; overflow-x: auto; border: 1px solid var(--line); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.62; }
+    th, td { padding: 11px 13px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th {
+      background: #eee9df;
+      color: #3a423d;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.025em;
+      white-space: nowrap;
+    }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:nth-child(even) { background: #fbf9f4; }
+    td { font-variant-numeric: tabular-nums; }
+    td.num, th.num { text-align: right; }
+    td.num { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+    .dense { min-width: 1040px; font-size: 12px; }
+    .dense th, .dense td { padding: 10px 9px; }
+    .dense td.num { font-size: 11px; white-space: normal; }
+    .env-table td:first-child { width: 150px; color: var(--muted); font-weight: 700; }
+    .config-table td:first-child { width: 180px; font-weight: 700; }
+    .data-table td:first-child { width: 36%; font-family: var(--mono); font-size: 12px; }
+
+    figure {
+      margin: 30px 0 32px;
+      padding: 24px 22px 18px;
+      background: #fcf9f2;
+      border: 1px solid var(--line-strong);
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    figure:hover { border-color: #b7a78f; }
+    .figure-kicker { color: var(--accent); font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: 0.12em; }
+    figcaption h3 { margin: 4px 0 5px; font-size: 20px; }
+    figcaption p { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+    .chart-scroll { overflow-x: auto; }
+    svg { display: block; width: 100%; height: auto; min-width: 720px; font-family: var(--sans); }
+    svg text { fill: #4b504c; font-size: 13px; }
+    svg .axis-label { fill: #383e3a; font-size: 14px; font-weight: 700; }
+    svg .tick { fill: #70736d; font-family: var(--mono); font-size: 12px; }
+    svg .value { font-family: var(--mono); font-size: 12px; font-weight: 800; }
+    svg .grid { stroke: #ded8cc; stroke-width: 1; }
+    svg .axis { stroke: #787970; stroke-width: 1.25; }
+    svg .legend { font-size: 12px; font-weight: 700; }
+    .figure-note { margin: 12px 0 0 !important; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px !important; }
+
+    .findings { padding-left: 0; list-style: none; counter-reset: finding; }
+    .findings li {
+      position: relative;
+      margin: 0;
+      padding: 18px 0 18px 52px;
+      border-bottom: 1px solid var(--line);
+      counter-increment: finding;
+    }
+    .findings li::before {
+      content: counter(finding);
+      position: absolute;
+      left: 0;
+      top: 18px;
+      width: 32px;
+      height: 32px;
+      color: var(--accent);
+      border: 1px solid #cfae9b;
+      border-radius: 50%;
+      text-align: center;
+      font-family: var(--serif);
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 30px;
+    }
+    .recommendations > li { margin-bottom: 14px; }
+    .final-rank {
+      margin-top: 28px;
+      padding: 24px 26px;
+      color: #fffaf3;
+      background: #3c4841;
+      border-left: 6px solid #cf7952;
+    }
+    .final-rank b { color: #ffd8bd; }
+    .final-rank p { margin: 6px 0 0; }
+    footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      padding-top: 22px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    @media (max-width: 900px) {
+      .report { width: min(100% - 24px, 1160px); margin: 12px auto; padding: 34px 28px; }
+      .meta-grid { grid-template-columns: 1fr; gap: 12px; }
+      .rank { grid-template-columns: 1fr; gap: 10px; }
+      .rank li { padding: 9px 0 9px 54px; border-top: 0; border-left: 2px solid #d9c4b1; }
+      .rank li::before { position: absolute; left: 12px; top: 10px; }
+      .rank li:not(:last-child)::after { content: "↓"; top: auto; bottom: -16px; left: -7px; right: auto; background: #faf3e9; }
+      .metrics { grid-template-columns: repeat(2, 1fr); }
+      .dense { min-width: 980px; }
+    }
+    @media (max-width: 520px) {
+      body { font-size: 15px; }
+      .report { width: 100%; margin: 0; padding: 26px 18px; border: 0; }
+      .tldr { padding: 22px 20px; }
+      .metrics { grid-template-columns: 1fr 1fr; }
+      .metric { padding: 14px; }
+      .metric strong { font-size: 24px; }
+      h2 { font-size: 25px; }
+      figure { padding: 18px 12px 12px; }
+      footer { flex-direction: column; gap: 6px; }
+    }
+
+    @page { size: A4; margin: 13mm 11mm 15mm; }
+    @media print {
+      html { scroll-behavior: auto; }
+      body { background: #fff; font-size: 9.5pt; line-height: 1.6; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .report { width: 100%; margin: 0; padding: 0; border: 0; box-shadow: none; }
+      h1 { font-size: 28pt; }
+      h2 { font-size: 18pt; break-after: avoid; page-break-after: avoid; }
+      h3 { font-size: 13pt; break-after: avoid; page-break-after: avoid; }
+      p, li { orphans: 3; widows: 3; }
+      .meta-grid { grid-template-columns: 1fr 1.4fr 1.2fr; }
+      .tldr { margin-top: 8mm; padding: 5mm; break-inside: avoid; page-break-inside: avoid; }
+      .tldr > p { font-size: 11pt; }
+      .rank { grid-template-columns: repeat(5, 1fr); gap: 4mm; }
+      .rank li { padding: 2mm 0 0; border-top: 2px solid #d9c4b1; border-left: 0; }
+      .rank li::before { position: static; }
+      .rank li:not(:last-child)::after { content: "→"; top: 7mm; right: -4mm; bottom: auto; left: auto; background: transparent; }
+      .metrics { break-inside: avoid; page-break-inside: avoid; }
+      .toc { display: none; }
+      section { margin-bottom: 8mm; }
+      figure { margin: 5mm 0; padding: 4mm; break-inside: avoid !important; page-break-inside: avoid !important; }
+      .chart-scroll, .table-wrap { overflow: visible; }
+      svg { min-width: 0; width: 100%; max-height: 145mm; }
+      table { font-size: 8.5pt; }
+      th, td { padding: 2mm; }
+      td.num { font-size: 8pt; }
+      .dense { min-width: 0; font-size: 6.8pt; line-height: 1.45; }
+      .dense th, .dense td { padding: 1.4mm 1mm; }
+      .dense td.num { font-size: 6.4pt; }
+      thead { display: table-header-group; }
+      tfoot { display: table-footer-group; }
+      tr, .note, .verdict, .lead-conclusion { break-inside: avoid; page-break-inside: avoid; }
+      pre { white-space: pre-wrap; font-size: 7.5pt; break-inside: avoid; }
+      .findings li { break-inside: avoid; }
+      .final-rank { break-inside: avoid; }
+      a { color: inherit; text-decoration: none; }
+      footer { margin-top: 8mm; }
+    }
+  </style>
+</head>
+<body>
+  <main class="report" id="top">
+    <header>
+      <p class="eyebrow">Concurrency Lab · Technical Report · 2026-12-03</p>
+      <h1>Kimi Playground<br>并发瓶颈归因报告</h1>
+      <p class="subtitle">首轮顺序测试 + 第二轮随机交叉复测（T10）：从共享 TokenBroker、上游 burst 与独立连接拓扑，定位失败与首 token 延迟的真正来源。</p>
+      <div class="rule" aria-hidden="true"></div>
+      <div class="meta-grid">
+        <div class="meta-item">
+          <span>实验日期</span>
+          <p>2026-12-03（UTC+08）</p>
+        </div>
+        <div class="meta-item">
+          <span>实验环境</span>
+          <p>worktree <code>egress-concurrency-research</code><br>隔离 concurrency lab</p>
+        </div>
+        <div class="meta-item">
+          <span>数据范围</span>
+          <p>T2b、T4、T5、T6、T8、T10 + T13 生产对照<br>含第二轮随机交叉复测；未修改生产配置</p>
+        </div>
+      </div>
+    </header>
+
+    <aside class="tldr" aria-labelledby="tldr-title">
+      <div class="tldr-label" id="tldr-title">TL;DR · 一句话结论</div>
+      <p><strong>两轮 162 次主测试表明，首要瓶颈是 NVIDIA 上游随时间波动的共享容量/调度：</strong>94 次失败中 93 次为 HTTP 503、仅 1 次 token 类 400；T10 随机交叉复测使 N=4 从 8.3% 回升至 43.8%、N=1 从 canary 100% 回落至 50%，说明首轮档间差异主要是时间窗口效应。当前证据下 <strong>2 路是最稳妥选择</strong>，但合并两轮的 N=2 vs N=10 两比例检验 z=1.89 未达显著阈值，且 Wilson 95% 区间重叠，不能宣称强统计显著性；共享 <code>TokenBroker</code> 的秒级串行等待仍是独立次要瓶颈。</p>
+      <p class="rank-title">最终归因排序</p>
+      <ol class="rank">
+        <li><b>上游共享容量</b><small>随时间波动<br>T10 强化主因</small></li>
+        <li><b>上游排队</b><small>高 TTFT<br>主要延迟来源</small></li>
+        <li><b>mint 串行锁</b><small>秒级等待<br>次要、可测量</small></li>
+        <li><b>CDP 长尾</b><small>多页面初始化<br>独立可靠性风险</small></li>
+        <li class="excluded"><b>连接池排除</b><small>T8 对照不支持<br>共享池为主因</small></li>
+      </ol>
+    </aside>
+
+    <div class="metrics" aria-label="核心数字摘要">
+      <div class="metric"><strong>93 / 94</strong><span>两轮失败为 HTTP 503；另 1 次 token 400</span></div>
+      <div class="metric"><strong>8.3% → 43.8%</strong><span>N=4 首轮到随机交叉复测的回归</span></div>
+      <div class="metric"><strong>z = 1.89</strong><span>N=2 vs N=10 合并两轮检验未达 p&lt;0.05</span></div>
+      <div class="metric"><strong>0 / 0</strong><span>两轮 429 / 529 响应均未出现</span></div>
+    </div>
+
+    <nav class="toc" aria-label="报告目录">
+      <b>目录</b>
+      <a href="#environment">01 实验环境</a>
+      <a href="#t4">02 T4 / mint-only</a>
+      <a href="#t5">03 T5 / 阶梯并发</a>
+      <a href="#t8">04 T8 / 独立客户端</a>
+      <a href="#t10">05 T10 / 随机交叉复测</a>
+      <a href="#attribution">06 归因分析</a>
+      <a href="#findings">07 关键发现</a>
+      <a href="#recommendations">08 建议</a>
+      <a href="#limitations">09 资源与局限</a>
+      <a href="#data-index">10 数据索引</a>
+    </nav>
+
+    <section aria-labelledby="one-line">
+      <h2 id="one-line">一句话结论</h2>
+      <p class="lead-conclusion"><strong>两轮 162 次完整路径主测试中，93 次 HTTP 503 和仅 1 次 token 类 400 共同指向 NVIDIA 上游可用容量/调度，而非本地 mint 或连接池；随机交叉复测进一步表明，首轮显著的档间成功率差异主要是时间窗口效应，并发数不是充分解释。</strong>当前证据下 2 路是相对稳妥的选择，但合并两轮的 N=2 vs N=10 两比例检验 z=1.89 未达显著阈值，且 Wilson 95% 区间重叠，不能宣称强统计显著性；共享 <code>TokenBroker</code> 的秒级串行等待仍是独立次要瓶颈。</p>
+    </section>
+
+    <section id="environment">
+      <h2><span class="section-no">01</span>实验环境与测量口径</h2>
+      <div class="table-wrap">
+        <table class="env-table">
+          <tbody>
+            <tr><td>Lab 根目录</td><td><code>~/.local/share/nim-openai-lab/concurrency-lab</code></td></tr>
+            <tr><td>浏览器</td><td>独立 Chrome + Xvfb（Display <code>:98</code>），CDP <code>127.0.0.1:22048</code></td></tr>
+            <tr><td>页面</td><td>NVIDIA Kimi Playground，启动时 hCaptcha widget 已加载</td></tr>
+            <tr><td>代理</td><td>独立 Mihomo；HTTP 代理 <code>127.0.0.1:22045</code>，API <code>127.0.0.1:22044</code></td></tr>
+            <tr><td>固定出口</td><td><code>Singapore 01</code>（配置名 <code>🇸🇬 Singapore丨01</code>），实验出口 IP <code>188.253.121.25</code></td></tr>
+            <tr><td>模型</td><td><code>playground/moonshotai/kimi-k3.1-pro</code></td></tr>
+            <tr><td>上游路径</td><td>Playground <code>buildapi</code> → NVCF <code>.../v1/chat/completions</code></td></tr>
+            <tr><td>测试负载</td><td>小提示词，实际成功请求均为 90 prompt tokens；<code>max_tokens=64</code></td></tr>
+            <tr><td>时间范围</td><td>首轮：canary 18:29；mint-only 18:33–18:36；T5 18:37–18:51；T8 18:55–18:58；复测 T10：19:48–20:00（UTC+08）</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>实验脚本的四条路径</h3>
+      <ul>
+        <li><strong>T4 / mint-only</strong>：N 个任务同时调用同一个 <code>TokenBroker.acquire()</code>，但不发送任何上游推理请求；用于隔离铸令牌排队。</li>
+        <li><strong>T5 / full</strong>：先通过共享 <code>TokenBroker</code> 串行取得 N 个新 token，再同时发出 N 个上游请求；共享 <code>UpstreamClient</code>/httpx 连接池，接近真实 wrapper 路径。</li>
+        <li><strong>T8 / upstream</strong>：铸令牌阶段与 T5 相同，但每个上游请求使用独立的 <code>UpstreamClient</code> 和独立 httpx client，不共享连接池。</li>
+        <li><strong>T10 / retest</strong>：与 T5 相同的共享 client 完整路径；N=1/2/4/10 各做 4 轮，每轮用 seed=42 随机排列四档顺序，burst 间隔 20 秒，以消除首轮固定档位顺序偏差。</li>
+      </ul>
+      <p>T2b 另做了多独立 browser context/page 的并行 mint，以及单 broker 的串行/并发基准。T6 每约 2 秒采样一次系统与进程资源，持续 599.6 秒。</p>
+      <p class="note"><strong>指标定义</strong>：<code>mint_ms</code> 从单个 mint 调用开始计时，包含等待共享锁的时间；<code>headers_ms</code> 和 <code>first_content_ms</code>（本文称 TTFT）均从上游发送阶段开始，不含前面的 mint 阶段。T10 同时列出首响应 <code>headers_ms</code> 与首内容 TTFT，防止把两者混为一谈；所有延迟统计只计入 200 响应，失败请求没有 TTFT。</p>
+    </section>
+
+    <section id="t4">
+      <h2><span class="section-no">02</span>T4：mint-only——锁等待线性增长，但规模只有秒级</h2>
+      <h3><span class="sub-no">2.1</span>按并发档汇总</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">N</th><th class="num">样本数</th><th class="num">mint 成功率</th><th class="num">平均 mint_ms</th><th class="num">中位数</th><th class="num">最小–最大</th><th class="num">全组完成时间（均值）</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td class="num">5</td><td class="num">5/5</td><td class="num">428</td><td class="num">423</td><td class="num">346–512</td><td class="num">428 ms</td></tr>
+            <tr><td class="num">2</td><td class="num">6</td><td class="num">6/6</td><td class="num">616</td><td class="num">599</td><td class="num">330–919</td><td class="num">833 ms</td></tr>
+            <tr><td class="num">4</td><td class="num">12</td><td class="num">12/12</td><td class="num">959</td><td class="num">904</td><td class="num">394–1,594</td><td class="num">1,528 ms</td></tr>
+            <tr><td class="num">6</td><td class="num">18</td><td class="num">18/18</td><td class="num">1,270</td><td class="num">1,211</td><td class="num">370–2,239</td><td class="num">2,158 ms</td></tr>
+            <tr><td class="num">8</td><td class="num">24</td><td class="num">24/24</td><td class="num">1,618</td><td class="num">1,611</td><td class="num">352–2,960</td><td class="num">2,801 ms</td></tr>
+            <tr><td class="num">10</td><td class="num">30</td><td class="num">30/30</td><td class="num">2,066</td><td class="num">2,061</td><td class="num">324–3,835</td><td class="num">3,670 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>95 次 mint-only 调用全部成功。单路基础铸速约 <strong>0.40 秒</strong>，与 T2b 单 broker 串行 20 次的 <strong>354 ms</strong> 均值一致；T2b 原始摘要另确认其成功 token 指纹均唯一（mint-only 文件未记录指纹）。</p>
+
+      <figure aria-labelledby="fig1-caption">
+        <figcaption id="fig1-caption">
+          <span class="figure-kicker">图 1 · T4 / MINT-ONLY</span>
+          <h3>并发档位 N 与 mint 延迟：平均耗时及最后一路的线性累积</h3>
+          <p>柱形为每档全部样本的平均 mint_ms；折线为该档最后一路 mint_ms（即组内最大值）。两者均包含共享锁排队时间。</p>
+        </figcaption>
+        <div class="chart-scroll">
+          <svg viewBox="0 0 960 500" role="img" aria-labelledby="svg1-title svg1-desc">
+            <title id="svg1-title">T4 mint-only：并发档位 N 对平均 mint 毫秒与最后一路 mint 毫秒</title>
+            <desc id="svg1-desc">N 等于 1、2、4、6、8、10 时，平均 mint 分别为 428、616、959、1270、1618、2066 毫秒；最后一路分别为 512、919、1594、2239、2960、3835 毫秒。两条序列均随 N 增长。</desc>
+            <g aria-hidden="true">
+              <rect x="113" y="14" width="16" height="12" fill="#c26b43"></rect>
+              <text class="legend" x="138" y="25">平均 mint_ms（柱）</text>
+              <line x1="306" y1="20" x2="340" y2="20" stroke="#304d46" stroke-width="3"></line>
+              <circle cx="323" cy="20" r="4.5" fill="#304d46"></circle>
+              <text class="legend" x="350" y="25">最后一路 mint_ms / 组内最大值（线）</text>
+
+              <line class="grid" x1="100" y1="50" x2="880" y2="50"></line>
+              <line class="grid" x1="100" y1="93.75" x2="880" y2="93.75"></line>
+              <line class="grid" x1="100" y1="137.5" x2="880" y2="137.5"></line>
+              <line class="grid" x1="100" y1="181.25" x2="880" y2="181.25"></line>
+              <line class="grid" x1="100" y1="225" x2="880" y2="225"></line>
+              <line class="grid" x1="100" y1="268.75" x2="880" y2="268.75"></line>
+              <line class="grid" x1="100" y1="312.5" x2="880" y2="312.5"></line>
+              <line class="grid" x1="100" y1="356.25" x2="880" y2="356.25"></line>
+              <line class="axis" x1="100" y1="400" x2="880" y2="400"></line>
+              <line class="axis" x1="100" y1="50" x2="100" y2="400"></line>
+
+              <text class="tick" x="86" y="55" text-anchor="end">4,000</text>
+              <text class="tick" x="86" y="98.75" text-anchor="end">3,500</text>
+              <text class="tick" x="86" y="142.5" text-anchor="end">3,000</text>
+              <text class="tick" x="86" y="186.25" text-anchor="end">2,500</text>
+              <text class="tick" x="86" y="230" text-anchor="end">2,000</text>
+              <text class="tick" x="86" y="273.75" text-anchor="end">1,500</text>
+              <text class="tick" x="86" y="317.5" text-anchor="end">1,000</text>
+              <text class="tick" x="86" y="361.25" text-anchor="end">500</text>
+              <text class="tick" x="86" y="405" text-anchor="end">0</text>
+
+              <rect x="136" y="362.55" width="48" height="37.45" rx="2" fill="#c26b43"></rect>
+              <rect x="266" y="346.1" width="48" height="53.9" rx="2" fill="#c26b43"></rect>
+              <rect x="396" y="316.09" width="48" height="83.91" rx="2" fill="#c26b43"></rect>
+              <rect x="526" y="288.88" width="48" height="111.12" rx="2" fill="#c26b43"></rect>
+              <rect x="656" y="258.43" width="48" height="141.57" rx="2" fill="#c26b43"></rect>
+              <rect x="786" y="219.23" width="48" height="180.77" rx="2" fill="#c26b43"></rect>
+
+              <text class="value" x="160" y="381" text-anchor="middle" fill="#ffffff" style="fill:#fff">428</text>
+              <text class="value" x="290" y="365" text-anchor="middle" style="fill:#fff">616</text>
+              <text class="value" x="420" y="335" text-anchor="middle" style="fill:#fff">959</text>
+              <text class="value" x="550" y="308" text-anchor="middle" style="fill:#fff">1,270</text>
+              <text class="value" x="680" y="278" text-anchor="middle" style="fill:#fff">1,618</text>
+              <text class="value" x="810" y="239" text-anchor="middle" style="fill:#fff">2,066</text>
+
+              <polyline points="160,355.2 290,319.59 420,260.53 550,204.09 680,141 810,64.44" fill="none" stroke="#304d46" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"></polyline>
+              <circle cx="160" cy="355.2" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+              <circle cx="290" cy="319.59" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+              <circle cx="420" cy="260.53" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+              <circle cx="550" cy="204.09" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+              <circle cx="680" cy="141" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+              <circle cx="810" cy="64.44" r="5" fill="#fffdf8" stroke="#304d46" stroke-width="3"></circle>
+
+              <text class="value" x="160" y="339" text-anchor="middle" style="fill:#304d46">512</text>
+              <text class="value" x="290" y="303" text-anchor="middle" style="fill:#304d46">919</text>
+              <text class="value" x="420" y="244" text-anchor="middle" style="fill:#304d46">1,594</text>
+              <text class="value" x="550" y="188" text-anchor="middle" style="fill:#304d46">2,239</text>
+              <text class="value" x="680" y="125" text-anchor="middle" style="fill:#304d46">2,960</text>
+              <text class="value" x="810" y="48" text-anchor="middle" style="fill:#304d46">3,835</text>
+
+              <text class="tick" x="160" y="426" text-anchor="middle">1</text>
+              <text class="tick" x="290" y="426" text-anchor="middle">2</text>
+              <text class="tick" x="420" y="426" text-anchor="middle">4</text>
+              <text class="tick" x="550" y="426" text-anchor="middle">6</text>
+              <text class="tick" x="680" y="426" text-anchor="middle">8</text>
+              <text class="tick" x="810" y="426" text-anchor="middle">10</text>
+              <text class="axis-label" x="490" y="472" text-anchor="middle">并发档位 N（每档任务数）</text>
+              <text class="axis-label" x="25" y="225" text-anchor="middle" transform="rotate(-90 25 225)">mint_ms（毫秒）</text>
+            </g>
+          </svg>
+        </div>
+        <p class="figure-note">读图：N 从 1 增至 10 时，平均等待从 428 ms 增至 2,066 ms；最后一路从 512 ms 增至 3,835 ms。锁等待真实存在，但规模仍是秒级。</p>
+      </figure>
+
+      <h3><span class="sub-no">2.2</span>斜率分析</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">N</th><th class="num">对 <code>request_index</code> 拟合的截距</th><th class="num">每后排一位增加</th><th class="num">拟合 R²</th></tr></thead>
+          <tbody>
+            <tr><td class="num">2</td><td class="num">401 ms</td><td class="num">431 ms/index</td><td class="num">0.932</td></tr>
+            <tr><td class="num">4</td><td class="num">397 ms</td><td class="num">375 ms/index</td><td class="num">0.986</td></tr>
+            <tr><td class="num">6</td><td class="num">392 ms</td><td class="num">351 ms/index</td><td class="num">0.975</td></tr>
+            <tr><td class="num">8</td><td class="num">429 ms</td><td class="num">340 ms/index</td><td class="num">0.980</td></tr>
+            <tr><td class="num">10</td><td class="num">408 ms</td><td class="num">368 ms/index</td><td class="num">0.983</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>这是 OLS 线性拟合；N=1 没有排队斜率。结论是：</p>
+      <ol>
+        <li>并发任务同时调用 acquire，但同一个页面/widget 实际串行铸 token，因此第 0、1、2… 位的完成时间近似为 <code>0.4s + index × 0.34–0.43s</code>。</li>
+        <li><strong>N=10 时最后一排位的平均 mint_ms 为 3,667 ms，最大 3,835 ms</strong>，即“最后一路约等 3.7 秒”；全组平均 2.07 秒。</li>
+        <li>若按各 N 的全部样本均值对 N 拟合，斜率是 177 ms/N、R²=0.997。它与上面的 340–430 ms/index 不矛盾：前者是<strong>全组平均排队时间随 N</strong> 的斜率，后者是<strong>相邻排位之间</strong>的实际串行耗时。</li>
+      </ol>
+
+      <h3><span class="sub-no">2.3</span>T2b 对 mint 层的补充证据</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>实验</th><th>结果</th><th>延迟</th></tr></thead>
+          <tbody>
+            <tr><td>单 broker 串行 20 次</td><td>20/20 成功</td><td>平均 354 ms；范围 300–431 ms</td></tr>
+            <tr><td>单 broker 同时 acquire 10 次</td><td>10/10 最终成功</td><td>平均 19,905 ms；范围 366–33,364 ms</td></tr>
+            <tr><td>独立 context/page，N=1/2/4/6</td><td>全部成功（1/1、2/2、4/4、6/6）</td><td>含建 context、页面就绪和 mint，各档均值约 4.8–6.1 秒</td></tr>
+            <tr><td>独立 context/page，N=8</td><td>5/8 成功</td><td>3 次 CDP error</td></tr>
+            <tr><td>独立 context/page，N=10</td><td>6/10 成功</td><td>3 次 widget 未加载（约 30.4 秒）+ 1 次 CDP error</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>单 broker 的 10 路并发测试在第 5 次 acquire 遇到一次 30 秒 CDP <code>Runtime.evaluate</code> 超时；刷新 widget 后，其余请求以 31.8–33.4 秒的含排队延迟完成。这说明 <strong>TokenBroker/CDP 存在需要修复的长尾可靠性风险</strong>，但它是独立故障模式：T4 的正常 10 路 mint 全部在 3.835 秒内完成，T5/T8/T10 的所有 mint 调用也成功返回，不能把完整路径的上游 503 归因于这次 CDP 超时。</p>
+      <p>多页面数据只说明 N≤6 时并行创建/铸 token 可行，N≥8 时页面/CDP 初始化开始不稳定；其耗时包含页面创建，不能与已预热页面的 <code>mint_ms</code> 直接比较。</p>
+    </section>
+
+    <section id="t5">
+      <h2><span class="section-no">03</span>T5：阶梯并发 burst——主要损失发生在上游</h2>
+      <p>先做一次 N=1 canary：1/1 成功，mint 857 ms，headers 5,611 ms，TTFT 5,936 ms，说明完整链路在阶梯测试前可用。</p>
+      <div class="table-wrap">
+        <table class="dense">
+          <thead><tr><th class="num">N</th><th class="num">轮数</th><th class="num">成功 / 总数</th><th class="num">成功率</th><th class="num">503 率</th><th class="num">mint_ms 均值（范围）</th><th class="num">成功请求 headers_ms：均值 / 中位数（范围）</th><th class="num">成功请求 TTFT：均值 / 中位数（范围）</th></tr></thead>
+          <tbody>
+            <tr><td class="num">2</td><td class="num">3</td><td class="num">4/6</td><td class="num">66.7%</td><td class="num">33.3%</td><td class="num">632（427–832）</td><td class="num">11,518 / 9,110（6,900–20,951）</td><td class="num">12,046 / 9,814（7,289–21,266）</td></tr>
+            <tr><td class="num">4</td><td class="num">3</td><td class="num">1/12</td><td class="num">8.3%</td><td class="num">91.7%</td><td class="num">1,076（446–1,714）</td><td class="num">8,819 / 8,819（仅此 1 次）</td><td class="num">9,434 / 9,434（仅此 1 次）</td></tr>
+            <tr><td class="num">6</td><td class="num">2</td><td class="num">7/12</td><td class="num">58.3%</td><td class="num">41.7%</td><td class="num">991（150–2,329）</td><td class="num">28,073 / 17,977（15,794–52,733）</td><td class="num">29,216 / 21,031（16,722–53,738）</td></tr>
+            <tr><td class="num">8</td><td class="num">2</td><td class="num">6/16</td><td class="num">37.5%</td><td class="num">62.5%</td><td class="num">1,763（433–3,082）</td><td class="num">17,447 / 18,133（3,256–30,214）</td><td class="num">18,637 / 18,804（3,793–33,402）</td></tr>
+            <tr><td class="num">10</td><td class="num">2</td><td class="num">11/20</td><td class="num">55.0%</td><td class="num">45.0%</td><td class="num">2,076（423–3,689）</td><td class="num">16,412 / 16,512（11,488–20,812）</td><td class="num">17,419 / 17,536（11,906–21,878）</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>五档共 66 次完整请求：29 次成功、37 次 HTTP 503。N=2 的第三轮已出现 0/2 成功，因此不能把 N=2 视为“保证安全”的并发值。</p>
+
+      <figure aria-labelledby="fig2-caption">
+        <figcaption id="fig2-caption">
+          <span class="figure-kicker">图 2 · T5 / FULL-PATH BURST</span>
+          <h3>阶梯并发下的成功率与 503 率：显著非单调</h3>
+          <p>每组两根柱分别表示 HTTP 200 成功率与 HTTP 503 率；两者合计 100%。样本按时间顺序执行，不能将波动直接解释为 N 的因果效应。</p>
+        </figcaption>
+        <div class="chart-scroll">
+          <svg viewBox="0 0 960 500" role="img" aria-labelledby="svg2-title svg2-desc">
+            <title id="svg2-title">T5 阶梯并发 N 对成功率与 503 率</title>
+            <desc id="svg2-desc">N 等于 2、4、6、8、10 时，成功率依次为 66.7%、8.3%、58.3%、37.5%、55.0%，503 率依次为 33.3%、91.7%、41.7%、62.5%、45.0%。N 等于 4 成功率最低，N 等于 6 回升，呈非单调。</desc>
+            <defs>
+              <marker id="arrow-nonmonotonic" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto" markerUnits="strokeWidth">
+                <path d="M0,0 L0,6 L7,3 z" fill="#9d3f29"></path>
+              </marker>
+            </defs>
+            <g aria-hidden="true">
+              <rect x="100" y="13" width="15" height="13" fill="#315b50"></rect>
+              <text class="legend" x="124" y="25">HTTP 200 成功率</text>
+              <rect x="272" y="13" width="15" height="13" fill="#bb633e"></rect>
+              <text class="legend" x="296" y="25">HTTP 503 率</text>
+
+              <line class="grid" x1="90" y1="60" x2="880" y2="60"></line>
+              <line class="grid" x1="90" y1="126" x2="880" y2="126"></line>
+              <line class="grid" x1="90" y1="192" x2="880" y2="192"></line>
+              <line class="grid" x1="90" y1="225" x2="880" y2="225"></line>
+              <line class="grid" x1="90" y1="258" x2="880" y2="258"></line>
+              <line class="grid" x1="90" y1="324" x2="880" y2="324"></line>
+              <line class="axis" x1="90" y1="390" x2="880" y2="390"></line>
+              <line class="axis" x1="90" y1="60" x2="90" y2="390"></line>
+              <text class="tick" x="76" y="65" text-anchor="end">100%</text>
+              <text class="tick" x="76" y="131" text-anchor="end">80%</text>
+              <text class="tick" x="76" y="197" text-anchor="end">60%</text>
+              <text class="tick" x="76" y="230" text-anchor="end">50%</text>
+              <text class="tick" x="76" y="263" text-anchor="end">40%</text>
+              <text class="tick" x="76" y="329" text-anchor="end">20%</text>
+              <text class="tick" x="76" y="395" text-anchor="end">0%</text>
+
+              <rect x="124" y="169.89" width="42" height="220.11" rx="2" fill="#315b50"></rect>
+              <rect x="174" y="280.11" width="42" height="109.89" rx="2" fill="#bb633e"></rect>
+              <rect x="274" y="362.61" width="42" height="27.39" rx="2" fill="#315b50"></rect>
+              <rect x="324" y="87.39" width="42" height="302.61" rx="2" fill="#bb633e"></rect>
+              <rect x="424" y="197.61" width="42" height="192.39" rx="2" fill="#315b50"></rect>
+              <rect x="474" y="252.39" width="42" height="137.61" rx="2" fill="#bb633e"></rect>
+              <rect x="574" y="266.25" width="42" height="123.75" rx="2" fill="#315b50"></rect>
+              <rect x="624" y="183.75" width="42" height="206.25" rx="2" fill="#bb633e"></rect>
+              <rect x="724" y="208.5" width="42" height="181.5" rx="2" fill="#315b50"></rect>
+              <rect x="774" y="241.5" width="42" height="148.5" rx="2" fill="#bb633e"></rect>
+
+              <text class="value" x="145" y="158" text-anchor="middle" style="fill:#315b50">66.7%</text>
+              <text class="value" x="195" y="268" text-anchor="middle" style="fill:#9d3f29">33.3%</text>
+              <text class="value" x="295" y="350" text-anchor="middle" style="fill:#315b50">8.3%</text>
+              <text class="value" x="345" y="75" text-anchor="middle" style="fill:#9d3f29">91.7%</text>
+              <text class="value" x="445" y="186" text-anchor="middle" style="fill:#315b50">58.3%</text>
+              <text class="value" x="495" y="240" text-anchor="middle" style="fill:#9d3f29">41.7%</text>
+              <text class="value" x="595" y="254" text-anchor="middle" style="fill:#315b50">37.5%</text>
+              <text class="value" x="645" y="172" text-anchor="middle" style="fill:#9d3f29">62.5%</text>
+              <text class="value" x="745" y="197" text-anchor="middle" style="fill:#315b50">55.0%</text>
+              <text class="value" x="795" y="229" text-anchor="middle" style="fill:#9d3f29">45.0%</text>
+
+              <rect x="566" y="67" width="300" height="69" rx="4" fill="#f4e4da" stroke="#cfae9b"></rect>
+              <text x="583" y="93" style="fill:#9d3f29;font-weight:800">非单调：N=4 → N=6</text>
+              <text class="value" x="583" y="119" style="fill:#9d3f29">成功率 8.3% → 58.3%</text>
+              <path d="M566,129 C540,145 505,168 459,190" fill="none" stroke="#9d3f29" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-nonmonotonic)"></path>
+
+              <text class="tick" x="170" y="417" text-anchor="middle">2</text>
+              <text class="tick" x="320" y="417" text-anchor="middle">4</text>
+              <text class="tick" x="470" y="417" text-anchor="middle">6</text>
+              <text class="tick" x="620" y="417" text-anchor="middle">8</text>
+              <text class="tick" x="770" y="417" text-anchor="middle">10</text>
+              <text class="axis-label" x="485" y="466" text-anchor="middle">并发档位 N（每档 burst 请求数）</text>
+              <text class="axis-label" x="24" y="225" text-anchor="middle" transform="rotate(-90 24 225)">请求占比（%）</text>
+            </g>
+          </svg>
+        </div>
+        <p class="figure-note">注意“非单调”：N=4 成功率触底后，N=6 与 N=10 反而回升；各档样本少且非随机交叉，不能据此认定 N 越大越好。</p>
+      </figure>
+
+      <h3>关键判读</h3>
+      <ul>
+        <li><strong>铸令牌全部成功</strong>；503 均在上游发送阶段出现，失败请求没有收到任何内容 token。</li>
+        <li>N=10 的 mint 全阶段约 3.6 秒，但成功请求从发送到 TTFT 平均还需 17.4 秒；失败则多在约 16 秒返回 503。<strong>mint 等待远小于上游等待，且 mint 成功并不意味着上游会接受请求。</strong></li>
+        <li>即使成功的请求也有显著排队：N=6 第二轮 6/6 成功，但 TTFT 为 16.7–53.7 秒。这表明“高成功率”和“低延迟”是两个不同目标。</li>
+      </ul>
+    </section>
+
+    <section id="t8">
+      <h2><span class="section-no">04</span>T8：独立 httpx clients 对照——排除共享客户端连接池主因</h2>
+      <div class="table-wrap">
+        <table class="dense">
+          <thead><tr><th class="num">N</th><th class="num">T5 共享 client：成功率</th><th class="num">T8 独立 clients：成功率</th><th class="num">T8 503 率</th><th class="num">T8 mint_ms 均值</th><th class="num">T8 成功 TTFT：均值 / 中位数（范围）</th></tr></thead>
+          <tbody>
+            <tr><td class="num">4</td><td class="num">1/12（8.3%）</td><td class="num">5/12（41.7%）</td><td class="num">58.3%</td><td class="num">1,149 ms</td><td class="num">18,571 / 18,120 ms（15,808–23,062）</td></tr>
+            <tr><td class="num">8</td><td class="num">6/16（37.5%）</td><td class="num">4/16（25.0%）</td><td class="num">75.0%</td><td class="num">1,782 ms</td><td class="num">13,621 / 12,892 ms（8,986–19,715）</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>T8 共 28 次请求仍有 19 次 503。换成每请求独立 TCP/TLS/httpx client 后，既没有消除 503，也没有表现出一致的改善：N=4 较高、N=8 反而较低。</p>
+      <div class="verdict"><p>因此，<strong>共享 httpx 连接池不是 503 的必要条件，也不是本次故障的主因</strong>。由于 T5 与 T8 顺序执行而非同时随机交叉，二者百分比差不能直接解释为连接池的收益或损失；真正稳定的共同点是两种客户端拓扑都在上游收到相同类型的 503。</p></div>
+    </section>
+
+    <section id="t10">
+      <h2><span class="section-no">05</span>T10：随机交叉复测——档间差异主要是时间窗口效应</h2>
+      <p>T10 在首轮之后独立复测 N=1/2/4/10：每档 4 轮，每轮用 seed=42 随机排列四档执行顺序，burst 间隔 20 秒，消除首轮固定档位顺序偏差。实际执行顺序为 <strong>round0：4→2→10→1；round1：10→4→1→2；round2：2→10→4→1；round3：2→4→1→10</strong>。16 个 burst 共发出 <strong>68 次上游请求</strong>，结果为 <strong>30 次 200、37 次 503、1 次 400 <code>Token is invalid</code>，0 次 429/529</strong>。</p>
+
+      <h3><span class="sub-no">5.1</span>按并发档汇总</h3>
+      <div class="table-wrap">
+        <table class="dense">
+          <thead><tr><th class="num">N</th><th class="num">样本</th><th class="num">200</th><th class="num">503</th><th class="num">400</th><th class="num">成功率</th><th class="num">mint_avg</th><th class="num">首响应中位 / 最大</th><th class="num">首内容 TTFT 中位 / 最大</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td class="num">4</td><td class="num">2</td><td class="num">2</td><td class="num">0</td><td class="num">50.0%</td><td class="num">420 ms</td><td class="num">18,820 / 20,223 ms</td><td class="num">19,510 / 21,027 ms</td></tr>
+            <tr><td class="num">2</td><td class="num">8</td><td class="num">6</td><td class="num">2</td><td class="num">0</td><td class="num"><strong class="key">75.0%</strong></td><td class="num">592 ms</td><td class="num">16,716 / 18,943 ms</td><td class="num">18,067 / 19,292 ms</td></tr>
+            <tr><td class="num">4</td><td class="num">16</td><td class="num">7</td><td class="num">8</td><td class="num">1</td><td class="num">43.8%</td><td class="num">1,252 ms</td><td class="num">18,647 / 21,495 ms</td><td class="num">19,096 / 22,291 ms</td></tr>
+            <tr><td class="num">10</td><td class="num">40</td><td class="num">15</td><td class="num">25</td><td class="num">0</td><td class="num">37.5%</td><td class="num">2,090 ms</td><td class="num">20,016 / 46,675 ms</td><td class="num">21,070 / 47,779 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">“首响应”即原始数据的 <code>headers_ms</code>；“首内容 TTFT”即 <code>first_content_ms</code>。N=1 的两次成功样本首响应分别为 17,418/20,223 ms、首内容分别为 17,994/21,027 ms；中位数取两者的均值。</p>
+
+      <h3><span class="sub-no">5.2</span>逐轮明细：整轮齐上齐下</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">N</th><th>round 0</th><th>round 1</th><th>round 2</th><th>round 3</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td>503</td><td>200</td><td>200</td><td>503</td></tr>
+            <tr><td class="num">2</td><td>200+503</td><td>200+200</td><td>503+200</td><td>200+200</td></tr>
+            <tr><td class="num">4</td><td>全 4 个 503</td><td>200+400+503+200</td><td><strong class="key">全 4 个 200</strong></td><td>503+503+200+503</td></tr>
+            <tr><td class="num">10</td><td>3/10 成功</td><td>5/10 成功</td><td>4/10 成功</td><td>3/10 成功</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>N=4 同一档在随机交叉的相邻时间窗内既出现 <strong>0/4</strong> 也出现 <strong>4/4</strong>，直接展示整轮结果随时间窗口齐上齐下；这比首轮单看 N=4 的 8.3% 更能说明上游共享状态的影响。</p>
+
+      <h3><span class="sub-no">5.3</span>首轮 vs 复测：顺序效应被实质削弱</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">N</th><th>首轮（顺序执行）</th><th>复测（随机交叉）</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td>100%（canary 1/1）</td><td>50.0%（2/4）</td></tr>
+            <tr><td class="num">2</td><td>66.7%（4/6）</td><td><strong class="key">75.0%（6/8）</strong></td></tr>
+            <tr><td class="num">4</td><td>8.3%（1/12）</td><td><strong class="key">43.8%（7/16）</strong></td></tr>
+            <tr><td class="num">6</td><td>58.3%（7/12）</td><td>未测</td></tr>
+            <tr><td class="num">8</td><td>37.5%（6/16）</td><td>未测</td></tr>
+            <tr><td class="num">10</td><td>55.0%（11/20）</td><td>37.5%（15/40）</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure aria-labelledby="fig4-caption">
+        <figcaption id="fig4-caption">
+          <span class="figure-kicker">图 4 · FIRST PASS vs RANDOMIZED RETEST</span>
+          <h3>首轮 vs 复测成功率对比</h3>
+          <p>每档两根柱分别为首轮顺序执行与 T10 随机交叉复测的 HTTP 200 成功率；N=1 首轮仅为 1 次 canary，N=6/N=8 未复测，故图中只列四档。</p>
+        </figcaption>
+        <div class="chart-scroll">
+          <svg viewBox="0 0 960 500" role="img" aria-labelledby="svg4-title svg4-desc">
+            <title id="svg4-title">首轮与 T10 随机交叉复测的各并发档成功率对比</title>
+            <desc id="svg4-desc">N 等于 1、2、4、10 时，首轮成功率依次为 100%、66.7%、8.3%、55.0%，复测依次为 50%、75%、43.8%、37.5%。N 等于 4 极端低值明显回归，N 等于 1 从单次 canary 的 100% 回落到 50%，说明档间差异主要是时间窗口效应。</desc>
+            <g aria-hidden="true">
+              <rect x="100" y="13" width="15" height="13" fill="#a99b84"></rect>
+              <text class="legend" x="124" y="25">首轮（顺序执行）</text>
+              <rect x="282" y="13" width="15" height="13" fill="#315b50"></rect>
+              <text class="legend" x="306" y="25">复测 T10（随机交叉）</text>
+              <text class="value" x="850" y="25" text-anchor="end" style="fill:#9d3f29">N=1：100% → 50%</text>
+
+              <line class="grid" x1="90" y1="60" x2="880" y2="60"></line>
+              <line class="grid" x1="90" y1="126" x2="880" y2="126"></line>
+              <line class="grid" x1="90" y1="192" x2="880" y2="192"></line>
+              <line class="grid" x1="90" y1="225" x2="880" y2="225"></line>
+              <line class="grid" x1="90" y1="258" x2="880" y2="258"></line>
+              <line class="grid" x1="90" y1="324" x2="880" y2="324"></line>
+              <line class="axis" x1="90" y1="390" x2="880" y2="390"></line>
+              <line class="axis" x1="90" y1="60" x2="90" y2="390"></line>
+              <text class="tick" x="76" y="65" text-anchor="end">100%</text>
+              <text class="tick" x="76" y="131" text-anchor="end">80%</text>
+              <text class="tick" x="76" y="197" text-anchor="end">60%</text>
+              <text class="tick" x="76" y="230" text-anchor="end">50%</text>
+              <text class="tick" x="76" y="263" text-anchor="end">40%</text>
+              <text class="tick" x="76" y="329" text-anchor="end">20%</text>
+              <text class="tick" x="76" y="395" text-anchor="end">0%</text>
+
+              <rect x="124" y="60" width="48" height="330" rx="2" fill="#a99b84"></rect>
+              <rect x="180" y="225" width="48" height="165" rx="2" fill="#315b50"></rect>
+              <rect x="324" y="169.89" width="48" height="220.11" rx="2" fill="#a99b84"></rect>
+              <rect x="380" y="142.5" width="48" height="247.5" rx="2" fill="#315b50"></rect>
+              <rect x="524" y="362.61" width="48" height="27.39" rx="2" fill="#a99b84"></rect>
+              <rect x="580" y="245.46" width="48" height="144.54" rx="2" fill="#315b50"></rect>
+              <rect x="724" y="208.5" width="48" height="181.5" rx="2" fill="#a99b84"></rect>
+              <rect x="780" y="266.25" width="48" height="123.75" rx="2" fill="#315b50"></rect>
+
+              <text class="value" x="148" y="49" text-anchor="middle" style="fill:#765340">100%</text>
+              <text class="value" x="204" y="213" text-anchor="middle" style="fill:#315b50">50.0%</text>
+              <text class="value" x="348" y="158" text-anchor="middle" style="fill:#765340">66.7%</text>
+              <text class="value" x="404" y="130" text-anchor="middle" style="fill:#315b50">75.0%</text>
+              <text class="value" x="548" y="350" text-anchor="middle" style="fill:#765340">8.3%</text>
+              <text class="value" x="604" y="233" text-anchor="middle" style="fill:#315b50">43.8%</text>
+              <text class="value" x="748" y="197" text-anchor="middle" style="fill:#765340">55.0%</text>
+              <text class="value" x="804" y="254" text-anchor="middle" style="fill:#315b50">37.5%</text>
+
+              <rect x="482" y="75" width="326" height="63" rx="4" fill="#f4e4da" stroke="#cfae9b"></rect>
+              <text x="500" y="101" style="fill:#9d3f29;font-weight:800">N=4 极端低值回归</text>
+              <text class="value" x="500" y="125" style="fill:#9d3f29">8.3% → 43.8%（+35.5 pp）</text>
+              <path d="M604,143 L604,232" fill="none" stroke="#9d3f29" stroke-width="1.8" stroke-dasharray="5 4"></path>
+
+              <text class="tick" x="176" y="417" text-anchor="middle">1</text>
+              <text class="tick" x="376" y="417" text-anchor="middle">2</text>
+              <text class="tick" x="576" y="417" text-anchor="middle">4</text>
+              <text class="tick" x="776" y="417" text-anchor="middle">10</text>
+              <text class="axis-label" x="485" y="466" text-anchor="middle">并发档位 N（每档 burst 请求数）</text>
+              <text class="axis-label" x="24" y="225" text-anchor="middle" transform="rotate(-90 24 225)">HTTP 200 成功率（%）</text>
+            </g>
+          </svg>
+        </div>
+        <p class="figure-note"><strong>档间差异主要是时间窗口效应。</strong> N=4 从 8.3% 回升至 43.8%，N=1 从 canary 100% 回落至 50%；首轮的固定顺序百分比不能直接解释为 N 的因果效应。</p>
+      </figure>
+
+      <p>首轮 N=4 的 8.3% 极端低值在复测回升到 43.8%，而 N=1 从 canary 的 1/1 回落到 2/4。结合随机交叉后的整轮齐上齐下，<strong>首轮档间差异主要是各档恰好落在不同上游容量时间窗，而不是由并发数单独造成</strong>。这并不证明并发完全无关：复测中 N=10 的点估计最低、mint 排队也最长；它削弱的是“首轮百分比可直接当作 N 的因果效应”这条推断。</p>
+
+      <h3><span class="sub-no">5.4</span>burst 内位置：近似随机抽签，而非“前快后慢”</h3>
+      <p>每个位置均有 4 个样本：</p>
+      <div class="table-wrap">
+        <table class="dense">
+          <thead><tr><th>档位</th><th class="num">idx0</th><th class="num">idx1</th><th class="num">idx2</th><th class="num">idx3</th><th class="num">idx4</th><th class="num">idx5</th><th class="num">idx6</th><th class="num">idx7</th><th class="num">idx8</th><th class="num">idx9</th></tr></thead>
+          <tbody>
+            <tr><td>N=10</td><td class="num">50%</td><td class="num">25%</td><td class="num">75%</td><td class="num">0%</td><td class="num">25%</td><td class="num">25%</td><td class="num">50%</td><td class="num">25%</td><td class="num">50%</td><td class="num">50%</td></tr>
+            <tr><td>N=4</td><td class="num">50%</td><td class="num">25%</td><td class="num">50%</td><td class="num">50%</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+            <tr><td>N=2</td><td class="num">75%</td><td class="num">75%</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure aria-labelledby="fig5-caption">
+        <figcaption id="fig5-caption">
+          <span class="figure-kicker">图 5 · T10 / N=10 POSITION ANALYSIS</span>
+          <h3>N=10 burst 内位置成功率分布</h3>
+          <p>横轴为 burst 内 request_index，每位置 4 个样本；柱形为 HTTP 200 成功率，虚线为 N=10 全部 40 个样本的总成功率 37.5%。</p>
+        </figcaption>
+        <div class="chart-scroll">
+          <svg viewBox="0 0 960 460" role="img" aria-labelledby="svg5-title svg5-desc">
+            <title id="svg5-title">T10 N=10 burst 内 idx0 到 idx9 的成功率</title>
+            <desc id="svg5-desc">idx0 到 idx9 的成功率依次为 50%、25%、75%、0%、25%、25%、50%、25%、50%、50%。成功率不随位置单调下降，近似随机分布，而非前几路确定成功、后几路确定失败。</desc>
+            <g aria-hidden="true">
+              <rect x="100" y="13" width="15" height="13" fill="#315b50"></rect>
+              <text class="legend" x="124" y="25">位置成功率（每位置 n=4）</text>
+              <line x1="354" y1="20" x2="388" y2="20" stroke="#9d3f29" stroke-width="2" stroke-dasharray="5 4"></line>
+              <text class="legend" x="398" y="25">N=10 总成功率 37.5%</text>
+
+              <line class="grid" x1="100" y1="50" x2="880" y2="50"></line>
+              <line class="grid" x1="100" y1="112" x2="880" y2="112"></line>
+              <line class="grid" x1="100" y1="174" x2="880" y2="174"></line>
+              <line class="grid" x1="100" y1="205" x2="880" y2="205"></line>
+              <line class="grid" x1="100" y1="236" x2="880" y2="236"></line>
+              <line class="grid" x1="100" y1="298" x2="880" y2="298"></line>
+              <line class="axis" x1="100" y1="360" x2="880" y2="360"></line>
+              <line class="axis" x1="100" y1="50" x2="100" y2="360"></line>
+              <text class="tick" x="85" y="55" text-anchor="end">100%</text>
+              <text class="tick" x="85" y="117" text-anchor="end">80%</text>
+              <text class="tick" x="85" y="179" text-anchor="end">60%</text>
+              <text class="tick" x="85" y="210" text-anchor="end">50%</text>
+              <text class="tick" x="85" y="241" text-anchor="end">40%</text>
+              <text class="tick" x="85" y="303" text-anchor="end">20%</text>
+              <text class="tick" x="85" y="365" text-anchor="end">0%</text>
+
+              <rect x="125" y="205" width="52" height="155" rx="2" fill="#315b50"></rect>
+              <rect x="200" y="282.5" width="52" height="77.5" rx="2" fill="#6f9186"></rect>
+              <rect x="275" y="127.5" width="52" height="232.5" rx="2" fill="#315b50"></rect>
+              <rect x="350" y="358" width="52" height="2" rx="1" fill="#c9beac"></rect>
+              <rect x="425" y="282.5" width="52" height="77.5" rx="2" fill="#6f9186"></rect>
+              <rect x="500" y="282.5" width="52" height="77.5" rx="2" fill="#6f9186"></rect>
+              <rect x="575" y="205" width="52" height="155" rx="2" fill="#315b50"></rect>
+              <rect x="650" y="282.5" width="52" height="77.5" rx="2" fill="#6f9186"></rect>
+              <rect x="725" y="205" width="52" height="155" rx="2" fill="#315b50"></rect>
+              <rect x="800" y="205" width="52" height="155" rx="2" fill="#315b50"></rect>
+
+              <line x1="100" y1="243.75" x2="880" y2="243.75" stroke="#9d3f29" stroke-width="2" stroke-dasharray="5 4"></line>
+              <text class="value" x="870" y="232" text-anchor="end" style="fill:#9d3f29">37.5%</text>
+
+              <text class="value" x="151" y="193" text-anchor="middle" style="fill:#315b50">50%</text>
+              <text class="value" x="226" y="270" text-anchor="middle" style="fill:#315b50">25%</text>
+              <text class="value" x="301" y="115" text-anchor="middle" style="fill:#315b50">75%</text>
+              <text class="value" x="376" y="345" text-anchor="middle" style="fill:#9d3f29">0%</text>
+              <text class="value" x="451" y="270" text-anchor="middle" style="fill:#315b50">25%</text>
+              <text class="value" x="526" y="270" text-anchor="middle" style="fill:#315b50">25%</text>
+              <text class="value" x="601" y="193" text-anchor="middle" style="fill:#315b50">50%</text>
+              <text class="value" x="676" y="270" text-anchor="middle" style="fill:#315b50">25%</text>
+              <text class="value" x="751" y="193" text-anchor="middle" style="fill:#315b50">50%</text>
+              <text class="value" x="826" y="193" text-anchor="middle" style="fill:#315b50">50%</text>
+
+              <text class="tick" x="151" y="389" text-anchor="middle">idx0</text>
+              <text class="tick" x="226" y="389" text-anchor="middle">idx1</text>
+              <text class="tick" x="301" y="389" text-anchor="middle">idx2</text>
+              <text class="tick" x="376" y="389" text-anchor="middle">idx3</text>
+              <text class="tick" x="451" y="389" text-anchor="middle">idx4</text>
+              <text class="tick" x="526" y="389" text-anchor="middle">idx5</text>
+              <text class="tick" x="601" y="389" text-anchor="middle">idx6</text>
+              <text class="tick" x="676" y="389" text-anchor="middle">idx7</text>
+              <text class="tick" x="751" y="389" text-anchor="middle">idx8</text>
+              <text class="tick" x="826" y="389" text-anchor="middle">idx9</text>
+              <text class="axis-label" x="490" y="435" text-anchor="middle">burst 内位置 request_index（每位置 4 个样本）</text>
+              <text class="axis-label" x="26" y="205" text-anchor="middle" transform="rotate(-90 26 205)">HTTP 200 成功率（%）</text>
+            </g>
+          </svg>
+        </div>
+        <p class="figure-note">idx2=75%、idx3=0%、idx9=50%，没有随位置单调下降：更像每一路独立面对上游容量抽签，而不是确定性的“前快后慢”。每位置仅 4 个样本，不应把百分比视为精确位置概率。</p>
+      </figure>
+
+      <p>这不符合“前几路占满快速槽位、后几路排队”的确定性分配。历史 <code>LIMITS.md</code> 的“7 快 3 慢”模式在 T10 时间窗没有复现；N=4 与 N=2 的位置结果同样没有稳定的末位惩罚。</p>
+
+      <h3><span class="sub-no">5.5</span>Wilson 置信区间与两比例检验</h3>
+      <p>首轮、复测及两轮合并的二项比例 Wilson 95% 置信区间如下。首轮 N=1 仅为一次 canary，不纳入比例检验；N=6/N=8 未复测，不做两轮合并。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>数据范围</th><th class="num">档位</th><th class="num">成功 / 样本</th><th class="num">点估计</th><th>Wilson 95% 区间</th></tr></thead>
+          <tbody>
+            <tr><td>复测 T10</td><td class="num">N=1</td><td class="num">2/4</td><td class="num">50.0%</td><td class="num"><strong class="key">15.0%–85.0%</strong></td></tr>
+            <tr><td>复测 T10</td><td class="num">N=2</td><td class="num">6/8</td><td class="num">75.0%</td><td class="num"><strong class="key">40.9%–92.9%</strong></td></tr>
+            <tr><td>复测 T10</td><td class="num">N=4</td><td class="num">7/16</td><td class="num">43.8%</td><td class="num">23.1%–66.8%</td></tr>
+            <tr><td>复测 T10</td><td class="num">N=10</td><td class="num">15/40</td><td class="num">37.5%</td><td class="num">24.2%–53.0%</td></tr>
+            <tr><td>首轮 T5</td><td class="num">N=2</td><td class="num">4/6</td><td class="num">66.7%</td><td class="num">30.0%–90.3%</td></tr>
+            <tr><td>首轮 T5</td><td class="num">N=4</td><td class="num">1/12</td><td class="num">8.3%</td><td class="num">1.5%–35.4%</td></tr>
+            <tr><td>首轮 T5</td><td class="num">N=10</td><td class="num">11/20</td><td class="num">55.0%</td><td class="num">34.2%–74.2%</td></tr>
+            <tr><td>两轮合并</td><td class="num">N=2</td><td class="num">10/14</td><td class="num">71.4%</td><td class="num"><strong class="key">45.4%–88.3%</strong></td></tr>
+            <tr><td>两轮合并</td><td class="num">N=4</td><td class="num">8/28</td><td class="num">28.6%</td><td class="num">15.3%–47.1%</td></tr>
+            <tr><td>两轮合并</td><td class="num">N=10</td><td class="num">26/60</td><td class="num">43.3%</td><td class="num"><strong class="key">31.6%–55.9%</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="verdict"><p>复测 N=2 与 N=10 的区间在 <strong>40.9%–53.0%</strong> 重叠，两轮合并后也仍有重叠。合并两轮的 <strong>N=2（10/14）vs N=10（26/60）两比例 z 检验为 z=1.89，未达 |z|&gt;1.96 的 p&lt;0.05 阈值</strong>，因此不能宣称强统计显著差异。区间重叠不是“两者相同”的证明；burst 内请求还可能相关，且合并两轮会混入时间窗差异，独立二项近似只用于表达样本精度。</p></div>
+
+      <h3><span class="sub-no">5.6</span>唯一 token 类错误</h3>
+      <p>复测唯一非 503 错误是 <strong>round1、N=4、idx1 的 <code>400 Token is invalid</code></strong>：<code>mint_ms=1162</code>、<code>total_ms=885</code>、返回 token 长度 763（正常约 1950–2008），且没有上游等待。这是 T5/T8/T10 共 <strong>162 次完整路径主测试请求中唯一的 token 类错误</strong>，说明 token 铸造/交付本身可靠性很高，但这一个孤例不能用于估计精确故障率。</p>
+    </section>
+
+    <section id="attribution">
+      <h2><span class="section-no">06</span>归因分析</h2>
+      <h3><span class="sub-no">6.1</span>mint 层：真实存在串行瓶颈，但不是当前首要瓶颈</h3>
+      <p>证据链完整：单路约 0.4 秒，多路按排位线性增长，N=10 最后一路约 3.7 秒；独立页面 N≤6 可并行 mint，说明等待来自共享页面/widget 的串行化，而不是一个不可突破的全局 N 上限。</p>
+      <p>但它解释不了完整路径的主要故障：</p>
+      <ul>
+        <li>T5/T8/T10 每个请求的 mint 调用都成功返回；T10 仅有一个短 token 在上游被判为 400，而不是 mint/CDP 失败；</li>
+        <li>N=2 在 mint 仅约 0.8 秒完成时仍会整轮 503；</li>
+        <li>N=10 的 3.7 秒 mint 阶段结束后，上游仍需约 16 秒才拒绝，成功请求也需更久才出首 token；</li>
+        <li>503 是上游 HTTP 响应，不是浏览器/CDP 异常。</li>
+      </ul>
+      <p>所以优化 mint 会降低排队和 token 过期风险，但<strong>不能据此承诺降低上游 503</strong>。</p>
+
+      <h3><span class="sub-no">6.2</span>上游层：随时间波动的共享容量/调度失败是首要瓶颈</h3>
+      <p><strong>T10 是因果权重的关键修正</strong>：首轮把 N=4 的 8.3% 与 N=6 的 58.3% 描述为显著非单调，仍可能让读者把档间差异理解为并发效应；随机交叉后，N=4 回到 43.8%，N=1 也降至 50%，且同一 N=4 在不同轮次出现 0/4 与 4/4。由此，<strong>“并发数 → 失败率”的简单因果链被明显削弱，“上游共享容量随时间波动 → 同一时段多路齐上齐下”成为主因解释</strong>。N=10 复测成功率点估计最低，说明更高并发可能进一步摊薄成功率，但其区间与 N=2 重叠，不能反转为另一种确定性并发结论。</p>
+      <p>首轮 503 与 T10 的 400 都是 RFC-7807 风格的上游响应，503 明确指向 NVCF invocation URL，例如：</p>
+      <pre><code>data:{"type":"about:blank","title":"Service Unavailable","status":503,
+"detail":"503 Service Unavailable from POST https://...invocation.api.nvcf.nvidia.com/v1/chat/completions",
+"instance":"/v2/predict/models/qc69jvmznzxy/kimi-k3_1-pro", ...}</code></pre>
+      <p>首轮这些 503 不是本地 wrapper 合成的 <code>upstream_capacity</code>，也不是 429 或传输异常；T10 的孤立 token 400 则单独归类，不混入 503 容量错误。结合 T8 与 T10，最合理的归因是 <strong>NVIDIA 网关到模型后端随时间波动的可用容量/调度不足</strong>：部分请求被延迟后接受，部分在等待后返回 503。仅凭客户端数据无法再细分是副本数、prefill 工作预算、后端池还是网关队列耗尽，因此这里不把某一种内部实现当成已证实事实。</p>
+
+      <h3><span class="sub-no">6.3</span>约 16 秒超时模式</h3>
+      <p>以下延迟分布针对<strong>首轮 T5/T8 的 56 个 503</strong>（T10 未并入该直方图），<code>total_ms</code> 从上游发送开始：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>延迟区间</th><th class="num">数量</th><th class="num">占比</th></tr></thead>
+          <tbody>
+            <tr><td>&lt;5 秒</td><td class="num">6</td><td class="num">10.7%</td></tr>
+            <tr><td>5–15 秒</td><td class="num">6</td><td class="num">10.7%</td></tr>
+            <tr><td>15–17 秒</td><td class="num"><strong class="key">43</strong></td><td class="num"><strong class="key">76.8%</strong></td></tr>
+            <tr><td>≥17 秒</td><td class="num">1</td><td class="num">1.8%</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure aria-labelledby="fig3-caption">
+        <figcaption id="fig3-caption">
+          <span class="figure-kicker">图 3 · 首轮 T5/T8 的 56 次 HTTP 503</span>
+          <h3>503 延迟分布：15–17 秒形成集中尖峰</h3>
+          <p>横轴为从上游发送开始的 total_ms 延迟区间，纵轴为失败次数。深红柱突出占比 76.8% 的 15–17 秒样本。</p>
+        </figcaption>
+        <div class="chart-scroll">
+          <svg viewBox="0 0 960 460" role="img" aria-labelledby="svg3-title svg3-desc">
+            <title id="svg3-title">56 次 HTTP 503 的延迟分布直方图</title>
+            <desc id="svg3-desc">小于 5 秒有 6 次，5 到 15 秒有 6 次，15 到 17 秒有 43 次，17 秒及以上有 1 次。15 到 17 秒区间占 76.8%，形成显著尖峰。</desc>
+            <g aria-hidden="true">
+              <line class="grid" x1="100" y1="50" x2="850" y2="50"></line>
+              <line class="grid" x1="100" y1="112" x2="850" y2="112"></line>
+              <line class="grid" x1="100" y1="174" x2="850" y2="174"></line>
+              <line class="grid" x1="100" y1="236" x2="850" y2="236"></line>
+              <line class="grid" x1="100" y1="298" x2="850" y2="298"></line>
+              <line class="axis" x1="100" y1="360" x2="850" y2="360"></line>
+              <line class="axis" x1="100" y1="50" x2="100" y2="360"></line>
+              <text class="tick" x="85" y="55" text-anchor="end">50</text>
+              <text class="tick" x="85" y="117" text-anchor="end">40</text>
+              <text class="tick" x="85" y="179" text-anchor="end">30</text>
+              <text class="tick" x="85" y="241" text-anchor="end">20</text>
+              <text class="tick" x="85" y="303" text-anchor="end">10</text>
+              <text class="tick" x="85" y="365" text-anchor="end">0</text>
+
+              <rect x="150" y="322.8" width="100" height="37.2" rx="3" fill="#d5a487"></rect>
+              <rect x="330" y="322.8" width="100" height="37.2" rx="3" fill="#d5a487"></rect>
+              <rect x="510" y="93.4" width="100" height="266.6" rx="3" fill="#9d3f29"></rect>
+              <rect x="690" y="353.8" width="100" height="6.2" rx="2" fill="#d5a487"></rect>
+
+              <text class="value" x="200" y="310" text-anchor="middle" style="fill:#765340">6 次</text>
+              <text class="value" x="380" y="310" text-anchor="middle" style="fill:#765340">6 次</text>
+              <text class="value" x="560" y="126" text-anchor="middle" style="fill:#ffffff;font-size:17px">43 次</text>
+              <text class="value" x="560" y="151" text-anchor="middle" style="fill:#f8ddce">76.8%</text>
+              <text class="value" x="740" y="339" text-anchor="middle" style="fill:#765340">1 次</text>
+              <text x="560" y="75" text-anchor="middle" style="fill:#9d3f29;font-weight:800">15–17 秒尖峰</text>
+              <path d="M560,80 L560,89" stroke="#9d3f29" stroke-width="2"></path>
+
+              <text class="tick" x="200" y="389" text-anchor="middle">&lt;5s</text>
+              <text class="tick" x="380" y="389" text-anchor="middle">5–15s</text>
+              <text class="tick" x="560" y="389" text-anchor="middle" style="fill:#9d3f29;font-weight:800">15–17s</text>
+              <text class="tick" x="740" y="389" text-anchor="middle">≥17s</text>
+              <text class="axis-label" x="475" y="435" text-anchor="middle">503 延迟区间（total_ms，从上游发送开始）</text>
+              <text class="axis-label" x="26" y="205" text-anchor="middle" transform="rotate(-90 26 205)">失败次数</text>
+            </g>
+          </svg>
+        </div>
+        <p class="figure-note">43 个尖峰样本的中位数为 16.114 秒；除一个 16.877 秒外，其余均集中在 16.028–16.261 秒。另有快速拒绝和更长尾部。</p>
+      </figure>
+
+      <p>15–17 秒这一组的中位数为 <strong>16.114 秒</strong>，范围 16.028–16.877 秒；43 个样本中除一个 16.877 秒外，其余集中在 16.028–16.261 秒。这个高度集中的平台很像上游链路中某个固定的等待/获取容量超时后转成 503，而不是客户端主动超时：</p>
+      <ul>
+        <li>T8 的独立 clients 同样在约 16 秒收到 503；</li>
+        <li>客户端配置的 read timeout 是 300 秒，且拿到的是明确的上游 HTTP 503 body；</li>
+        <li>T4 的 mint-only 在没有上游请求时不存在 16 秒拒绝。</li>
+      </ul>
+      <p>不过，<strong>“集中约 16 秒”不是所有 503 的统一规律</strong>：T5 N=4/N=6 的早期轮次还出现约 1.0–1.1、4.4、5.5–6.1、12.9–13.0 秒的 503，N=10 有一个 31.146 秒的 503。因此应表述为“存在显著的约 16 秒超时/拒绝模式，另有快速拒绝和更长尾部”，而不是“上游永远固定 16 秒拒绝”。它与历史观察到的 45 秒 <code>Pool#acquire</code> HTTP 500 也不等价，本次没有证据把二者认定为同一个超时器。</p>
+
+      <h3><span class="sub-no">6.4</span>为什么没有 429 / 529——与历史 LIMITS.md 的对比</h3>
+      <p>历史 <code>LIMITS.md</code>（2026-11-07）在同一 Playground 模型、单 IP/单浏览器会话下观察到：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>历史测试</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr><td>10 路小 prompt burst</td><td>10/10 HTTP 200；7 路约 1 秒首 token，3 路约 21 秒</td></tr>
+            <tr><td>8 路、830-token prompt</td><td>8/8 HTTP 200；6 路约 3.3 秒，2 路约 9.3 秒</td></tr>
+            <tr><td>12 个串行请求，约 1/s</td><td>12/12 HTTP 200</td></tr>
+            <tr><td>后续容量故障</td><td>等待 45 秒后 HTTP 500，body 为 <code>Pool#acquire(Duration) ... timeout of 45000ms</code></td></tr>
+            <tr><td>429 / <code>Retry-After</code> / <code>x-ratelimit-*</code></td><td>均未出现</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>首轮 66 次 T5 + 28 次 T8 的 56 次失败全部是 503；加入 T10 后，两轮共 162 次主测试、94 次上游失败，其中 <strong>93 次 503、1 次 token 类 400，仍无 429/529</strong>。合理的解释是：<strong>这个入口主要用排队和容量错误表达压力，而不是用标准速率限制码表达压力</strong>。没有 429 不等于没有容量上限；本次说明容量不足时的外在表现可以从历史的延迟/500 变为 503。</p>
+      <p>两次结果差异很大，不能声称服务存在稳定不变的“10 路必成功”或“固定 6–7 个槽位”规则。日期、出口、共享后端负载和路由均不同；本次还是 mint 完成后同时发送的 burst。历史数据应作为机制对照，而不是当前容量承诺。</p>
+    </section>
+
+    <section id="findings">
+      <h2><span class="section-no">07</span>关键发现</h2>
+      <ol class="findings">
+        <li><strong>同期生产对照：全部 10 个生产节点都在 2 路配置下承受 18–28% 的 503 错误率。</strong> 这是本次实验最重要的旁证，直接排除了「lab 并发配置导致失败」的解释。
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>生产节点</th><th>地域</th><th class="num">累计请求</th><th class="num">累计错误</th><th class="num">错误率</th></tr></thead>
+              <tbody>
+                <tr><td>8000 ph01</td><td>Philippines</td><td class="num">3,667</td><td class="num">668</td><td class="num">18.2%</td></tr>
+                <tr><td>8001 vietnam01</td><td>Vietnam</td><td class="num">2,052</td><td class="num">435</td><td class="num">21.2%</td></tr>
+                <tr><td>8002 malaysia01</td><td>Malaysia</td><td class="num">4,024</td><td class="num">689</td><td class="num">17.1%</td></tr>
+                <tr><td>8003 thailand01</td><td>Thailand</td><td class="num">3,373</td><td class="num">594</td><td class="num">17.6%</td></tr>
+                <tr><td>8004 hk01</td><td>Hong Kong</td><td class="num">356</td><td class="num">80</td><td class="num">22.5%</td></tr>
+                <tr><td>8005 hk02</td><td>Hong Kong</td><td class="num">481</td><td class="num">97</td><td class="num">20.2%</td></tr>
+                <tr><td>8006 hk03</td><td>Hong Kong</td><td class="num">471</td><td class="num">112</td><td class="num">23.8%</td></tr>
+                <tr><td>8007 hk04</td><td>Hong Kong</td><td class="num">481</td><td class="num">96</td><td class="num">20.0%</td></tr>
+                <tr><td>8008 hk05</td><td>Hong Kong</td><td class="num">436</td><td class="num">122</td><td class="num">28.0%</td></tr>
+                <tr><td>8009 jp01</td><td>Japan</td><td class="num">222</td><td class="num">42</td><td class="num">18.9%</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>所有节点的 <code>last_error</code> 与 lab 中观察到的 503 body 完全一致（同一 NVCF invocation URL）；router 把这些失败分类为 <code>category=capacity</code>，且 <code>queue_timeouts_total=0</code>、<code>queued_now=0</code>，说明生产并未因本地排队而失败。这些计数是进程启动以来的累计值，不是严格的同时窗口测量，但 10 个跨 6 个地域的节点一致呈现同类上游 503，足以说明<strong>当前上游处于全局容量紧张状态，与单实例并发配置无关</strong>。</p>
+        </li>
+        <li><strong>首轮非单调极端值没有被复测重现，档间差异主要是时间窗口效应。</strong> 首轮 N=4=8.3%、N=6=58.3%，复测 N=4 回升至 43.8%，N=1 则从 canary 1/1 回落到 2/4；随机交叉下同一 N=4 可整轮 0/4 或 4/4。并发可能改变每请求成功概率，但首轮那种“N=4 必差、N=6/N=10 更好”的曲线不能解释为容量规律。</li>
+        <li><strong>burst 内成功/失败近似随机分布，不是确定性的“前快后慢”。</strong> N=10 各位置成功率为 0%–75%，无随 idx 单调下降趋势；idx2=75%、idx3=0%、idx9=50%。这支持每一路独立面对上游容量抽签，历史“7 快 3 慢”未在本次时间窗复现。</li>
+        <li><strong>N=2 两轮点估计都最高，但统计精度不足以宣告胜出。</strong> 首轮/复测 N=2 为 66.7%/75.0%，N=10 为 55.0%/37.5%；复测 N=2 的 Wilson 95% 区间 40.9%–92.9% 与 N=10 的 24.2%–53.0% 重叠；合并两轮为 71.4%（45.4%–88.3%）与 43.3%（31.6%–55.9%），z=1.89 未达显著阈值。因此 2 路是当前最稳妥的工程倾向，不是已证实的最优并发。</li>
+        <li><strong>约 16 秒是强烈的上游拒绝签名。</strong> 首轮 43/56 个 503 落在 15–17 秒，T5 和独立 client 的 T8 都复现；T10 也出现大量约 16 秒 503，同时仍有快速拒绝与长尾。</li>
+        <li><strong>mint 串行锁是次瓶颈，token 铸造/交付本身很可靠。</strong> 正常排队在 10 路时约 3.7–4.3 秒；162 次主测试仅 1 次 token 类 400。单 broker 压测的 30 秒 CDP 超时与多页面 N≥8 初始化不稳定则是另一类独立可靠性风险。</li>
+        <li><strong>成功不等于快。</strong> 首轮 N=6 一轮 6/6 成功却有 53.7 秒 TTFT；复测 N=10 首内容 TTFT 最大 47.8 秒。仅以 HTTP 成功率选并发会掩盖很长的上游排队。</li>
+        <li><strong>没有证据支持 429/529 限速是主因。</strong> 两轮均没有这两类响应，94 次失败中 93 次是 503，只有 1 次 token 类 400。</li>
+      </ol>
+    </section>
+
+    <section id="recommendations">
+      <h2><span class="section-no">08</span>建议</h2>
+      <h3><span class="sub-no">8.1</span>推荐并发值</h3>
+      <ul>
+        <li><strong>当前证据下优先选择每实例 2 路，不建议直接提升到 4/6/8/10。</strong> N=2 在首轮和复测都是最高成功率档（66.7%/75.0%），N=10 则最低（55.0%/37.5%）；更高并发还会增加 mint 排队（复测均值 N=2：592 ms，N=10：2,090 ms），并可能摊薄每请求成功率。</li>
+        <li><strong>这是一条工程倾向，不是强统计结论。</strong> 合并两轮的 N=2（10/14=71.4%）与 N=10（26/60=43.3%）两比例检验 z=1.89，未达 |z|&gt;1.96 的 p&lt;0.05 阈值，且 Wilson 95% 区间仍重叠；N=2 首轮也出现过整轮 0/2，所以 2 路不是成功率保证。若上线，应保留有限重试、总 deadline 和回退机制。</li>
+        <li><strong>不建议仅凭本轮数据把生产从 2 降到 1。</strong> T10 的 N=1 只有 2/4，且生产 2 路承担真实业务；降并发未必提高单请求成功率，却会直接降低许可吞吐。2 路是两轮共同支持的最稳妥折中，而不是 1 路必然更安全的证据。</li>
+        <li>两轮真正稳固的共同结论是：<strong>提高本地并发许可不能提高上游可用容量</strong>。复测削弱了首轮非单调曲线的并发因果解释，但没有证明并发完全无关。</li>
+        <li>后续应继续在多个独立时间窗做随机交叉的 N=1/2/4/10，扩大每档样本并预先定义成功率与 TTFT SLO；同时观察生产 2 路同一时间窗的表现。现有数据不足以给出长期容量承诺。</li>
+        <li>并发限制应是<strong>每浏览器/broker 实例的在途请求数</strong>，不是全局无差别限流；同时限制 mint 队列长度，避免大量请求先排队铸 token、再在上游集中失败。</li>
+      </ul>
+
+      <h3><span class="sub-no">8.2</span>提高成功率应优先做什么</h3>
+      <ol class="recommendations">
+        <li><strong>优先处理上游 503，而不是先重写 mint。</strong> 在流开始前对 503（以及既有 500/502/504/429）做有上限的重试，每次重试使用新的单次 hCaptcha token，采用 full jitter 的指数退避；不要紧密循环重试，否则只会放大容量压力。</li>
+        <li><strong>为端到端尝试设截止时间并取消旧请求。</strong> 重试预算要覆盖“约 16 秒才失败”的现实，同时防止排队、mint、上游和多次重试叠加成不可控长尾。超过 token 约 2–3 分钟生命周期的排队任务应直接失败并重新获取 token。</li>
+        <li><strong>错开上游发送。</strong> 即便 N 个 token 已铸好，也可用很小的 jitter/发射间隔避免机械地同时打到同一后端；这只是待 A/B 验证的缓解手段，不是已证明的修复。</li>
+        <li><strong>把上游容量与出口时间窗纳入观测。</strong> 记录 <code>buildapi</code>/NVCF 状态码、503 延迟、出口节点、模型、轮次和在途数；用多时间窗数据区分共享容量波动与本地配置问题。更换出口是否有效不能从本轮单出口实验推出，需单独对照。</li>
+        <li><strong>再降低 mint 风险。</strong> 对 CDP 调用设置可恢复超时并刷新 widget，但避免一次性刷新导致全队列追加 30 秒；若扩容，采用少量已预热的独立页面/context，并逐个健康检查。T2b 表明 N≥8 的页面初始化本身就不稳定。</li>
+        <li><strong>需要稳定生产服务时，优先使用正式 NIM API/API key。</strong> 本 Playground 页面明确面向 preview/playground，不应把其共享容量当作生产 SLA。</li>
+      </ol>
+
+      <h3><span class="sub-no">8.3</span>对生产配置的具体建议</h3>
+      <div class="table-wrap">
+        <table class="config-table">
+          <thead><tr><th>配置/策略</th><th>建议</th></tr></thead>
+          <tbody>
+            <tr><td>单实例 <code>max_in_flight</code></td><td>优先维持 2；这是两轮点估计下最稳妥折中，但合并两轮 z=1.89 未达显著阈值且 Wilson 区间重叠，不宣称强显著。不要直接升到 4 以上，也不仅凭小样本降到 1；继续多时间窗复测</td></tr>
+            <tr><td>上游连接池</td><td>保留共享池即可，无需为消除 503 改成每请求独立 client；T8 已证明后者不是修复</td></tr>
+            <tr><td>预流重试</td><td>保留现有有限重试；监控每个逻辑请求的总尝试数，避免多客户端同时重试形成重试风暴</td></tr>
+            <tr><td>超时预算</td><td>不要以 16 秒作为客户端超时；客户端应能读到上游 503。按业务 SLO 设置总 deadline，并区分首次响应与流中响应</td></tr>
+            <tr><td>TokenBroker</td><td>有界队列；监控排队 P50/P95/P99、CDP 超时和 widget 刷新次数；不要在请求已临近 deadline 时继续铸 token</td></tr>
+            <tr><td>告警</td><td>以上游 503 率、约 16 秒 503 数量、成功请求 TTFT P95、重试后最终成功率为主，不能只看 mint 成功率</td></tr>
+            <tr><td>扩缩容</td><td>小步增加已预热实例并实测；不要按“mint 0.4 秒/个”线性推算上游吞吐</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="limitations">
+      <h2><span class="section-no">09</span>资源观测与局限性</h2>
+      <p>T6 共 296 个样本，覆盖约 10 分钟。loadavg 1 分钟值范围 1.90–5.67、中位数 3.20；Mihomo RSS 43.3–70.1 MB，采样期 CPU ticks 从 46 增至 240。<strong>Chrome 的 PID、RSS、PSS、FD、线程和 CPU 指标因权限限制全部为 0，不能据此判断 Chrome 没有资源压力，也不能完成 CPU/内存层面的排除。</strong> loadavg 还是整机指标，无法单独归因于 lab。</p>
+      <h3>本报告的其他边界</h3>
+      <ul>
+        <li><strong>仍是同日、有限时间窗</strong>：首轮 T5/T8 约 22 分钟，T10 约 12 分钟且在同日晚些时候；随机交叉消除了档内顺序偏差，但不能代表跨日、跨周的容量分布。</li>
+        <li><strong>单出口、单模型、单浏览器 lab</strong>：没有出口/地域/模型对照，不能推广到其他部署。</li>
+        <li><strong>样本量小且存在 burst 内相关性</strong>：首轮每档 2–3 轮且顺序执行；T10 每档仅 4 轮，N=1 总样本只有 4。Wilson 区间只表达独立二项近似下的比例精度，重叠不等于无效应，不重叠也不自动证明因果。</li>
+        <li><strong>小 prompt、短输出</strong>：结果主要描述首 token 前的容量/调度，不代表长上下文、长生成或大工具调用的表现。</li>
+        <li><strong>503 内部原因不可见</strong>：客户端能确认是上游容量型失败，但无法直接观测 NVIDIA 内部队列、池或副本状态。</li>
+        <li><strong>多页面与单 broker 测试口径不同</strong>：前者含页面创建，后者是预热页面上的 mint，不应混合计算吞吐。</li>
+        <li><strong>资源数据不完整</strong>：尤其缺少 Chrome 指标，无法排除高并发浏览器初始化时的本地资源影响。</li>
+      </ul>
+    </section>
+
+    <section id="data-index">
+      <h2><span class="section-no">10</span>数据文件索引</h2>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>文件</th><th>内容</th></tr></thead>
+          <tbody>
+            <tr><td><code>canary.jsonl</code></td><td>完整路径 N=1 canary</td></tr>
+            <tr><td><code>mint_only.jsonl</code></td><td>T4，N=1/2/4/6/8/10，共享 TokenBroker，无上游请求</td></tr>
+            <tr><td><code>mint_parallel_{1,2,4,6,8,10}.json</code></td><td>T2b，独立 browser context/page 并行 mint</td></tr>
+            <tr><td><code>mint_serial.jsonl</code>、<code>mint_concurrent.jsonl</code></td><td>T2b，单 broker 串行与并发 acquire 基准</td></tr>
+            <tr><td><code>burst_n{2,4,6,8,10}.jsonl</code></td><td>T5，共享 client 的完整路径 burst</td></tr>
+            <tr><td><code>upstream_n{4,8}.jsonl</code></td><td>T8，独立 httpx clients 的上游对照</td></tr>
+            <tr><td><code>retest.jsonl</code></td><td>T10，N=1/2/4/10、4 轮、seed=42 随机交叉完整路径复测；68 次请求及 schedule marker</td></tr>
+            <tr><td><code>resources.jsonl</code></td><td>T6，约 10 分钟资源采样</td></tr>
+            <tr><td><code>README.md</code></td><td>Lab 隔离、T2b 原始摘要与运行说明</td></tr>
+            <tr><td>worktree 中的 <code>LIMITS.md</code></td><td>2026-11-07 历史限速、容量与缓存对照</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="final-rank">
+        <b>最终归因排序</b>
+        <p>上游随时间波动的共享容量/调度及其 503（主要；T10 随机交叉与生产 10 节点同期 18–28% 错误率共同佐证） → 上游排队造成的高 TTFT（主要延迟） → 共享 TokenBroker 的秒级串行等待（次要、可测量） → CDP/多页面初始化长尾（独立可靠性风险） → token 铸造/交付（162 次主测试仅 1 次 400，非主因） → 共享 httpx 连接池（T8 对照不支持其为主因）。</p>
+      </div>
+    </section>
+
+    <footer>
+      <span>SOURCE · concurrency-lab/results/REPORT.md</span>
+      <span>自包含 HTML · INLINE CSS + SVG · 无需网络</span>
+    </footer>
+  </main>
+</body>
+</html>

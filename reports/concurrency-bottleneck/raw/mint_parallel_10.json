@@ -1,0 +1,52 @@
+{
+  "model": "https://build.nvidia.com/moonshotai/kimi-k3_1-pro/playground",
+  "concurrency": 10,
+  "results": [
+    {
+      "token_length": 1904,
+      "token_fingerprint": "f71a8338ea06",
+      "elapsed_s": 5.01
+    },
+    {
+      "token_length": 1910,
+      "token_fingerprint": "b22980a40b52",
+      "elapsed_s": 4.82
+    },
+    {
+      "error": "widget not loaded",
+      "elapsed_s": 30.37
+    },
+    {
+      "token_length": 1904,
+      "token_fingerprint": "ce6289158a35",
+      "elapsed_s": 5.28
+    },
+    {
+      "error": "widget not loaded",
+      "elapsed_s": 30.38
+    },
+    {
+      "token_length": 1867,
+      "token_fingerprint": "d636b92f8d01",
+      "elapsed_s": 5.25
+    },
+    {
+      "error": "CDPError: Uncaught (in promise)",
+      "elapsed_s": 4.86
+    },
+    {
+      "token_length": 1914,
+      "token_fingerprint": "c53225e55f93",
+      "elapsed_s": 4.49
+    },
+    {
+      "token_length": 1907,
+      "token_fingerprint": "ef468ce77007",
+      "elapsed_s": 5.0
+    },
+    {
+      "error": "widget not loaded",
+      "elapsed_s": 30.37
+    }
+  ]
+}
