@@ -382,9 +382,9 @@ Automatic NIM routing is sticky per session, like the Playground default:
 the initial context/tools hash selects one account, and every hit renews
 the affinity for `NIM_ROUTER_AFFINITY_TTL_S` (default 300 s, sliding).
 An active session therefore keeps its account — and its prompt-cache
-locality — for as long as it keeps requesting; only idling past the TTL
-releases the affinity back to least-loaded selection. Monitor probes never
-create or refresh affinity.
+locality — for as long as it keeps requesting; normal affinity expiry
+requires idling past the TTL (a 429 or an unavailable account still
+releases it immediately). Monitor probes never create or refresh affinity.
 
 | Public model | Status | Wrapper ports (PH / VN / TH / MY) |
 |---|---|---|
