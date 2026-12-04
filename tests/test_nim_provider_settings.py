@@ -643,6 +643,37 @@ async def test_delete_key_only_checks_deleted_and_later_accounts(tmp_path) -> No
 
 
 @pytest.mark.asyncio
+async def test_shifted_monitor_cancellation_clears_old_registry(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _ = make_app(tmp_path, keys="one,two,three")
+    started = asyncio.Event()
+
+    async def measure(client, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(probe, "measure_stream", measure)
+    task = asyncio.create_task(backend.nim_pool.probe_model(
+        MODEL, {"messages": []}, session="shifted-monitor", timeout=10,
+        max_tokens=32, pinned=2,
+    ))
+    await asyncio.wait_for(started.wait(), 1)
+    assert backend.nim_pool._probe_inflight == {(MODEL, 2): 1}
+    response = await client.post("/control/nim/settings", json={
+        "action": "delete_key", "label": "account-1",
+    })
+    assert response.status_code == 200, response.text
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert backend.nim_pool._probe_inflight == {}
+    assert backend.nim_pool._probe_tasks == {}
+    assert backend.nim_pool._account_test_inflight == {}
+    await backend.close()
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_delete_key_remaps_cooldown_and_recovery_to_new_alias(tmp_path) -> None:
     backend, client, _ = make_app(tmp_path, keys="one,two,three")
     earlier = backend.nim_pool._leaf(MODEL, 0)

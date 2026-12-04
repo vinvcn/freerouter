@@ -344,8 +344,13 @@ class NimKeyPool:
                     }
 
                 self._leaves = remap_items(self._leaves)
-                self._probe_inflight = remap_items(self._probe_inflight)
-                self._probe_tasks = remap_items(self._probe_tasks)
+                # Every ordinary monitor was canceled above and its cleanup
+                # still owns the pre-remap key. Drop both registries rather than
+                # moving an entry its finalizer could never find/decrement.
+                # Account tests are rejected by the busy check and never enter
+                # this remapping path.
+                self._probe_inflight.clear()
+                self._probe_tasks.clear()
                 self._account_test_inflight = remap_items(
                     self._account_test_inflight,
                 )
@@ -704,9 +709,13 @@ class NimKeyPool:
             return account, result
         finally:
             if probe_key is not None:
-                self._probe_inflight[probe_key] = max(
-                    0, self._probe_inflight.get(probe_key, 0) - 1
+                remaining = max(
+                    0, self._probe_inflight.get(probe_key, 0) - 1,
                 )
+                if remaining:
+                    self._probe_inflight[probe_key] = remaining
+                else:
+                    self._probe_inflight.pop(probe_key, None)
                 if current_task is not None:
                     tasks = self._probe_tasks.get(probe_key)
                     if tasks is not None:
@@ -714,9 +723,13 @@ class NimKeyPool:
                         if not tasks:
                             self._probe_tasks.pop(probe_key, None)
                 if account_test:
-                    self._account_test_inflight[probe_key] = max(
-                        0, self._account_test_inflight.get(probe_key, 0) - 1
+                    remaining = max(
+                        0, self._account_test_inflight.get(probe_key, 0) - 1,
                     )
+                    if remaining:
+                        self._account_test_inflight[probe_key] = remaining
+                    else:
+                        self._account_test_inflight.pop(probe_key, None)
 
     def due_recovery_models(self) -> set[str]:
         now = time.time()
