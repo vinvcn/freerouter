@@ -11,9 +11,11 @@ from nim_openai.metrics import Metrics
 from nim_openai.request_metrics import (
     RequestMetricEventLog,
     add_request_metrics,
+    diff_request_metrics,
     empty_request_metrics,
     percentile,
     request_metric_sample,
+    request_metrics_totals,
     summarize_request_metrics,
 )
 from scripts import nim_dashboard as dash
@@ -267,7 +269,9 @@ def test_idle_counter_scope_does_not_hide_raw_p90() -> None:
 
 
 def test_bounded_event_log_prunes_on_read_and_reports_gap() -> None:
-    log = RequestMetricEventLog(max_events=2, retention_s=100)
+    log = RequestMetricEventLog(
+        max_events=2, retention_s=100, clock=lambda: 120.0,
+    )
     for seq, ts in enumerate((100, 110, 120), 1):
         log.record(sample(10, 1, 1), end_ts=ts)
     page = log.snapshot(0)
@@ -278,6 +282,69 @@ def test_bounded_event_log_prunes_on_read_and_reports_gap() -> None:
     later = log.snapshot(3)
     assert later["events"] == []
     assert later["dropped"] == 0
+
+
+def test_legacy_counters_without_squares_leave_sigma_unknown() -> None:
+    legacy = {
+        "ttft_ms_total": 10000.0,
+        "ttft_samples_total": 2.0,
+        "request_duration_samples": 2.0,
+    }
+    current = request_metrics_totals(legacy)
+    current.update({field: legacy[field] for field in (
+        "ttft_ms_total", "ttft_samples_total",
+    )})
+    assert current["request_ttft_ms_squares_available"] is False
+    delta = diff_request_metrics(current, None)
+    totals = empty_request_metrics()
+    add_request_metrics(totals, delta)
+    result = summarize_request_metrics(totals)
+    assert result["ttft_mean_ms"] == 5000
+    assert result["ttft_stddev_ms"] is None
+    scope = "playground|model|legacy-no-squares"
+    dash._record_request_sample(scope, 1000, legacy, baseline=False)
+    aggregated = dash._request_window_totals([scope], 1001, 300)
+    assert aggregated["ttft_mean_ms"] == 5000
+    assert aggregated["ttft_stddev_ms"] is None
+
+
+def test_known_single_ttft_counter_sample_has_zero_sigma() -> None:
+    result = summarize_request_metrics(
+        sample(100, 2, 8), ttft_samples=None,
+    )
+    assert result["ttft_samples"] == 1
+    assert result["ttft_stddev_ms"] == 0
+
+
+def test_idle_fully_expired_cursor_gets_an_explicit_reset() -> None:
+    now = [1001.0]
+    log = RequestMetricEventLog(retention_s=100, clock=lambda: now[0])
+    log.record(sample(10, 1, 1), end_ts=1000)
+    first = log.snapshot(0)
+    assert first["events"][0]["seq"] == 1
+    now[0] = 1101.0
+    expired = log.snapshot(1)
+    assert expired["events"] == []
+    assert expired["reset"] is True
+    assert expired["dropped"] == 1
+    # A client that has not advanced its cursor still sees the same reset; the
+    # poller must advance to ``seq`` after clearing the disconnected generation.
+    assert log.snapshot(1)["reset"] is True
+
+
+def test_expiry_before_new_event_still_resets_caught_up_cursor() -> None:
+    now = [1001.0]
+    log = RequestMetricEventLog(retention_s=100, clock=lambda: now[0])
+    log.record(sample(10, 1, 1), end_ts=1000)
+    first_generation = log.snapshot(0)["generation"]
+    assert log.snapshot(0)["events"]
+    log.record(sample(20, 2, 2), end_ts=2000)
+    page = log.snapshot(1)
+    assert [event["seq"] for event in page["events"]] == [2]
+    assert page["reset"] is True
+    assert page["dropped"] == 1
+    assert page["generation"] != first_generation
+    assert log.snapshot(2)["reset"] is False
 
 
 def test_success_without_usage_does_not_create_zero_tps_sample() -> None:

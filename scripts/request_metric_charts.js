@@ -72,8 +72,10 @@
     canvas.dataset.crosshairTime = String(point.bucket.ts);
   }
 
-  function clearCrosshairs(panel) {
-    panel?.querySelectorAll("canvas").forEach(canvas => {
+  function clearCrosshairs(panel, source = null) {
+    const canvases = panel ? [...panel.querySelectorAll("canvas")] :
+      source ? [source] : [];
+    canvases.forEach(canvas => {
       if (canvas._drawState) canvas.getContext("2d").putImageData(canvas._drawState.image, 0, 0);
       delete canvas.dataset.crosshairTime;
     });
@@ -98,25 +100,79 @@
     ]);
   }
 
+  function chartWindow(buckets, kind) {
+    const rows = Array.isArray(buckets) ? buckets : [];
+    const first = rows[0] || {};
+    const last = rows.at(-1) || first;
+    const fallbackBucket = Number(last.end_ts) - Number(last.ts);
+    const configured = typeof DATA !== "undefined" && DATA &&
+      typeof windowSeconds === "function" ? {
+        now: Number(DATA.now), windowS: Number(windowSeconds()),
+        bucketS: Number((DATA.window || {}).bucket_s),
+      } : null;
+    const windowS = configured?.windowS > 0 ? configured.windowS :
+      Number(last.end_ts) - Number(first.ts) || 300;
+    const bucketS = (configured?.bucketS > 0 ? configured.bucketS :
+      fallbackBucket > 0 ? fallbackBucket :
+      kind === "ttft" ? Math.min(windowS, 30) : Math.max(1, Math.ceil(windowS / 96)));
+    const now = configured && Number.isFinite(configured.now) ? configured.now : Number(last.end_ts);
+    const start = configured ? Math.floor((now - windowS) / bucketS) * bucketS :
+      Number(first.ts) || 0;
+    return {t0: start, t1: start + windowS, bucketS};
+  }
+
+  // Time ticks are independent of data density: empty buckets still occupy
+  // their slots, and the labels always span the selected window.
+  function axisTicks(t0, t1, innerW, bucketS) {
+    const target = Math.max(2, Math.min(5, Math.floor(innerW / 85) + 1));
+    const roughStep = (t1 - t0) / Math.max(1, target - 1);
+    const steps = [1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1800,
+      3600, 7200, 10800, 21600, 43200, 86400];
+    const step = steps.find(value => value >= roughStep) ||
+      Math.ceil(roughStep / 86400) * 86400;
+    const count = Math.max(1, Math.ceil((t1 - t0) / step));
+    const ticks = [];
+    // Use bucket indexes so 4-second legacy windows also align to 30/60s.
+    const firstIndex = Math.ceil(t0 / bucketS);
+    for (let index = 0; index <= count; index++) {
+      const ts = Math.min(t1, t0 + index * step);
+      ticks.push({ts, bucketIndex: Math.max(firstIndex,
+        Math.min(firstIndex + Math.ceil((t1 - t0) / bucketS) - 1,
+          Math.round((ts - t0) / bucketS)))});
+    }
+    return ticks;
+  }
+
   function draw(canvas, buckets, kind) {
+    if (!canvas || typeof canvas.getContext !== "function") return;
     hideTooltip();
-    const width = Math.max(240, Math.round(canvas.getBoundingClientRect().width || 300));
-    const height = Math.max(135, Math.round(canvas.getBoundingClientRect().height || 150));
+    const rect = canvas.getBoundingClientRect();
+    // Never impose a desktop minimum on the intrinsic width: a narrow mobile
+    // card must remain exactly as wide as its CSS layout box.
+    const width = Math.max(1, Math.round(rect.width || 300));
+    const height = Math.max(135, Math.round(rect.height || 150));
     canvas.width = width; canvas.height = height;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, width, height); ctx.font = "10px sans-serif";
-    const present = (buckets || []).filter(bucket =>
+    const all = Array.isArray(buckets) ? buckets : [];
+    const {t0: start, t1: end, bucketS} = chartWindow(all, kind);
+    const present = all.filter(bucket =>
       kind === "ttft" ? bucket.ttft_samples : bucket[`${kind}_samples`]);
     if (!present.length) {
       ctx.fillStyle = "#8b949e"; ctx.textAlign = "center";
       ctx.fillText("暂无有效样本，不补零", width / 2, height / 2);
       canvas.classList.add("is-empty"); canvas.onmousemove = null;
+      canvas.onmouseleave = null;
+      delete canvas.dataset.axisTicks;
+      delete canvas.dataset.sampleLabels;
+      delete canvas.dataset.crosshairTime;
       canvas._drawState = null;
       return;
     }
-    const margin = {left: 38, right: 12, top: 28, bottom: 43};
-    const innerW = width - margin.left - margin.right;
-    const innerH = height - margin.top - margin.bottom;
+    const margin = {left: Math.min(38, width / 4), right: Math.min(12, width / 8),
+      top: 28, bottom: 43};
+    const innerW = Math.max(1, width - margin.left - margin.right);
+    const innerH = Math.max(1, height - margin.top - margin.bottom);
     const barValue = b => kind === "ttft"
       ? ttftLayers.mean ? b.ttft_mean_ms / 1000 : null : b[kind];
     const lineValue = b => kind === "ttft"
@@ -128,12 +184,9 @@
     const max = Math.max(1, ...present.flatMap(b =>
       [barValue(b), lineValue(b), p30Value(b), ...(bounds(b) || [])].filter(v => v != null))) * 1.15;
     const y = value => margin.top + innerH - value / max * innerH;
-    const start = present[0].ts, end = present[present.length - 1].end_ts;
-    const stepX = innerW / Math.max(1, Math.ceil((end - start) / (present[0].end_ts - present[0].ts)));
+    const stepX = innerW / Math.max(1, Math.ceil((end - start) / bucketS));
     const x = ts => margin.left + (ts - start) / (end - start) * innerW;
-    const tickTarget = Math.max(2, Math.min(5, Math.floor(innerW / 85) + 1));
-    const tickIndexes = new Set(Array.from({length: tickTarget}, (_, index) =>
-      Math.round(index * (present.length - 1) / (tickTarget - 1))));
+    const ticks = axisTicks(start, end, innerW, bucketS);
     const sampleLabelEvery = Math.max(1, Math.ceil(present.length / Math.max(2, Math.floor(innerW / 65))));
     ctx.textBaseline = "middle"; ctx.textAlign = "right";
     for (let index = 0; index <= 3; index++) {
@@ -213,35 +266,38 @@
       }
     });
     ctx.fillStyle = "#8b949e"; ctx.textBaseline = "top";
-    for (const index of tickIndexes) {
-      const point = points[index];
-      ctx.textAlign = index === 0 ? "left" : index === points.length - 1 ? "right" : "center";
-      const tickX = index === 0 ? margin.left : index === points.length - 1 ? width - margin.right : point.center;
-      ctx.fillText(axisTime(point.bucket.ts), tickX, margin.top + innerH + 22);
+    for (const [index, tick] of ticks.entries()) {
+      const tickX = x(tick.ts);
+      ctx.textAlign = index === 0 ? "left" : index === ticks.length - 1 ? "right" : "center";
+      ctx.fillText(axisTime(tick.ts), tickX, margin.top + innerH + 22);
       ctx.strokeStyle = "#30363d"; ctx.beginPath();
-      ctx.moveTo(point.center, margin.top + innerH); ctx.lineTo(point.center, margin.top + innerH + 4); ctx.stroke();
+      ctx.moveTo(tickX, margin.top + innerH); ctx.lineTo(tickX, margin.top + innerH + 4); ctx.stroke();
     }
-    canvas.dataset.axisTicks = String(tickIndexes.size);
+    canvas.dataset.axisTicks = String(ticks.length);
+    canvas.dataset.axisTimes = ticks.map(tick => axisTime(tick.ts)).join(",");
+    delete canvas.dataset.crosshairTime;
     canvas.dataset.sampleLabels = String(Math.ceil(points.length / sampleLabelEvery));
     canvas.classList.remove("is-empty");
     canvas.setAttribute("aria-label", kind === "ttft"
       ? "TTFT 30 秒分桶：柱为平均，区间为平均 ± σ，青色虚线圆点为 P30，黄色菱形为 P90；单样本不画 σ 区间"
       : `${kind.toUpperCase()} 分桶：柱为整体，线为每条平均`);
-    canvas._drawState = {points, width, height, margin, innerH,
-      image: ctx.getImageData(0, 0, width, height), hoverY: null};
+    canvas._drawState = {points, ticks, t0: start, t1: end, width, height,
+      margin, innerW, innerH, image: ctx.getImageData(0, 0, width, height), hoverY: null};
     canvas.onmousemove = event => {
       const rect = canvas.getBoundingClientRect();
       const px = (event.clientX - rect.left) * width / rect.width;
       const py = (event.clientY - rect.top) * height / rect.height;
-      const point = points.find(item => px >= item.left && px < item.right);
-      if (!point) { clearCrosshairs(canvas.closest(".request-metric-grid")); return; }
+      const point = px < margin.left || px > width - margin.right ? null :
+        points.find(item => px >= item.left && px < item.right) ||
+        (px === width - margin.right ? points.at(-1) : null);
+      if (!point) { clearCrosshairs(canvas.closest(".request-metric-grid"), canvas); return; }
       canvas._drawState.hoverY = Math.max(margin.top, Math.min(margin.top + innerH, py));
       const timestamp = point.bucket.ts + Math.max(0, Math.min(1,
         (px - point.left) / Math.max(1, point.right - point.left))) *
         (point.bucket.end_ts - point.bucket.ts);
       standaloneHover(canvas, timestamp, event);
     };
-    canvas.onmouseleave = () => clearCrosshairs(canvas.closest(".request-metric-grid"));
+    canvas.onmouseleave = () => clearCrosshairs(canvas.closest(".request-metric-grid"), canvas);
   }
 
   function formula(kind, m) {
@@ -280,11 +336,21 @@
   function updateExpandButton(card) {
     const button = card.querySelector(".request-metric-expand");
     if (!button) return;
-    const expanded = card.classList.contains("is-expanded");
+    // DOM refresh replaces the card, not the user's intent. Keep both signals
+    // in sync; the class is authoritative because the dashboard restores it.
+    const expanded = card.classList.contains("is-expanded") || expandedCard === card;
+    card.classList.toggle("is-expanded", expanded);
     button.textContent = expanded ? "×" : "⛶";
     button.title = expanded ? "还原图表（Esc）" : "全屏放大图表";
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-expanded", String(expanded));
+  }
+
+  function syncExpandedCard() {
+    const current = document.querySelector(".request-metric-card.is-expanded");
+    expandedCard = current || (expandedCard?.isConnected ? expandedCard : null);
+    document.body.classList.toggle("request-metric-modal-open", Boolean(expandedCard));
+    return expandedCard;
   }
 
   window.toggleRequestMetricFullscreen = function(card) {
@@ -304,11 +370,30 @@
     });
   };
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && expandedCard) toggleRequestMetricFullscreen(expandedCard);
+    if (event.key !== "Escape") return;
+    // Never use a disconnected pre-refresh card as the Escape target.
+    const current = document.querySelector(".request-metric-card.is-expanded") ||
+      (expandedCard?.isConnected ? expandedCard : null);
+    if (current) window.toggleRequestMetricFullscreen(current);
   });
   window.addEventListener("resize", () => {
-    document.querySelectorAll(".request-metric-card").forEach(card =>
-      draw(card.querySelector("canvas"), card._requestBuckets || [], card.dataset.metricKind));
+    document.querySelectorAll(".request-metric-card").forEach(card => {
+      draw(card.querySelector("canvas"), card._requestBuckets || [], card.dataset.metricKind);
+      updateExpandButton(card);
+    });
+    syncExpandedCard();
+    // The unified overlay reads canvas layout after these intrinsic redraws.
+    // Reconcile stale overlays too, including when no hover is active.
+    document.querySelectorAll(".unified-chart-overlay").forEach(overlay => {
+      const chart = overlay._chart;
+      if (!chart) return;
+      const chartRect = chart.getBoundingClientRect();
+      overlay.width = chart.width; overlay.height = chart.height;
+      overlay.style.width = `${chartRect.width}px`;
+      overlay.style.height = `${chartRect.height}px`;
+      overlay.style.left = `${chart.offsetLeft}px`;
+      overlay.style.top = `${chart.offsetTop}px`;
+    });
     if (typeof redrawUnifiedHover === "function") redrawUnifiedHover();
   });
 
@@ -335,6 +420,7 @@
       draw(canvas, buckets, kind);
       if (kind === "ttft") updateLayerControls(item);
       updateExpandButton(item);
+      syncExpandedCard();
     }
   };
   window.requestMetricBucketLines = bucketLines;

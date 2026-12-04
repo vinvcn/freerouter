@@ -341,12 +341,14 @@ def test_stats_json_coalesces_concurrent_builds(dash, monkeypatch) -> None:
 
 def test_window_controls_stick_without_freezing_title(dash) -> None:
     page = dash.PAGE
-    assert '.window-sticky { position: sticky; top: 0; z-index: 60;' in page
+    assert '.window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 0 14px;' in page
     assert '.dashboard-title-bar { padding-bottom: 12px; }' in page
     assert '.sidebar { z-index: 80; }' in page
     assert 'scroll-margin-top: 72px;' in page
     assert '@media (max-width: 650px)' in page
+    assert '.window-sticky { margin: 0 0 12px; padding: 0 12px; }' in page
     assert '.window-sticky .window-controls { justify-content: flex-start; }' in page
+    assert 'max-height: min(42vh, 320px); overflow-x: hidden; overflow-y: auto;' in page
     header_end = page.index("</header>")
     sticky_start = page.index('<div class="window-sticky" id="window-sticky">')
     selector_start = page.index('id="window-selector"')

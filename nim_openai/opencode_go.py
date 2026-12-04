@@ -377,9 +377,13 @@ class OpenCodeGoBackend:
                     if first_token_s is None and detector.finish():
                         first_token_s = time.perf_counter() - started
                     completed = True
-                    event_status = "ok"
+                    if error_text is None:
+                        event_status = "ok"
                 except (asyncio.CancelledError, GeneratorExit):
-                    event_status = "ok" if completed else "cancelled"
+                    event_status = (
+                        "error" if error_text is not None
+                        else "ok" if completed else "cancelled"
+                    )
                     raise
                 except Exception as exc:
                     error_text = f"{type(exc).__name__}: {exc}"[:300]

@@ -105,6 +105,12 @@ class Metrics:
             )
             self._prune(now)
 
+    def record_cancel(self, *, stream: bool, duration_s: float) -> None:
+        """Drain a client-cancelled request without creating a success sample."""
+        self.record_end(
+            stream=stream, status="cancelled", duration_s=duration_s,
+        )
+
     def record_end(
         self,
         *,
@@ -138,7 +144,7 @@ class Metrics:
                 self._active_streams = max(0, self._active_streams - 1)
             if not counted:
                 return
-            if not ok:
+            if not ok and status != "cancelled":
                 self._errors_total += 1
                 self._last_error = error or status
                 self._last_error_ts = now
@@ -163,6 +169,7 @@ class Metrics:
                     "kind": "end",
                     "ts": now,
                     "ok": ok,
+                    "status": status,
                     "dur": max(0.0, float(duration_s)),
                     "ptok": max(0, int(prompt_tokens)),
                     "ctok": max(0, int(completion_tokens)),
@@ -206,7 +213,7 @@ class Metrics:
                     if ev["kind"] == "start":
                         reqs += 1
                     elif ev["kind"] == "end":
-                        if not ev["ok"]:
+                        if not ev["ok"] and ev.get("status") != "cancelled":
                             errs += 1
                         durs.append(ev["dur"])
                         if ev["ttft_ms"] is not None:

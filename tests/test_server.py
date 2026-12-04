@@ -523,6 +523,142 @@ class FakeRouterBackend(FakeBackend):
         )
 
 
+def assert_cancelled_stream_not_completed(app) -> None:
+    snapshot = app.state.metrics.snapshot()
+    assert snapshot["requests_total"] == 1
+    assert snapshot["active_requests"] == 0
+    assert snapshot["active_streams"] == 0
+    assert snapshot["errors_total"] == 0
+    assert snapshot["last_error"] is None
+    assert snapshot["windows"]["err_60s"] == 0
+    assert snapshot["request_duration_samples"] == 0
+    assert snapshot["request_gtps_samples"] == 0
+    assert snapshot["ttft_samples_total"] == 0
+    assert app.state.metrics.request_metric_events()["events"] == []
+
+
+def cancellation_scope(payload: bytes) -> dict:
+    return {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+        "query_string": b"", "root_path": "",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 123), "server": ("test", 80),
+    }
+
+
+@pytest.mark.asyncio
+async def test_cancelled_direct_stream_is_not_a_completed_request() -> None:
+    app = create_app(Config(), backend=FakeBackend())
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    }).encode()
+    sent_request = False
+    bodies = 0
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        nonlocal bodies
+        if message["type"] == "http.response.body":
+            bodies += 1
+            raise OSError("client disconnected")
+
+    with pytest.raises(Exception):
+        await app(cancellation_scope(payload), receive, send)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert bodies == 1
+    assert app.state.backend.handle.closed
+    assert_cancelled_stream_not_completed(app)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_direct_stream_task_is_not_a_completed_request() -> None:
+    app = create_app(Config(), backend=FakeBackend())
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    }).encode()
+    sent_request = False
+    bodies = 0
+    first_body = asyncio.Event()
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        nonlocal bodies
+        if message["type"] == "http.response.body":
+            bodies += 1
+            first_body.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(app(cancellation_scope(payload), receive, send))
+    await asyncio.wait_for(first_body.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await app.state.backend.handle.chunks().aclose()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert bodies == 1
+    assert app.state.backend.handle.closed
+    assert_cancelled_stream_not_completed(app)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_tracked_stream_is_not_a_completed_request() -> None:
+    class StreamingRouter(FakeBackend):
+        is_router = True
+
+        async def proxy_chat(self, body, *, started=None, session=None):
+            async def original_stream():
+                yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(original_stream(), media_type="text/event-stream")
+
+    app = create_app(Config(), backend=StreamingRouter())
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    }).encode()
+    sent_request = False
+    bodies = 0
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        nonlocal bodies
+        if message["type"] == "http.response.body":
+            bodies += 1
+            raise OSError("client disconnected")
+
+    with pytest.raises(Exception):
+        await app(cancellation_scope(payload), receive, send)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert bodies == 1
+    assert_cancelled_stream_not_completed(app)
+
+
 @pytest.mark.asyncio
 async def test_open_stream_failure_does_not_steal_active_stream_slot() -> None:
     cfg = Config()

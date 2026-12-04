@@ -29,8 +29,21 @@ FIELDS = (
 )
 
 
+SQUARES_FIELD = "request_ttft_ms_squares_total"
+SQUARES_AVAILABLE_FIELD = "request_ttft_ms_squares_available"
+
+
 def empty_request_metrics() -> dict[str, float | int]:
-    return {field: 0 for field in FIELDS}
+    result = {field: 0 for field in FIELDS}
+    result[SQUARES_AVAILABLE_FIELD] = True
+    return result
+
+
+def _squares_known(metrics: dict[str, Any]) -> bool:
+    if SQUARES_AVAILABLE_FIELD in metrics:
+        # Some persisted integer histories use 0/1 rather than JSON booleans.
+        return metrics[SQUARES_AVAILABLE_FIELD] not in (False, None, 0, "0", "")
+    return SQUARES_FIELD in metrics
 
 
 def add_request_metrics(
@@ -40,6 +53,9 @@ def add_request_metrics(
     """Add one snapshot or delta to another additive snapshot exactly once."""
     for field in FIELDS:
         target[field] = target.get(field, 0) + float(source.get(field) or 0) * factor
+    target[SQUARES_AVAILABLE_FIELD] = (
+        _squares_known(target) and _squares_known(source)
+    )
 
 
 def diff_request_metrics(
@@ -47,6 +63,9 @@ def diff_request_metrics(
 ) -> dict[str, float | int]:
     """Return a non-negative counter delta; reset means current is the delta."""
     delta = empty_request_metrics()
+    delta[SQUARES_AVAILABLE_FIELD] = (
+        current is not None and _squares_known(current)
+    )
     if current is None:
         return delta
     for field in FIELDS:
@@ -58,10 +77,14 @@ def diff_request_metrics(
 
 def request_metrics_totals(metrics: dict[str, Any]) -> dict[str, float | int]:
     """Read additive fields without duplicating the legacy TTFT counters."""
-    return {
+    result = {
         field: float(metrics.get(field) or 0)
-        for field in FIELDS if field not in {"ttft_ms_total", "ttft_samples_total"}
+        for field in FIELDS
+        if field not in {"ttft_ms_total", "ttft_samples_total"}
     }
+    if SQUARES_AVAILABLE_FIELD not in metrics:
+        result[SQUARES_AVAILABLE_FIELD] = SQUARES_FIELD in metrics
+    return result
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -99,17 +122,20 @@ def summarize_request_metrics(
         if ttft_samples_total is None else ttft_samples_total
     )
     ttft_mean = ttft_total / ttft_n if ttft_n else None
-    ttft_squares = float(totals.get("request_ttft_ms_squares_total") or 0)
+    ttft_squares = float(totals.get(SQUARES_FIELD) or 0)
+    squares_known = _squares_known(totals)
     if ttft_samples is not None and len(ttft_samples) >= 2:
         raw_mean = math.fsum(ttft_samples) / len(ttft_samples)
         variance = math.fsum(
             (value - raw_mean) ** 2 for value in ttft_samples
         ) / len(ttft_samples)
     else:
+        # One exact raw/counter value has no spread. An older wrapper's absent
+        # squared counter is not the same fact as a known zero squared sum.
         variance = (
             max(0.0, (ttft_squares - 2 * ttft_mean * ttft_total
                       + ttft_n * ttft_mean ** 2) / ttft_n)
-            if ttft_n and ttft_mean is not None else None
+            if squares_known and ttft_n and ttft_mean is not None else None
         )
     return {
         "tokens": tokens,
@@ -124,7 +150,11 @@ def summarize_request_metrics(
         "tps_samples": tps_n,
         "ttft_total_ms": ttft_total,
         "ttft_mean_ms": ttft_mean,
-        "ttft_stddev_ms": math.sqrt(variance) if variance is not None and ttft_n >= 2 else None,
+        "ttft_stddev_ms": (
+            math.sqrt(variance)
+            if variance is not None and (ttft_n >= 2 or ttft_samples is None)
+            else None
+        ),
         "ttft_p30_ms": percentile(ttft_samples or [], 0.3),
         "ttft_p90_ms": percentile(ttft_samples or [], 0.9),
         "ttft_samples": ttft_n,
@@ -171,14 +201,32 @@ class RequestMetricEventLog:
 
     def __init__(
         self, *, max_events: int = 20000, retention_s: float = 172800.0,
+        clock=time.time,
     ) -> None:
         self._events: deque[dict[str, Any]] = deque()
+        self._clock = clock
         self._max_events = max_events
         self._retention_s = retention_s
         self._next_seq = 1
         self._dropped_total = 0
+        self._retention_dropped_seq = 0
         self._generation = f"{time.time_ns()}-{id(self):x}"
         self._lock = threading.Lock()
+
+    def _prune(self, newest_ts: float) -> None:
+        cutoff = newest_ts - self._retention_s
+        while (
+            self._events
+            and (len(self._events) > self._max_events
+                 or self._events[0]["end_ts"] < cutoff)
+        ):
+            expired = self._events[0]["end_ts"] < cutoff
+            removed_seq = self._events.popleft()["seq"]
+            self._dropped_total += 1
+            if expired:
+                if removed_seq > self._retention_dropped_seq:
+                    self._retention_dropped_seq = removed_seq
+                    self._generation = f"{time.time_ns()}-{id(self):x}"
 
     def record(self, sample: dict[str, Any], *, end_ts: float) -> None:
         """Commit a request once; zero-duration/non-request samples are ignored."""
@@ -188,31 +236,38 @@ class RequestMetricEventLog:
             event = {"seq": self._next_seq, "end_ts": end_ts, **sample}
             self._next_seq += 1
             self._events.append(event)
-            cutoff = end_ts - self._retention_s
-            while (
-                len(self._events) > self._max_events
-                or self._events[0]["end_ts"] < cutoff
-            ):
-                self._events.popleft()
-                self._dropped_total += 1
+            self._prune(end_ts)
 
     def snapshot(self, since: int = 0) -> dict[str, Any]:
         """Return new samples plus an explicit cursor-gap indication."""
         since = max(0, int(since))
         with self._lock:
-            newest_ts = self._events[-1]["end_ts"] if self._events else time.time()
-            cutoff = newest_ts - self._retention_s
-            while self._events and self._events[0]["end_ts"] < cutoff:
-                self._events.popleft()
-                self._dropped_total += 1
+            newest_ts = self._events[-1]["end_ts"] if self._events else self._clock()
+            if (
+                since > 0 and self._events
+                and newest_ts < self._clock() - self._retention_s
+            ):
+                # Only an established cursor whose entire buffer is idle beyond
+                # retention uses wall-clock expiry. Initial historical reads
+                # retain the original newest-event reference semantics.
+                newest_ts = self._clock()
+            self._prune(newest_ts)
+            reset = since > 0 and since <= self._retention_dropped_seq
+            # Sequence numbers stay monotonic. Generation rotates at the expiry
+            # boundary, so pollers clear disconnected history before consuming
+            # events. ``reset`` is a sticky gap indication, like ``dropped``.
             first_seq = self._events[0]["seq"] if self._events else self._next_seq
             return {
                 "ok": True,
                 "generation": self._generation,
                 "first_seq": first_seq,
                 "seq": self._next_seq - 1,
+                "reset": reset,
                 "dropped": (
-                    max(0, first_seq - since - 1) if self._dropped_total else 0
+                    max(
+                        1 if reset else 0,
+                        first_seq - since - 1,
+                    ) if self._dropped_total else 0
                 ),
                 "dropped_total": self._dropped_total,
                 "events": [dict(event) for event in self._events if event["seq"] > since],

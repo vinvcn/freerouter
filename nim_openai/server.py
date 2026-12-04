@@ -126,6 +126,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     ) -> None:
         if monitor_probe or not request_counted:
             return
+        if status == "cancelled" or status == "ok" and not completed:
+            metrics.record_cancel(
+                stream=is_stream,
+                duration_s=time.perf_counter() - started,
+            )
+            return
         # Streamed requests report tokens incrementally via record_tokens,
         # so only non-stream (or untracked remainder) tokens go here.
         ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
@@ -185,6 +191,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         nonlocal first_token_s
                         error_text = None
                         completed = False
+                        cancelled = False
                         detector = SseTokenDetector()
                         try:
                             async for chunk in original_stream:
@@ -194,6 +201,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             if first_token_s is None and detector.finish():
                                 first_token_s = time.perf_counter() - started
                             completed = True
+                        except (asyncio.CancelledError, GeneratorExit):
+                            cancelled = True
+                            raise
                         except Exception as exc:
                             error_text = f"{type(exc).__name__}: {exc}"
                             raise
@@ -201,7 +211,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             _finish(
                                 "error" if error_text else "ok",
                                 error=error_text,
-                                completed=completed,
+                                completed=completed and not cancelled,
                             )
 
                     response.body_iterator = tracked_stream()
@@ -253,6 +263,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             nonlocal first_token_s
             error_text: str | None = None
             completed = False
+            cancelled = False
             seen_ptok = seen_ctok = seen_rtok = 0
 
             def _track_usage() -> None:
@@ -276,6 +287,9 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     yield sse_event(chunk)
                 yield "data: [DONE]\n\n"
                 completed = True
+            except (asyncio.CancelledError, GeneratorExit):
+                cancelled = True
+                raise
             except Exception as exc:
                 # Headers are already sent; close the stream and log.
                 error_text = f"{type(exc).__name__}: {exc}"
@@ -286,7 +300,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 _finish(
                     "error" if error_text else "ok",
                     error=error_text,
-                    completed=completed,
+                    completed=completed and not cancelled,
                 )
 
         response_headers = {

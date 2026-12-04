@@ -501,16 +501,28 @@ def record_scope_sample(
 def _counter_request_totals(
     scopes: list[str], now: float, start: float,
     rows: dict[str, deque], minutes: dict[str, deque], window: float,
+    *, use_minutes: bool | None = None,
 ) -> dict[str, Any]:
-    """Sum completion-time counters, retaining additive tokens explicitly."""
+    """Sum counters from the selected source for this exact time range."""
     totals = empty_request_metrics()
+    cutoff = now - RAW_HISTORY_LEN
     for scope in scopes:
-        source = minutes if window > RAW_HISTORY_LEN else rows
-        for row in source.get(scope) or ():
+        if use_minutes is not None:
+            source = minutes if use_minutes else rows
+            for row in source.get(scope) or ():
+                ts = float(row.get("ts") or 0)
+                if start <= ts < now:
+                    add_request_metrics(totals, row)
+            continue
+        raw = rows.get(scope) or ()
+        for row in minutes.get(scope) or ():
             ts = float(row.get("ts") or 0)
-            if ts < start or ts >= now:
-                continue
-            add_request_metrics(totals, row)
+            if start <= ts < min(now, cutoff):
+                add_request_metrics(totals, row)
+        for row in raw:
+            ts = float(row.get("ts") or 0)
+            if start <= ts < now and ts >= cutoff:
+                add_request_metrics(totals, row)
     return totals
 
 
@@ -558,31 +570,56 @@ def _record_request_sample(
         minutes.append({**row, "ts": minute})
 
 
-def _poll_request_metric_events(
+def _fetch_request_metric_events(
     name: str, port: int, scope: str, now: float,
-) -> bool:
-    """Poll new completion samples once, preserving an explicit restart/gap."""
-    cursor = _request_metric_event_cursors.setdefault(name, {
-        "generation": None, "seq": 0, "baseline": True,
-    })
+) -> tuple[str, dict, bool, list[dict]] | None:
+    """Perform request-event I/O without holding the dashboard state lock."""
+    with _lock:
+        cursor = _request_metric_event_cursors.setdefault(name, {
+            "generation": None, "seq": 0, "baseline": True,
+        })
+        previous_seq = int(cursor["seq"] or 0)
+        previous_generation = cursor["generation"]
     try:
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/request-metric-events?since={cursor['seq']}",
+            f"http://127.0.0.1:{port}/request-metric-events?since={previous_seq}",
             timeout=1,
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
         if not payload.get("ok"):
-            return False
+            return None
         generation = payload.get("generation")
-        previous_seq = int(cursor["seq"] or 0)
-        reset = generation != cursor["generation"]
+        reset = generation != previous_generation or bool(payload.get("reset"))
         seq = int(payload.get("seq") or 0)
         first_seq = int(payload.get("first_seq") or 0)
         dropped = max(0, int(payload.get("dropped") or 0))
         gap = dropped > 0 or (previous_seq > 0 and first_seq > previous_seq + 1)
-        if reset or gap:
-            # Replace this scope's history on restart/cursor loss. Never mix an
-            # incomplete raw event log with counters and call the P90 exact.
+        raw_events = payload.get("events") or ()
+        events = []
+        for event in raw_events:
+            ended = _probe_number(event.get("end_ts"))
+            if ended is None:
+                raise ValueError("request metric event has no finite end_ts")
+            events.append({**event, "scope": scope, "end_ts": ended})
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return None
+    return scope, {
+        "generation": generation, "seq": seq, "baseline": False, "updated": now,
+    }, reset or gap, events
+
+
+def _poll_request_metric_events(
+    name: str, port: int, scope: str, now: float,
+) -> bool:
+    """Poll and commit new completion samples, preserving restart/gap semantics."""
+    fetched = _fetch_request_metric_events(name, port, scope, now)
+    if fetched is None:
+        return False
+    scope, cursor, reset, events = fetched
+    with _lock:
+        if reset:
+            # Replace this scope's history on restart/cursor loss, including an
+            # idle buffer whose events all expired while the cursor caught up.
             retained = [
                 event for event in _request_metric_events
                 if event.get("scope") != scope
@@ -590,72 +627,151 @@ def _poll_request_metric_events(
             _request_metric_events.clear()
             _request_metric_events.extend(retained)
             _request_metric_event_scopes.discard(scope)
-        cursor.update({"generation": generation, "seq": seq, "baseline": False})
-        for event in payload.get("events") or ():
-            _request_metric_events.append({**event, "scope": scope})
-        if payload.get("events") or reset or gap:
+        _request_metric_events.extend(events)
+        # An ordinary idle poll is not proof that an old counter scope suddenly
+        # acquired a complete raw distribution.
+        if events:
             _request_metric_event_scopes.add(scope)
-        cursor["updated"] = now
-        return True
-    except (urllib.error.URLError, OSError, ValueError, TypeError):
-        return False
+        _request_metric_event_cursors[name] = cursor
+    return True
 
 
 def _request_window_totals(
     scopes: list[str], now: float, window: float, history: tuple | None = None,
     start_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Sum completed requests by end time; raw samples give exact P90."""
-    rows = history[9] if history and len(history) > 9 else _scope_request_rows
-    minutes = history[10] if history and len(history) > 10 else _scope_request_minutes
-    api_events = history[7] if history and len(history) > 7 else _api_usage_events
-    request_events = history[11] if history and len(history) > 11 else _request_metric_events
-    event_scopes = history[12] if history and len(history) > 12 else _request_metric_event_scopes
-    totals = empty_request_metrics()
+    """Public request totals retain their original half-open time window."""
     start = now - window if start_ts is None else start_ts
+    source = _request_metric_history(history)
+    aggregation = _new_request_aggregation(scopes, start, now, source)
+    _add_request_events(aggregation, source[2])
+    _add_counter_fallback(aggregation)
+    _add_api_usage_events(aggregation, source[4])
+    return _finish_request_aggregation(aggregation)
+
+
+def _request_metric_history(history: tuple | None) -> tuple:
+    """Read only the request sources from the stable legacy history tuple."""
+    return (
+        history[9] if history and len(history) > 9 else _scope_request_rows,
+        history[10] if history and len(history) > 10 else _scope_request_minutes,
+        history[11] if history and len(history) > 11 else _request_metric_events,
+        history[12] if history and len(history) > 12 else _request_metric_event_scopes,
+        history[7] if history and len(history) > 7 else _api_usage_events,
+    )
+
+
+def _new_request_aggregation(
+    scopes: list[str], start: float, end: float, source: tuple,
+    *, bucket_step: float | None = None, bucket_origin: float = 0,
+) -> dict[str, Any]:
     counter_scopes = set(_counter_scopes(scopes))
-    api_scopes = set(_api_scopes(scopes))
-    ttft_values: list[float] | None = []
-    for event in request_events:
+    event_scopes = set(source[3])
+    fallback_scopes = sorted(counter_scopes - event_scopes)
+    return {
+        "totals": empty_request_metrics(),
+        "samples": [],
+        "unknown": False,
+        "counter_scopes": counter_scopes,
+        "api_scopes": set(_api_scopes(scopes)),
+        "raw_scopes": counter_scopes & event_scopes,
+        "fallback": bool(fallback_scopes),
+        "fallback_scopes": fallback_scopes,
+        "fallback_rows": source[0], "fallback_minutes": source[1],
+        "window": end - start, "start": start, "end": end,
+        "step": bucket_step, "origin": bucket_origin,
+        "buckets": {} if bucket_step is not None else None,
+    }
+
+
+def _request_aggregation_bucket(aggregation: dict, ended: float) -> dict:
+    step = aggregation["step"]
+    index = math.floor((ended - aggregation["origin"]) / step)
+    bucket = aggregation["buckets"].get(index)
+    if bucket is None:
+        bucket = {
+            "totals": empty_request_metrics(), "samples": [],
+            "unknown": aggregation["unknown"],
+        }
+        aggregation["buckets"][index] = bucket
+    return bucket
+
+
+def _add_request_sample(aggregation: dict, event: dict, ended: float) -> None:
+    add_request_metrics(aggregation["totals"], event)
+    bucket = (
+        _request_aggregation_bucket(aggregation, ended)
+        if aggregation["step"] is not None else None
+    )
+    if bucket is not None:
+        add_request_metrics(bucket["totals"], event)
+    if event.get("ttft_samples_total"):
+        value = float(event.get("ttft_ms_total") or 0)
+        aggregation["samples"].append(value)
+        if bucket is not None:
+            bucket["samples"].append(value)
+
+
+def _add_request_events(aggregation: dict, events) -> None:
+    for event in events:
+        ended = _probe_number(event.get("end_ts"))
+        if ended is None or ended < aggregation["start"] or ended >= aggregation["end"]:
+            continue
         scope = event.get("scope")
+        if scope not in aggregation["counter_scopes"]:
+            continue
+        _add_request_sample(aggregation, event, ended)
+        if scope not in aggregation["raw_scopes"]:
+            # Never combine a partial raw log with counter samples and call the
+            # resulting percentiles exact. Totals from every valid raw row remain.
+            aggregation["unknown"] = True
+            if aggregation["buckets"] is not None:
+                for bucket in aggregation["buckets"].values():
+                    bucket["unknown"] = True
+
+
+def _add_api_usage_events(aggregation: dict, events) -> None:
+    for event in events:
+        scope = f"{event.get('provider')}|{event.get('model')}|{event.get('account')}"
+        if scope not in aggregation["api_scopes"] or event.get("status") != "ok":
+            continue
         ended = _probe_number(event.get("end_ts"))
-        if scope not in counter_scopes or ended is None or ended < start or ended >= now:
-            continue
-        add_request_metrics(totals, event)
-        if event.get("ttft_samples_total"):
-            ttft_values.append(float(event.get("ttft_ms_total") or 0))
-    fallback_scopes = sorted(counter_scopes - set(event_scopes))
-    if fallback_scopes:
-        fallback = _counter_request_totals(
-            fallback_scopes, now, start, rows, minutes, window,
-        )
-        add_request_metrics(totals, fallback)
-        # Only an actual counter-only TTFT contribution makes the combined
-        # P90 unknowable. An idle old node must not hide valid raw samples.
-        if fallback.get("ttft_samples_total"):
-            ttft_values = None
-    for event in api_events:
-        event_scope = f"{event.get('provider')}|{event.get('model')}|{event.get('account')}"
-        ended = _probe_number(event.get("end_ts"))
-        if event_scope not in api_scopes or event.get("status") != "ok":
-            continue
-        if ended is None or ended < start or ended >= now:
-            continue
         started = _probe_number(event.get("start_ts"))
         first = _probe_number(event.get("first_token_ts"))
-        if started is None:
+        if (
+            ended is None or started is None
+            or ended < aggregation["start"] or ended >= aggregation["end"]
+        ):
             continue
         stream = bool(event.get("stream"))
         ttft_s = first - started if stream and first is not None else None
-        tokens = max(0, int(event.get("completion_tokens") or 0))
-        add_request_metrics(totals, request_metric_sample(
-            completion_tokens=tokens,
-            duration_s=max(0.0, ended - started),
-            ttft_s=ttft_s, stream=stream,
-        ))
-        if ttft_s is not None and ttft_values is not None:
-            ttft_values.append(ttft_s * 1000)
-    return summarize_request_metrics(totals, ttft_samples=ttft_values)
+        _add_request_sample(aggregation, request_metric_sample(
+            completion_tokens=max(0, int(event.get("completion_tokens") or 0)),
+            duration_s=max(0.0, ended - started), ttft_s=ttft_s, stream=stream,
+        ), ended)
+
+
+def _add_counter_fallback(aggregation: dict) -> None:
+    if not aggregation["fallback"]:
+        return
+    fallback = _counter_request_totals(
+        aggregation["fallback_scopes"], aggregation["end"], aggregation["start"],
+        aggregation["fallback_rows"], aggregation["fallback_minutes"],
+        aggregation["window"], use_minutes=aggregation.get("use_minutes"),
+    )
+    add_request_metrics(aggregation["totals"], fallback)
+    if fallback.get("ttft_samples_total"):
+        aggregation["unknown"] = True
+        if aggregation["buckets"] is not None:
+            for bucket in aggregation["buckets"].values():
+                bucket["unknown"] = True
+
+
+def _finish_request_aggregation(aggregation: dict) -> dict[str, Any]:
+    return summarize_request_metrics(
+        aggregation["totals"],
+        ttft_samples=None if aggregation["unknown"] else aggregation["samples"],
+    )
 
 
 def request_metric_bucket_s(window: float, kind: str = "gtps") -> float:
@@ -670,16 +786,46 @@ def _request_metric_buckets(
     """Group complete requests by end time; no request is split across buckets."""
     step = request_metric_bucket_s(window, kind)
     origin = _bucket_origin(now, window, step)
+    source = _request_metric_history(history)
+    aggregation = _new_request_aggregation(
+        scopes, origin, now, source,
+        bucket_step=step, bucket_origin=origin,
+    )
+    aggregation["window"] = window
+    _add_request_events(aggregation, source[2])
+    _add_api_usage_events(aggregation, source[4])
     result = []
-    for index in range(max(1, math.ceil(window / step))):
+    for index in range(max(1, math.ceil((now - origin) / step))):
         start = origin + index * step
+        if start >= now:
+            break
         end = min(now, start + step)
         if end <= start or start >= now:
             continue
-        summary = _request_window_totals(
-            scopes, end, window, history, start_ts=start
-        )
-        result.append({"ts": start, "end_ts": start + step, **summary})
+        aggregation["start"], aggregation["end"] = start, end
+        bucket = aggregation["buckets"].get(index)
+        if bucket is None:
+            bucket = {
+                "totals": empty_request_metrics(), "samples": [],
+                "unknown": aggregation["unknown"],
+            }
+        if aggregation["fallback"]:
+            # Isolate counter-only samples from window-wide raw/API totals and
+            # select the counter source at this bucket's timestamp.
+            fallback = {
+                **aggregation,
+                "totals": empty_request_metrics(),
+                "samples": [], "unknown": False, "buckets": None,
+                "use_minutes": start < now - RAW_HISTORY_LEN,
+            }
+            _add_counter_fallback(fallback)
+            add_request_metrics(bucket["totals"], fallback["totals"])
+            bucket["unknown"] = bucket["unknown"] or fallback["unknown"]
+        bucket["unknown"] = bucket["unknown"] or aggregation["unknown"]
+        result.append({
+            "ts": start, "end_ts": start + step,
+            **_finish_request_aggregation(bucket),
+        })
     return result
 
 
@@ -1544,10 +1690,8 @@ def poll_loop(cfg: dict[str, str]) -> None:
             error = f"{type(exc).__name__}: {exc}"
         now = time.time()
         scope = f"playground|{cfg['model']}|{name}"
+        _poll_request_metric_events(name, int(cfg["port"]), scope, now)
         with _lock:
-            _poll_request_metric_events(
-                name, int(cfg["port"]), scope, now,
-            )
             entry = state.get(name)
             if entry is None:
                 return
@@ -2507,7 +2651,7 @@ PAGE = """
   h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
   h2 { font-size: 19px; margin: 0; color: #e6edf3; }
   .totals { color: #8b949e; align-self: center; font-size: 14px; }
-  .window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 -24px 14px;
+  .window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 0 14px;
                    padding: 0 24px; background: rgba(13, 17, 23, .96);
                    border-bottom: 1px solid #30363d; backdrop-filter: blur(10px); }
   .window-sticky-inner { max-width: 1440px; margin: auto; padding: 10px 0; }
@@ -2733,7 +2877,7 @@ PAGE = """
     .provider-heading { flex-direction: column; }
     .model-lifecycle-row { grid-template-columns: 1fr; gap: 8px; }
     .control-actions { justify-content: flex-start; }
-    .window-sticky { margin: 0 -12px 12px; padding: 0 12px; }
+    .window-sticky { margin: 0 0 12px; padding: 0 12px; }
     .window-sticky .window-controls { justify-content: flex-start; }
   }
   /* Completed-request metric cards share a nested grid, outside legacy canvas order. */
@@ -2769,7 +2913,7 @@ PAGE = """
   left: 0; top: 0; }
 .unified-chart-tooltip { position: fixed; z-index: 240; display: flex;
   flex-direction: column; gap: 3px; width: max-content; max-width: min(340px, 45vw);
-  max-height: min(42vh, 320px); overflow: hidden;
+  max-height: min(42vh, 320px); overflow-x: hidden; overflow-y: auto;
   padding: 8px 10px; border: 1px solid #6e7681; border-radius: 7px;
   background: #161b22f5; box-shadow: 0 8px 26px #000b; color: #c9d1d9;
   font-size: 11px; line-height: 1.45; pointer-events: none; white-space: normal; }
@@ -3364,7 +3508,7 @@ window.nimUnifiedChartHover = true;
     const h = canvas._drawState;
     if (!h) return null;
     const points = h.points;
-    return {t0: points[0].bucket.ts, t1: points.at(-1).bucket.end_ts,
+    return {t0: h.t0 ?? points[0].bucket.ts, t1: h.t1 ?? points.at(-1).bucket.end_ts,
       left: h.margin.left, right: canvas.width - h.margin.right,
       top: h.margin.top, bottom: h.margin.top + h.innerH,
       label: labelFor(canvas) || "趋势图", width: h.width, height: h.height,
@@ -3413,8 +3557,8 @@ window.nimUnifiedChartHover = true;
       tip.append(line);
     }
     tip.hidden = false;
-    tip.style.maxHeight = `${Math.max(160, Math.min(320,
-      innerHeight - rect.top - 12))}px`;
+    // Constrain by the actual viewport, including charts near either edge.
+    tip.style.maxHeight = `${Math.max(0, Math.min(320, innerHeight - 16))}px`;
     const crossX = rect.left + x * rect.width / Math.max(1, canvas.width);
     const crossY = rect.top + y * rect.height / Math.max(1, canvas.height);
     const margin = 8, gap = 12;
@@ -3426,6 +3570,16 @@ window.nimUnifiedChartHover = true;
     tip.style.top = `${Math.max(margin, Math.min(maxTop,
       crossY - Math.min(32, tip.offsetHeight / 2)))}px`;
     tip.dataset.crosshairTime = String(timestamp);
+  }
+  function syncOverlay(canvas) {
+    const overlay = overlays.get(canvas);
+    if (!overlay) return;
+    const rect = canvas.getBoundingClientRect();
+    overlay.width = canvas.width; overlay.height = canvas.height;
+    overlay.style.width = `${rect.width}px`;
+    overlay.style.height = `${rect.height}px`;
+    overlay.style.left = `${canvas.offsetLeft}px`;
+    overlay.style.top = `${canvas.offsetTop}px`;
   }
   function clearCanvas(canvas) {
     const overlay = overlays.get(canvas);
@@ -3524,6 +3678,13 @@ window.nimUnifiedChartHover = true;
     document.querySelectorAll(".unified-chart-tooltip, .unified-chart-overlay").forEach(el => {
       if (!el.isConnected || el._chart && !el._chart.isConnected) el.remove();
     });
+    // The chart peer redraws before calling this hook. Reuse overlays and sync
+    // their geometry even without hover; otherwise stale fixed dimensions can
+    // widen the document after a mobile viewport resize.
+    for (const canvas of charts()) {
+      syncOverlay(canvas);
+      if (!active) clearCanvas(canvas);
+    }
     if (!active) return;
     const canvas = refreshSource();
     if (!canvas || !stateFor(canvas)) { hide(); return; }

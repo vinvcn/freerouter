@@ -238,6 +238,7 @@ const charts = specs.map((spec, index) => {
   } else {
     canvas._drawState = {
       points: [{bucket: {ts: 100, end_ts: 200, value: "bucket-value"}}],
+      t0: 100, t1: 200,
       margin: {left: 20, right: 20, top: 10}, innerH: 80,
       width: 200, height: 100, hoverY: null,
     };
@@ -396,4 +397,283 @@ assert.equal(canvases[1].dataset.crosshairTime, "150");
     result = subprocess.run(
         ["node", "-e", script], text=True, capture_output=True, check=False,
     )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+REQUEST_CHART_ENV = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+class ClassList {
+  constructor(owner) { this.owner = owner; }
+  values() { return this.owner.className.split(/\s+/).filter(Boolean); }
+  contains(name) { return this.values().includes(name); }
+  add(name) { if (!this.contains(name)) this.owner.className += ` ${name}`; }
+  remove(name) {
+    this.owner.className = this.values().filter(value => value !== name).join(" ");
+  }
+  toggle(name, force) {
+    const enabled = force === undefined ? !this.contains(name) : force;
+    if (enabled) this.add(name); else this.remove(name);
+    return enabled;
+  }
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.children = [];
+    this.parentElement = null;
+    this.className = "";
+    this.classList = new ClassList(this);
+    this.style = {};
+    this.dataset = {};
+    this.attributes = {};
+    this.listeners = new Map();
+    this.rect = {left: 0, top: 0, width: 300, height: 170,
+      right: 300, bottom: 170};
+    this.width = 300;
+    this.height = 170;
+    this.offsetWidth = 80;
+    this.offsetHeight = 40;
+    this.offsetLeft = 0;
+    this.offsetTop = 0;
+    this.hidden = false;
+    this.focused = false;
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+  remove() {
+    if (!this.parentElement) return;
+    const siblings = this.parentElement.children;
+    siblings.splice(siblings.indexOf(this), 1);
+    this.parentElement = null;
+  }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  focus() { this.focused = true; }
+  matches(selector) {
+    if (selector === "canvas") return this.tagName === "canvas";
+    if (selector.startsWith(".")) {
+      return selector.slice(1).split(".").every(name => this.classList.contains(name));
+    }
+    return this.tagName === selector;
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) {
+      if (node.matches(selector)) return node;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const matches = [];
+    const visit = node => {
+      for (const child of node.children) {
+        if (child.matches(selector)) matches.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return matches;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  getBoundingClientRect() { return this.rect; }
+  get isConnected() { return document.body.contains(this); }
+  contains(node) {
+    for (let current = node; current; current = current.parentElement) {
+      if (current === this) return true;
+    }
+    return false;
+  }
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  dispatch(type, event = {}) { this.listeners.get(type)?.(event); }
+  getContext(kind) {
+    assert.equal(kind, "2d");
+    if (!this.context) {
+      const calls = [];
+      const record = name => (...args) => calls.push({name, args});
+      this.context = {
+        calls,
+        clearRect: record("clearRect"), fillText: record("fillText"),
+        fillRect: record("fillRect"), beginPath: record("beginPath"),
+        moveTo: record("moveTo"), lineTo: record("lineTo"),
+        stroke: record("stroke"), arc: record("arc"), fill: record("fill"),
+        save: record("save"), restore: record("restore"),
+        translate: record("translate"), rotate: record("rotate"),
+        setLineDash: record("setLineDash"),
+        getImageData: () => ({width: this.width, height: this.height}),
+        putImageData: record("putImageData"),
+      };
+    }
+    return this.context;
+  }
+}
+
+const document = {
+  body: new FakeElement("body"),
+  listeners: new Map(),
+  createElement(tagName) { return new FakeElement(tagName); },
+  querySelectorAll(selector) { return this.body.querySelectorAll(selector); },
+  querySelector(selector) { return this.body.querySelector(selector); },
+  addEventListener(type, listener) { this.listeners.set(type, listener); },
+  dispatch(type, event = {}) { this.listeners.get(type)?.(event); },
+};
+const window = new FakeElement("window");
+const localStorage = {getItem: () => null, setItem: () => {}};
+const innerWidth = 390, innerHeight = 844;
+const animationFrames = [];
+const requestAnimationFrame = callback => animationFrames.push(callback);
+const flushAnimationFrames = () => animationFrames.splice(0).forEach(callback => callback());
+const DATA = {now: 7260, window: {seconds: 7200, bucket_s: 60, label: "2h"}};
+function windowSeconds() { return DATA.window.seconds; }
+function windowLabel() { return DATA.window.label; }
+const redrawCalls = [];
+function redrawUnifiedHover() {
+  redrawCalls.push([...document.querySelectorAll("canvas")]
+    .map(canvas => canvas._drawState?.width || null));
+}
+
+function card(kind = "gtps", width = 300) {
+  const element = new FakeElement("div");
+  element.className = `request-metric-card ${kind}`;
+  element.dataset.metricKind = kind;
+  const button = new FakeElement("button");
+  button.className = "request-metric-expand";
+  const canvas = new FakeElement("canvas");
+  canvas.className = "trend";
+  canvas.rect = {left: 0, top: 0, width, height: 170, right: width, bottom: 170};
+  canvas.width = width;
+  element.append(button, canvas);
+  document.body.append(element);
+  return {element, button, canvas};
+}
+function gtpsBucket(ts, samples, value = 20) {
+  return {ts, end_ts: ts + 60, gtps: samples ? value : null,
+    gtps_avg: samples ? value : null, gtps_samples: samples,
+    gtps_tokens: samples ? 100 : 0, generation_s_total: samples ? 5 : 0};
+}
+const source = fs.readFileSync("scripts/request_metric_charts.js", "utf8");
+vm.runInNewContext(source, {document, window, localStorage, innerWidth, innerHeight,
+  requestAnimationFrame, DATA, windowSeconds, windowLabel, redrawUnifiedHover,
+  Date, Math, Number, String, Object, Array, Set, Map, JSON, console});
+"""
+
+
+def run_request_chart_script(body: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["node", "-e", REQUEST_CHART_ENV + body], text=True,
+        cwd=ROOT, capture_output=True, check=False,
+    )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_full_domain_mobile_resize_and_hover() -> None:
+    result = run_request_chart_script(r"""
+const {element, canvas} = card("gtps", 495.5);
+const rows = Array.from({length: 120}, (_, index) =>
+  gtpsBucket(60 + index * 60, index === 20 || index === 90 ? 2 : 0));
+element._requestBuckets = rows;
+window.drawRequestMetricCell(element, "gtps", rows);
+assert.equal(canvas._drawState.t0, 60);
+assert.equal(canvas._drawState.t1, 7260);
+assert.equal(canvas._drawState.points.length, 2, "empty buckets must not become zero");
+assert.equal(canvas._drawState.points[0].bucket, rows[20]);
+assert.equal(canvas._drawState.points[1].bucket, rows[90]);
+assert(canvas._drawState.points[0].left >= canvas._drawState.margin.left);
+assert(canvas._drawState.points[1].right <= canvas.width - canvas._drawState.margin.right);
+assert.equal(canvas._drawState.ticks.at(0).ts, 60);
+assert.equal(canvas._drawState.ticks.at(-1).ts, 7260);
+assert(canvas._drawState.ticks.length <= 5, "2h ticks must remain readable");
+
+// Standalone hover follows the absolute full-window coordinates after a
+// refresh redraw too; the document-level unified layer disables this handler.
+canvas.onmousemove({clientX: canvas._drawState.points[0].center,
+  clientY: 50});
+assert.equal(Number(canvas.dataset.crosshairTime), rows[20].ts);
+
+// Simulate a live refresh that replaces the card with the expanded class.
+window.toggleRequestMetricFullscreen(element);
+flushAnimationFrames();
+assert(element.classList.contains("is-expanded"));
+assert(document.body.classList.contains("request-metric-modal-open"));
+const replacement = card("gtps", 198);
+replacement.element.classList.add("is-expanded");
+element.remove();
+replacement.element._requestBuckets = rows;
+window.drawRequestMetricCell(replacement.element, "gtps", rows);
+assert(replacement.button.attributes["aria-expanded"] === "true");
+document.dispatch("keydown", {key: "Escape"});
+flushAnimationFrames();
+assert(!replacement.element.classList.contains("is-expanded"));
+assert(!document.body.classList.contains("request-metric-modal-open"));
+assert(replacement.button.attributes["aria-expanded"] === "false");
+
+// Resize must use the real narrow CSS box, redraw before unified hover, and
+// keep hover attached to the same (now resized) canvas.
+redrawCalls.length = 0;
+const overlay = new FakeElement("canvas");
+overlay.className = "unified-chart-overlay";
+overlay._chart = replacement.canvas;
+overlay.style.width = "495.5px";
+replacement.element.append(overlay);
+replacement.canvas.rect.width = 180;
+replacement.canvas.rect.right = 180;
+window.dispatch("resize");
+assert.equal(replacement.canvas.width, 180);
+assert.equal(replacement.canvas._drawState.width, 180);
+assert.equal(replacement.canvas._drawState.t0, 60);
+assert.equal(replacement.canvas._drawState.t1, 7260);
+assert.equal(overlay.style.width, "180px");
+assert.equal(overlay.style.height, "170px");
+assert.equal(redrawCalls.length, 1);
+assert.equal(redrawCalls[0][0], 180, "hover redraw follows chart redraw");
+replacement.canvas.onmousemove({
+  clientX: replacement.canvas._drawState.points[0].center, clientY: 40});
+assert.equal(Number(replacement.canvas.dataset.crosshairTime), rows[20].ts);
+replacement.canvas.onmouseleave();
+assert.equal(replacement.canvas.dataset.crosshairTime, undefined);
+
+// Empty-series redraw cannot leave a stale hover state or intrinsic width.
+window.drawRequestMetricCell(replacement.element, "gtps", []);
+assert.equal(replacement.canvas.width, 180);
+assert.equal(replacement.canvas._drawState, null);
+assert.equal(replacement.canvas.onmousemove, null);
+assert.equal(replacement.canvas.dataset.crosshairTime, undefined);
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_30min_domain_and_standalone_fallback() -> None:
+    result = run_request_chart_script(r"""
+DATA.now = 1800;
+DATA.window.seconds = 1800;
+DATA.window.bucket_s = 20;
+const {element, canvas} = card("gtps", 240);
+const rows = Array.from({length: 90}, (_, index) =>
+  gtpsBucket(index * 20, index === 45 ? 1 : 0));
+window.drawRequestMetricCell(element, "gtps", rows);
+assert.equal(canvas._drawState.t0, 0);
+assert.equal(canvas._drawState.t1, 1800);
+assert.equal(canvas._drawState.ticks.map(tick => tick.ts).join(","), "0,900,1800");
+assert.equal(canvas._drawState.points.length, 1);
+assert.equal(canvas._drawState.points[0].bucket, rows[45]);
+
+// Use a separate realm without DATA/windowSeconds to exercise the standalone
+// fallback rather than accidentally depending on dashboard globals.
+vm.runInNewContext(source, {document, window, localStorage, innerWidth, innerHeight,
+  requestAnimationFrame, windowLabel, redrawUnifiedHover,
+  Date, Math, Number, String, Object, Array, Set, Map, JSON, console});
+const fallback = card("gtps", 200);
+const fallbackRows = [gtpsBucket(100, 1), gtpsBucket(160, 0), gtpsBucket(220, 1)];
+fallbackRows.forEach(row => { row.end_ts = row.ts + 60; });
+window.drawRequestMetricCell(fallback.element, "gtps", fallbackRows);
+assert.equal(fallback.canvas._drawState.t0, 100);
+assert.equal(fallback.canvas._drawState.t1, 280);
+assert.equal(fallback.canvas._drawState.points.length, 2);
+""")
     assert result.returncode == 0, result.stdout + result.stderr
