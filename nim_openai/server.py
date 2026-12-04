@@ -232,7 +232,10 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             return response
 
         if not req.stream:
-            result = await backend.complete(req)
+            # Pass the signed-probe marker through non-streaming requests too;
+            # the raw-attempt ledger must not misclassify them as business.
+            probe_timing = {} if monitor_probe else None
+            result = await backend.complete(req, timings=probe_timing)
             _finish("ok", usage=result.get("usage"))
             return JSONResponse(result, headers={"x-request-id": request_id})
 
@@ -554,6 +557,13 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     queue_snapshot = getattr(backend, "queue_snapshot", None)
     if callable(queue_snapshot):
         payload["queue"] = queue_snapshot()
+    # Raw upstream attempts are separate from logical business metrics. The
+    # optional attribute keeps NIM, router and lightweight test backends
+    # compatible; only Playground wrappers expose this observation ledger.
+    attempt_ledger = getattr(backend, "attempts", None)
+    attempt_snapshot = getattr(attempt_ledger, "snapshot", None)
+    if callable(attempt_snapshot):
+        payload["attempts"] = attempt_snapshot()
     # In-flight monitor-probe stages. This lets the router report CAPTCHA
     # timing even when the upstream never returns response headers.
     stages = []

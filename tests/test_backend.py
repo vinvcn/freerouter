@@ -9,7 +9,7 @@ import pytest
 
 from nim_openai.backend import PlaygroundBackend
 from nim_openai.config import Config
-from nim_openai.errors import UpstreamHTTPError
+from nim_openai.errors import UpstreamHTTPError, UpstreamProtocolError
 from tests.test_adapter import request
 
 
@@ -37,16 +37,38 @@ class FailingContext:
         raise self.error
 
 
+class FakeResponse:
+    def __init__(self, lines=None) -> None:
+        self.lines = lines if lines is not None else [
+            'data: {"id":"1","created":1,"model":"moonshotai/kimi-k3.1-pro",'
+            '"choices":[{"index":0,"delta":{"content":"ok"},'
+            '"finish_reason":"stop"}]}',
+            "",
+            'data: {"choices":[],"usage":{"prompt_tokens":3,'
+            '"completion_tokens":2,"total_tokens":5}}',
+            "",
+        ]
+
+    async def aiter_lines(self):
+        for line in self.lines:
+            if isinstance(line, Exception):
+                raise line
+            yield line
+
+
 class SuccessfulContext:
+    def __init__(self, response=None) -> None:
+        self.response = response or FakeResponse()
+
     async def __aenter__(self):
-        return object()
+        return self.response
 
     async def __aexit__(self, *args):
         return None
 
 
 class FakeUpstream:
-    def __init__(self, outcomes: list[Exception | None]) -> None:
+    def __init__(self, outcomes: list[Exception | FakeResponse | None]) -> None:
         self.outcomes = list(outcomes)
         self.tokens: list[str] = []
 
@@ -55,7 +77,7 @@ class FakeUpstream:
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             return FailingContext(outcome)
-        return SuccessfulContext()
+        return SuccessfulContext(outcome)
 
 
 def make_backend(outcomes: list[Exception | None]):
@@ -147,6 +169,184 @@ async def test_token_error_still_retries_once(monkeypatch) -> None:
     await handle.close()
     assert len(upstream.tokens) == 2
     assert len(set(upstream.tokens)) == 2
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_total"] == 2
+    assert snapshot["raw_attempts_by_status"] == {"400": 1, "200": 1}
+    assert snapshot["retry_backoff_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ledger_records_three_capacity_attempts_and_terminal_failure(
+    monkeypatch,
+) -> None:
+    backend, upstream = make_backend(
+        [UpstreamHTTPError(503, "capacity")] * 3,
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(UpstreamHTTPError):
+        await backend.open_stream(request())
+    snapshot = backend.attempts.snapshot()
+    assert len(upstream.tokens) == 3
+    assert snapshot["raw_attempts_total"] == 3
+    assert snapshot["raw_attempts_by_status"] == {"503": 3}
+    assert snapshot["raw_attempts_by_result"] == {"http_error": 3}
+    assert snapshot["mint_acquire_total"] == 3
+    assert snapshot["mint_succeeded_total"] == 3
+    assert snapshot["retry_backoff_total"] == 2
+    assert snapshot["wrapper_requests_failed_total"] == 1
+    assert snapshot["window"]["attempts_per_finished_request"] == 3.0
+    assert snapshot["window"]["attempts_per_completed_request"] is None
+    assert backend.queue_snapshot()["in_use"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ledger_records_capacity_retry_success_cost(monkeypatch) -> None:
+    backend, _ = make_backend(
+        [UpstreamHTTPError(503, "capacity")] * 2 + [None],
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    handle = await backend.open_stream(request())
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_total"] == 3
+    assert snapshot["raw_attempts_by_status"] == {"503": 2, "200": 1}
+    assert snapshot["raw_attempts_by_source"] == {"business": 3}
+    assert snapshot["retry_backoff_total"] == 2
+    assert snapshot["window"]["raw_accept_rate"] == 0.3333
+    await handle.close()
+    snapshot = backend.attempts.snapshot()
+    # close() without consuming the body is cancellation, not a goodput success.
+    assert snapshot["wrapper_requests_cancelled_total"] == 1
+    assert snapshot["wrapper_requests_completed_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ledger_records_transport_without_retry(monkeypatch) -> None:
+    backend, upstream = make_backend(
+        [UpstreamProtocolError("synthetic transport failure")],
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(UpstreamProtocolError):
+        await backend.open_stream(request())
+    snapshot = backend.attempts.snapshot()
+    assert len(upstream.tokens) == 1
+    assert snapshot["raw_attempts_total"] == 1
+    assert snapshot["raw_attempts_by_status"] == {"transport": 1}
+    assert snapshot["raw_attempts_by_result"] == {"transport": 1}
+    assert snapshot["retry_backoff_total"] == 0
+    assert snapshot["wrapper_requests_failed_total"] == 1
+    event = backend.attempts._events[0]
+    assert event["error_type"] == "UpstreamProtocolError"
+    assert event["failure_category"] == "transport"
+    assert "synthetic transport failure" not in str(snapshot)
+
+
+@pytest.mark.asyncio
+async def test_ledger_separates_business_and_monitor_probe() -> None:
+    backend, _ = make_backend([None, None])
+    business = await backend.open_stream(request())
+    probe = await backend.open_stream(request(), timings={})
+    assert set(probe.timings) == {
+        "wake_ms", "queue_ms", "captcha_ms", "upstream_headers_ms",
+    }
+    await business.close()
+    await probe.close()
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_by_source"] == {
+        "business": 1, "monitor_probe": 1,
+    }
+    assert snapshot["window"]["by_source"] == {
+        "business": 1, "monitor_probe": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_mint_failure_is_not_an_upstream_attempt() -> None:
+    class FailingBroker(FakeBroker):
+        async def acquire(self):
+            raise RuntimeError("synthetic mint failure")
+
+    upstream = FakeUpstream([])
+    backend = PlaygroundBackend(
+        Config(), broker=FailingBroker(), upstream=upstream,
+    )
+    with pytest.raises(RuntimeError, match="synthetic mint failure"):
+        await backend.open_stream(request())
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_total"] == 0
+    assert snapshot["mint_acquire_total"] == 1
+    assert snapshot["mint_failed_total"] == 1
+    assert snapshot["mint_succeeded_total"] == 0
+    assert snapshot["wrapper_requests_failed_total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_upstream_wait_is_not_transport_error() -> None:
+    class WaitingContext:
+        async def __aenter__(self):
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    class WaitingUpstream(FakeUpstream):
+        def open_stream(self, payload, *, token):
+            self.tokens.append(token)
+            return WaitingContext()
+
+    upstream = WaitingUpstream([])
+    backend = PlaygroundBackend(
+        Config(), broker=FakeBroker(), upstream=upstream,
+    )
+    task = asyncio.create_task(backend.open_stream(request()))
+    for _ in range(100):
+        if upstream.tokens:
+            break
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_by_status"] == {"cancelled": 1}
+    assert snapshot["raw_attempts_by_result"] == {"cancelled": 1}
+    assert snapshot["wrapper_requests_cancelled_total"] == 1
+    assert backend.queue_snapshot()["in_use"] == 0
+
+
+@pytest.mark.asyncio
+async def test_slow_200_completion_is_separate_from_accepted_headers() -> None:
+    class SlowResponse(FakeResponse):
+        async def aiter_lines(self):
+            await asyncio.sleep(0.01)
+            async for line in super().aiter_lines():
+                yield line
+
+    backend, _ = make_backend([SlowResponse()])
+    result = await backend.complete(request())
+    assert result["choices"][0]["message"]["content"] == "ok"
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_by_result"] == {"accepted": 1}
+    assert snapshot["wrapper_requests_completed_total"] == 1
+    assert snapshot["wrapper_requests_failed_total"] == 0
+    assert snapshot["window"]["attempts_per_completed_request"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_accepted_200_then_stream_failure_is_not_goodput() -> None:
+    response = FakeResponse([
+        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}',
+        "",
+        UpstreamProtocolError("synthetic mid-stream failure"),
+    ])
+    backend, _ = make_backend([response])
+    handle = await backend.open_stream(request())
+    chunks = []
+    with pytest.raises(UpstreamProtocolError):
+        async for chunk in handle.chunks():
+            chunks.append(chunk)
+    assert chunks
+    snapshot = backend.attempts.snapshot()
+    assert snapshot["raw_attempts_by_result"] == {"accepted": 1}
+    assert snapshot["wrapper_requests_completed_total"] == 0
+    assert snapshot["wrapper_requests_failed_total"] == 1
+    assert snapshot["window"]["attempts_per_completed_request"] is None
 
 
 class HealthBroker(FakeBroker):
