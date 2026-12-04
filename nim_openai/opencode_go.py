@@ -20,6 +20,11 @@ from .errors import OpenAIError, upstream_timeout_error
 from .nim_pool import _Leaf
 from .opencode_go_settings import OpenCodeGoSettings, public_model
 from .probe import empty_measurement, measure_stream, upstream_error_text
+from .request_metrics import (
+    add_request_metrics,
+    request_metric_sample,
+    request_metrics_totals,
+)
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 from .usage_events import UsageEventLog
 
@@ -158,6 +163,12 @@ class OpenCodeGoBackend:
                 started=started, first_token_s=first_token_s, stream=stream,
                 status=status, usage=usage,
             )
+        if status == "ok" and "completion_tokens" in usage:
+            add_request_metrics(self._leaves[base].request_metrics, request_metric_sample(
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                duration_s=max(0.0, time.perf_counter() - started),
+                ttft_s=first_token_s, stream=stream,
+            ))
 
     def _record_end(
         self,
@@ -501,6 +512,7 @@ class OpenCodeGoBackend:
             "sticky_routes": leaf.sticky,
             "ttft_ms_total": round(leaf.ttft_ms_total, 3),
             "ttft_samples_total": leaf.ttft_samples,
+            **request_metrics_totals(leaf.request_metrics),
             "ttft_ms_avg": (
                 round(leaf.ttft_ms_total / leaf.ttft_samples, 3)
                 if leaf.ttft_samples else None

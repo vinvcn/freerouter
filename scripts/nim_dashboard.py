@@ -29,10 +29,20 @@ from collections import deque
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nim_openai.models import model_by_public_id, model_for_instance  # noqa: E402
+from nim_openai.request_metrics import (  # noqa: E402
+    FIELDS,
+    add_request_metrics,
+    diff_request_metrics,
+    empty_request_metrics,
+    request_metric_sample,
+    request_metrics_totals,
+    summarize_request_metrics,
+)
 from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
 from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS  # noqa: E402
 from context7_mcp.dashboard import api as context7_cache_api  # noqa: E402
@@ -78,6 +88,9 @@ DEFAULT_INSTANCE = os.environ.get(
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
 TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
+REQUEST_METRIC_CHARTS = Path(__file__).with_name(
+    "request_metric_charts.js"
+).read_text(encoding="utf-8")
 EGRESS_MONITOR_PAGE = Path(__file__).with_name("egress_monitor_page.html").read_text(
     encoding="utf-8"
 )
@@ -244,6 +257,16 @@ _scope_started: dict[str, float] = {}
 _scope_ttft_rows: dict[str, deque] = {}
 _scope_ttft_minutes: dict[str, deque] = {}
 _scope_ttft_cum: dict[str, tuple[float, int]] = {}
+# Additive completed-request counters for GTPS/TPS/TTFT sigma. API providers
+# additionally use their final-usage events for exact P90.
+_scope_request_rows: dict[str, deque] = {}
+_scope_request_minutes: dict[str, deque] = {}
+_scope_request_cum: dict[str, dict] = {}
+# Raw completion events support exact TTFT P90. Counter-only older wrappers
+# remain supported, but explicitly leave P90 unavailable.
+_request_metric_events: deque = deque(maxlen=20000)
+_request_metric_event_scopes: set[str] = set()
+_request_metric_event_cursors: dict[str, dict] = {}
 # API completion tokens arrive only in final usage. Keep their independently
 # attributed generation intervals separate from completion-time counter diffs.
 _api_usage_events: deque = deque()
@@ -424,6 +447,7 @@ def record_scope_sample(
     """Diff counters, counting scopes introduced between baseline rounds."""
     _scope_started.setdefault(scope, now)
     _record_ttft_sample(scope, now, cum, baseline=baseline)
+    _record_request_sample(scope, now, cum, baseline=baseline)
     rows = _scope_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
     uptime_key = f"{scope}|uptime"
     previous_uptime = _scope_cum.get(uptime_key)
@@ -474,6 +498,202 @@ def record_scope_sample(
         hours.append([slot] + values)
 
 
+def _counter_request_totals(
+    scopes: list[str], now: float, start: float,
+    rows: dict[str, deque], minutes: dict[str, deque], window: float,
+) -> dict[str, Any]:
+    """Sum completion-time counters, retaining additive tokens explicitly."""
+    totals = empty_request_metrics()
+    for scope in scopes:
+        source = minutes if window > RAW_HISTORY_LEN else rows
+        for row in source.get(scope) or ():
+            ts = float(row.get("ts") or 0)
+            if ts < start or ts >= now:
+                continue
+            add_request_metrics(totals, row)
+    return totals
+
+
+def _record_request_sample(
+    scope: str, now: float, cum: dict | None, *, baseline: bool = True,
+) -> None:
+    """Diff additive request metrics once per poll, including on token idle."""
+    rows = _scope_request_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
+    minutes = _scope_request_minutes.setdefault(
+        scope, deque(maxlen=MINUTE_HISTORY_LEN)
+    )
+    previous = _scope_request_cum.get(scope)
+    current = request_metrics_totals(cum or {})
+    if cum is not None:
+        current.update({
+            field: float(cum.get(field) or 0)
+            for field in ("ttft_ms_total", "ttft_samples_total")
+        })
+    _scope_request_cum[scope] = current
+    delta = diff_request_metrics(current, previous)
+    if previous is None and baseline:
+        delta = empty_request_metrics()
+    row = {"ts": now, **delta}
+    if cum is not None:
+        # Legacy TTFT counters are tracked separately from request counters.
+        # Include them in this saved baseline so an idle poll contributes zero.
+        for field in ("ttft_ms_total", "ttft_samples_total"):
+            current_value = float(cum.get(field) or 0)
+            previous_value = float((previous or {}).get(field) or 0)
+            row[field] = (
+                max(0.0, current_value - previous_value)
+                if current_value >= previous_value else current_value
+            )
+    if previous is None and baseline:
+        for field in FIELDS:
+            row[field] = 0
+    rows.append(row)
+    minute = int(now // MINUTE_S) * MINUTE_S
+    if minutes and minutes[-1]["ts"] == minute:
+        merged = dict(minutes[-1])
+        for field in FIELDS:
+            merged[field] = merged.get(field, 0) + row.get(field, 0)
+        minutes[-1] = merged
+    else:
+        minutes.append({**row, "ts": minute})
+
+
+def _poll_request_metric_events(
+    name: str, port: int, scope: str, now: float,
+) -> bool:
+    """Poll new completion samples once, preserving an explicit restart/gap."""
+    cursor = _request_metric_event_cursors.setdefault(name, {
+        "generation": None, "seq": 0, "baseline": True,
+    })
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/request-metric-events?since={cursor['seq']}",
+            timeout=1,
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("ok"):
+            return False
+        generation = payload.get("generation")
+        previous_seq = int(cursor["seq"] or 0)
+        reset = generation != cursor["generation"]
+        seq = int(payload.get("seq") or 0)
+        first_seq = int(payload.get("first_seq") or 0)
+        dropped = max(0, int(payload.get("dropped") or 0))
+        gap = dropped > 0 or (previous_seq > 0 and first_seq > previous_seq + 1)
+        if reset or gap:
+            # Replace this scope's history on restart/cursor loss. Never mix an
+            # incomplete raw event log with counters and call the P90 exact.
+            retained = [
+                event for event in _request_metric_events
+                if event.get("scope") != scope
+            ]
+            _request_metric_events.clear()
+            _request_metric_events.extend(retained)
+            _request_metric_event_scopes.discard(scope)
+        cursor.update({"generation": generation, "seq": seq, "baseline": False})
+        for event in payload.get("events") or ():
+            _request_metric_events.append({**event, "scope": scope})
+        if payload.get("events") or reset or gap:
+            _request_metric_event_scopes.add(scope)
+        cursor["updated"] = now
+        return True
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return False
+
+
+def _request_window_totals(
+    scopes: list[str], now: float, window: float, history: tuple | None = None,
+    start_ts: float | None = None,
+) -> dict[str, Any]:
+    """Sum completed requests by end time; raw samples give exact P90."""
+    rows = history[9] if history and len(history) > 9 else _scope_request_rows
+    minutes = history[10] if history and len(history) > 10 else _scope_request_minutes
+    api_events = history[7] if history and len(history) > 7 else _api_usage_events
+    request_events = history[11] if history and len(history) > 11 else _request_metric_events
+    event_scopes = history[12] if history and len(history) > 12 else _request_metric_event_scopes
+    totals = empty_request_metrics()
+    start = now - window if start_ts is None else start_ts
+    counter_scopes = set(_counter_scopes(scopes))
+    api_scopes = set(_api_scopes(scopes))
+    ttft_values: list[float] | None = []
+    for event in request_events:
+        scope = event.get("scope")
+        ended = _probe_number(event.get("end_ts"))
+        if scope not in counter_scopes or ended is None or ended < start or ended >= now:
+            continue
+        add_request_metrics(totals, event)
+        if event.get("ttft_samples_total"):
+            ttft_values.append(float(event.get("ttft_ms_total") or 0))
+    fallback_scopes = sorted(counter_scopes - set(event_scopes))
+    if fallback_scopes:
+        fallback = _counter_request_totals(
+            fallback_scopes, now, start, rows, minutes, window,
+        )
+        add_request_metrics(totals, fallback)
+        # Only an actual counter-only TTFT contribution makes the combined
+        # P90 unknowable. An idle old node must not hide valid raw samples.
+        if fallback.get("ttft_samples_total"):
+            ttft_values = None
+    for event in api_events:
+        event_scope = f"{event.get('provider')}|{event.get('model')}|{event.get('account')}"
+        ended = _probe_number(event.get("end_ts"))
+        if event_scope not in api_scopes or event.get("status") != "ok":
+            continue
+        if ended is None or ended < start or ended >= now:
+            continue
+        started = _probe_number(event.get("start_ts"))
+        first = _probe_number(event.get("first_token_ts"))
+        if started is None:
+            continue
+        stream = bool(event.get("stream"))
+        ttft_s = first - started if stream and first is not None else None
+        tokens = max(0, int(event.get("completion_tokens") or 0))
+        add_request_metrics(totals, request_metric_sample(
+            completion_tokens=tokens,
+            duration_s=max(0.0, ended - started),
+            ttft_s=ttft_s, stream=stream,
+        ))
+        if ttft_s is not None and ttft_values is not None:
+            ttft_values.append(ttft_s * 1000)
+    return summarize_request_metrics(totals, ttft_samples=ttft_values)
+
+
+def request_metric_bucket_s(window: float, kind: str = "gtps") -> float:
+    """TTFT uses 30-second buckets to avoid meaningless one-sample sigmas."""
+    return min(window, 30.0) if kind == "ttft" else chart_bucket_s(window)
+
+
+def _request_metric_buckets(
+    scopes: list[str], now: float, window: float, kind: str,
+    history: tuple | None = None,
+) -> list[dict[str, Any]]:
+    """Group complete requests by end time; no request is split across buckets."""
+    step = request_metric_bucket_s(window, kind)
+    origin = _bucket_origin(now, window, step)
+    result = []
+    for index in range(max(1, math.ceil(window / step))):
+        start = origin + index * step
+        end = min(now, start + step)
+        if end <= start or start >= now:
+            continue
+        summary = _request_window_totals(
+            scopes, end, window, history, start_ts=start
+        )
+        result.append({"ts": start, "end_ts": start + step, **summary})
+    return result
+
+
+def request_metric_series(
+    scopes: list[str], now: float, window: float, history: tuple | None = None,
+) -> dict[str, Any]:
+    """Attach raw-backed request metrics without altering legacy window TPS."""
+    summary = _request_window_totals(scopes, now, window, history)
+    series = {}
+    for kind in ("gtps", "tps", "ttft"):
+        series[kind] = _request_metric_buckets(scopes, now, window, kind, history)
+    return {"request_metrics": summary, "request_series": series}
+
+
 def _record_ttft_sample(
     scope: str, now: float, cum: dict | None, *,
     baseline: bool = True,
@@ -481,6 +701,8 @@ def _record_ttft_sample(
     """Diff completed streams; never infer TTFT from duration or token usage."""
     rows = _scope_ttft_rows.setdefault(scope, deque(maxlen=RAW_HISTORY_LEN))
     if cum is None or cum.get("ttft_ms_total") is None:
+        # Preserve the last real counter while an upstream is temporarily
+        # unavailable; a later valid snapshot is not a fresh baseline.
         rows.append([now, None, None])
         return
     current = (
@@ -928,6 +1150,7 @@ def scope_window(
             "tps": tps, "active": active, "cache": cache, "ttft": ttft_series,
             "tokens_hourly": tokens, "requests_hourly": requests,
         },
+        **request_metric_series(scopes, now, window, history),
     }
 
 
@@ -1320,7 +1543,11 @@ def poll_loop(cfg: dict[str, str]) -> None:
         except (urllib.error.URLError, OSError, ValueError) as exc:
             error = f"{type(exc).__name__}: {exc}"
         now = time.time()
+        scope = f"playground|{cfg['model']}|{name}"
         with _lock:
+            _poll_request_metric_events(
+                name, int(cfg["port"]), scope, now,
+            )
             entry = state.get(name)
             if entry is None:
                 return
@@ -1347,7 +1574,7 @@ def poll_loop(cfg: dict[str, str]) -> None:
                     ]
                 )
                 record_scope_sample(
-                    f"playground|{cfg['model']}|{name}", now,
+                    scope, now,
                     {
                         "prompt_tokens": metrics.get("prompt_tokens_total"),
                         "completion_tokens": metrics.get("completion_tokens_total"),
@@ -1356,6 +1583,7 @@ def poll_loop(cfg: dict[str, str]) -> None:
                         "errors": metrics.get("errors_total"),
                         "ttft_ms_total": metrics.get("ttft_ms_total"),
                         "ttft_samples_total": metrics.get("ttft_samples_total"),
+                        **request_metrics_totals(metrics),
                     },
                     int(metrics.get("active_streams") or 0),
                     source_uptime=metrics.get("uptime_s"),
@@ -1809,6 +2037,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             },
             tuple(_api_usage_events),
             _api_usage_available,
+            {scope: tuple(rows) for scope, rows in _scope_request_rows.items()},
+            {scope: tuple(rows) for scope, rows in _scope_request_minutes.items()},
+            tuple(_request_metric_events), set(_request_metric_event_scopes),
         )
         # Probe and usage events are independent samples, not counter rows.
         # Legacy history indices 0..6 stay stable; index 7 is raw API usage,
@@ -1831,7 +2062,8 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     (
         scope_rows, scope_minutes, scope_started, overflow_history,
         overflow_minutes, _ttft_history, _ttft_minute_history, _usage_events,
-        _usage_available,
+        _usage_available, _request_history, _request_minute_history,
+        _request_event_history, _request_event_scopes,
     ) = history
     payload_cache: dict[tuple, dict] = {}
 
@@ -2504,7 +2736,81 @@ PAGE = """
     .window-sticky { margin: 0 -12px 12px; padding: 0 12px; }
     .window-sticky .window-controls { justify-content: flex-start; }
   }
-  /* Charts without data shrink to a compact strip instead of a tall blank box. */
+  /* Completed-request metric cards share a nested grid, outside legacy canvas order. */
+.request-metric-grid { grid-column: 1 / -1; display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.request-metric-card { background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
+  padding: 16px; min-width: 0; }
+.request-metric-card > .label { display: block; color: #8b949e; font-size: 12px; }
+.request-metric-card > strong { display: block; margin: 5px 0; font-size: 25px;
+  font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.request-metric-card.gtps > strong { color: #3fb950; }
+.request-metric-card.tps > strong { color: #79c0ff; }
+.request-metric-card.ttft > strong { color: #d2a8ff; }
+.request-metric-card > .sub { display: block; color: #8b949e; font-size: 12px; }
+.request-metric-card .trend { display: block; width: 100%; height: 170px; margin-top: 14px; }
+.request-metric-card .chart-label { display: block; margin-top: 6px; color: #8b949e; font-size: 11px; }
+.request-metric-formula { margin-top: 8px; border-top: 1px solid #21262d; color: #8b949e; font-size: 11px; }
+.request-metric-formula > summary { padding: 7px 0 3px; color: #a9b4c0; cursor: pointer; }
+.request-metric-formula p { margin: 6px 0; line-height: 1.65; }
+.request-metric-formula b { color: #c9d1d9; font-weight: 550; }
+.request-metric-formula code { display: block; color: #a9b4c0; font-size: 10px;
+  white-space: normal; overflow-wrap: anywhere; }
+.request-metric-tooltip { position: fixed; z-index: 150; display: flex; flex-direction: column;
+  gap: 3px; max-width: 350px; padding: 10px 12px; border: 1px solid #484f58; border-radius: 7px;
+  background: #161b22; box-shadow: 0 8px 26px #0009; color: #c9d1d9; font-size: 11px;
+  line-height: 1.5; pointer-events: none; }
+.request-metric-tooltip[hidden] { display: none; }
+.request-metric-grid, .metrics { position: relative; }
+.metrics > div { position: relative; }
+.unified-chart-overlay { position: absolute; z-index: 4; pointer-events: none;
+  left: 0; top: 0; }
+.metrics > div > .unified-chart-overlay, .request-metric-card > .unified-chart-overlay {
+  left: 0; top: 0; }
+.unified-chart-tooltip { position: fixed; z-index: 240; display: flex;
+  flex-direction: column; gap: 3px; width: max-content; max-width: min(340px, 45vw);
+  max-height: min(42vh, 320px); overflow: hidden;
+  padding: 8px 10px; border: 1px solid #6e7681; border-radius: 7px;
+  background: #161b22f5; box-shadow: 0 8px 26px #000b; color: #c9d1d9;
+  font-size: 11px; line-height: 1.45; pointer-events: none; white-space: normal; }
+.unified-chart-tooltip[hidden] { display: none; }
+.unified-chart-tooltip strong { color: #79c0ff; font-size: 11px; }
+.unified-chart-tooltip-time { color: #f0f6fc; margin-bottom: 2px; }
+.request-metric-card { position: relative; }
+.request-metric-expand { position: absolute; z-index: 3; top: 8px; right: 8px;
+  width: 28px; height: 28px; padding: 0; border: 1px solid #30363d; border-radius: 5px;
+  background: #161b22; color: #a9b4c0; font-size: 17px; line-height: 1; cursor: pointer; }
+.request-metric-expand:hover, .request-metric-expand:focus-visible { color: #f0f6fc; border-color: #79c0ff; }
+.request-metric-card > .label { padding-right: 32px; }
+.ttft-layer-controls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+.ttft-layer-controls button { padding: 3px 7px; border: 1px solid #30363d; border-radius: 4px;
+  background: #161b22; color: #c9d1d9; font-size: 10px; cursor: pointer; }
+.ttft-layer-controls button[aria-pressed="true"] { border-color: #705b8f; background: #282139; }
+.ttft-layer-controls button.is-off { color: #6e7681; text-decoration: line-through; opacity: .75; }
+.request-metric-card.is-expanded { position: fixed; z-index: 200; inset: 20px;
+  display: flex; flex-direction: column; overflow: auto; padding: 24px;
+  background: #0d1117; border-color: #79c0ff; box-shadow: 0 0 0 100vmax #000c; }
+.request-metric-card.is-expanded > strong { font-size: 36px; }
+.request-metric-card.is-expanded .trend { flex: 1; min-height: 300px; height: auto; }
+.request-metric-card.is-expanded .request-metric-formula { flex-shrink: 0; }
+.request-metric-card.is-expanded .request-metric-expand { top: 16px; right: 16px;
+  width: 36px; height: 36px; font-size: 25px; }
+.request-metric-modal-open { overflow: hidden; }
+@media (max-width: 650px) { .request-metric-card.is-expanded { inset: 8px; padding: 16px; }
+  .request-metric-card.is-expanded .trend { min-height: 240px; } }
+@media (max-width: 1100px) { .request-metric-grid { grid-template-columns: 1fr; } }
+@media (max-width: 650px) {
+  /* The account table retains horizontal scrolling, but expanded metric
+     cards must follow the visible container instead of its 11-column width. */
+  .accounts { container-type: inline-size; }
+  .account-detail { display: block; width: 100cqw; max-width: 100cqw; overflow: hidden; }
+  .account-detail td { display: block; box-sizing: border-box;
+    width: 100cqw; max-width: 100cqw; padding: 12px; }
+  .account-detail .metrics, .account-detail .request-metric-grid {
+    width: 100%; min-width: 0; max-width: 100%; }
+  .account-detail .request-metric-grid { grid-template-columns: minmax(0, 1fr); }
+}
+/* Charts without data shrink to a compact strip instead of a tall blank box. */
   .metrics .trend.is-empty, .aggregate-trends .metrics .trend.is-empty { height: 64px; }
 </style>
 </head>
@@ -2570,7 +2876,7 @@ PAGE = """
   <section class="aggregate-panel" aria-label="全局与提供者聚合">
     <div class="table-wrap"><table class="aggregate-table">
       <thead><tr>
-        <th>聚合</th><th class="num">TPS · <span data-window-label>5min</span></th><th class="num">正在处理 · 实时</th>
+        <th>聚合</th><th class="num">窗口吞吐 · <span data-window-label>5min</span></th><th class="num">正在处理 · 实时</th>
         <th class="num">缓存命中率 · <span data-window-label>5min</span></th><th class="num">满载转移 · <span data-window-label>5min</span></th>
         <th class="num">Tokens · <span data-window-label>5min</span><br><span class="sub">输入 / 输出</span></th>
         <th class="num">请求 / 错误 · <span data-window-label>5min</span></th>
@@ -2739,6 +3045,7 @@ function prepare(canvas) {
 function drawEmpty(canvas, text) {
   const {ctx} = prepare(canvas);
   hideChartTooltip(canvas);
+  canvas._chartHover = null;
   canvas.onmousemove = null;
   canvas.onmouseleave = null;
   ctx.fillText(text || "暂无趋势数据", 4, 18);
@@ -2841,21 +3148,14 @@ function drawLines(canvas, lines, opts = {}) {
       ctx.fillRect(x(l.pts[0][0]) - 3, y(l.pts[0][1]) - 3, 6, 6);
     }
   }
-  canvas.onmousemove = event => {
-    const pos = chartPoint(canvas, event);
-    let nearest = null;
-    for (const l of clean) {
-      for (const p of l.pts) {
-        const d = Math.abs(x(p[0]) - pos.x);
-        if (!nearest || d < nearest.d) nearest = {d, point: p, label: l.name};
-      }
-    }
-    if (!nearest) return;
-    const series = nearest.label ? `${nearest.label} · ` : "";
-    showChartTooltip(canvas, event,
-      `${shortDateTime(nearest.point[0])} · ${series}${opts.currentFmt ? opts.currentFmt(nearest.point[1]) : Number(nearest.point[1]).toFixed(2)}`);
+  canvas._chartHover = {
+    t0, t1, left, right, top, bottom, label: "趋势",
+    values: timestamp => clean.map(l => {
+      const point = l.pts.reduce((nearest, p) =>
+        Math.abs(p[0] - timestamp) < Math.abs(nearest[0] - timestamp) ? p : nearest, l.pts[0]);
+      return `${l.name || "值"} ${opts.currentFmt ? opts.currentFmt(point[1]) : Number(point[1]).toFixed(2)}`;
+    }),
   };
-  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 function drawStackedBars(canvas, lines, opts = {}) {
   const cumulative = Boolean(opts.cumulative);
@@ -2952,6 +3252,7 @@ function drawStackedBars(canvas, lines, opts = {}) {
     ctx.strokeStyle = CUMULATIVE_COLOR; ctx.lineWidth = 2; ctx.stroke();
     ctx.setLineDash([]);
   }
+  // Standalone fallback; the overview disables this in favor of shared hover.
   canvas.onmousemove = event => {
     const pos = chartPoint(canvas, event);
     let nearest = null;
@@ -2971,16 +3272,28 @@ function drawStackedBars(canvas, lines, opts = {}) {
       const d = Math.abs(bar.x - pos.x);
       if (!nearest || d < nearest.d) nearest = {d, bar};
     }
-    if (!nearest) {
-      hideChartTooltip(canvas);
-      return;
-    }
+    if (!nearest) { hideChartTooltip(canvas); return; }
     const {ts, part} = nearest.bar;
     const value = opts.currentFmt ? opts.currentFmt(part.value) : Number(part.value.toFixed(2));
     showChartTooltip(canvas, event,
       `${shortDateTime(ts)} · ${part.name ? `${part.name} · ` : ""}${value}`);
   };
   canvas.onmouseleave = () => hideChartTooltip(canvas);
+  canvas._chartHover = {
+    t0, t1, left, right, top, bottom, label: "堆叠趋势",
+    values: timestamp => {
+      const row = rows.reduce((nearest, item) =>
+        Math.abs(item.ts - timestamp) < Math.abs(nearest.ts - timestamp) ? item : nearest, rows[0]);
+      const values = row.parts.map(part =>
+        `${part.name || "值"} ${opts.currentFmt ? opts.currentFmt(part.value) : Number(part.value).toFixed(2)}`);
+      if (cumulative) {
+        const point = cumulativePoints.reduce((nearest, item) =>
+          Math.abs(item[0] - timestamp) < Math.abs(nearest[0] - timestamp) ? item : nearest, cumulativePoints[0]);
+        values.push(`累计 ${opts.currentFmt ? opts.currentFmt(point[1]) : Number(point[1]).toFixed(2)}`);
+      }
+      return values;
+    },
+  };
 }
 function drawSpark(canvas, values, color) {
   const points = (values || []).filter(p => Array.isArray(p) && p[1] != null);
@@ -3004,19 +3317,232 @@ function drawSpark(canvas, values, color) {
     i ? ctx.lineTo(x(point[0]), y) : ctx.moveTo(x(point[0]), y);
   });
   ctx.strokeStyle = color || BLUE; ctx.lineWidth = 1.5; ctx.stroke();
-  canvas.onmousemove = event => {
-    const pos = chartPoint(canvas, event);
-    let nearest = points[0];
-    for (const point of points) {
-      if (Math.abs(x(point[0]) - pos.x) < Math.abs(x(nearest[0]) - pos.x)) nearest = point;
-    }
-    showChartTooltip(canvas, event,
-      `${shortDateTime(nearest[0])} · TPS ${fmt(nearest[1])} tokens/s`);
+  canvas._chartHover = {
+    t0, t1, left: 0, right: 2, top: 0, bottom: 0, label: "TPS 迷你趋势",
+    values: timestamp => {
+      const point = points.reduce((nearest, item) =>
+        Math.abs(item[0] - timestamp) < Math.abs(nearest[0] - timestamp) ? item : nearest, points[0]);
+      return [`TPS ${fmt(point[1])} tokens/s`];
+    },
   };
-  canvas.onmouseleave = () => hideChartTooltip(canvas);
 }
 
 __TTFT_CHARTS__
+__REQUEST_METRIC_CHARTS__
+// Shared hover layer for every old and new trend chart. Each chart owns its
+// values; this layer alone draws one crosshair and one nearby tooltip per chart.
+window.nimUnifiedChartHover = true;
+(() => {
+  const overlays = new WeakMap();
+  const tooltips = new WeakMap();
+  let active = null;
+  let lastTimestamp = null;
+
+  function labelFor(canvas) {
+    return canvas.closest(".request-metric-card")?.querySelector(".label")?.textContent ||
+      canvas.closest(".metrics > div")?.querySelector(".label")?.textContent ||
+      canvas.getAttribute("aria-label");
+  }
+  function panelFor(canvas) {
+    return canvas.closest(".request-metric-grid") ||
+      canvas.closest(".metrics") || canvas.closest(".model-card");
+  }
+  function charts() {
+    // Sparklines are compact 1-second history, not part of the shared business
+    // window. Every full-size trend uses the same absolute-time crosshair.
+    return [...document.querySelectorAll("canvas.trend")].filter(canvas =>
+      canvas._chartHover || canvas._drawState);
+  }
+  function stateFor(canvas) {
+    if (canvas._chartHover) {
+      const h = canvas._chartHover;
+      return {t0: h.t0, t1: h.t1, left: h.left, right: canvas.width - h.right,
+        top: h.top, bottom: canvas.height - h.bottom,
+        label: labelFor(canvas) || h.label || "趋势图",
+        values: h.values, width: canvas.width, height: canvas.height};
+    }
+    const h = canvas._drawState;
+    if (!h) return null;
+    const points = h.points;
+    return {t0: points[0].bucket.ts, t1: points.at(-1).bucket.end_ts,
+      left: h.margin.left, right: canvas.width - h.margin.right,
+      top: h.margin.top, bottom: h.margin.top + h.innerH,
+      label: labelFor(canvas) || "趋势图", width: h.width, height: h.height,
+      values: timestamp => {
+        const point = points.reduce((nearest, item) =>
+          Math.abs(item.bucket.ts - timestamp) < Math.abs(nearest.bucket.ts - timestamp)
+            ? item : nearest, points[0]);
+        return requestMetricBucketLines(point.bucket,
+          canvas.closest(".request-metric-card").dataset.metricKind);
+      }};
+  }
+  function hideLegacyTooltips() {
+    document.querySelectorAll(".chart-tooltip, .request-metric-tooltip").forEach(tip => {
+      tip.hidden = true;
+    });
+  }
+  function tooltipFor(canvas) {
+    const host = canvas.closest(".request-metric-card.is-expanded") || document.body;
+    let tip = tooltips.get(canvas);
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.className = "unified-chart-tooltip";
+      tip.setAttribute("role", "tooltip");
+      tip.hidden = true;
+      tooltips.set(canvas, tip);
+    }
+    if (tip.parentElement !== host) host.append(tip);
+    tip._chart = canvas;
+    return tip;
+  }
+  function showTooltip(canvas, state, timestamp, x, y) {
+    const tip = tooltipFor(canvas);
+    const rect = canvas.getBoundingClientRect();
+    const visible = rect.bottom > 0 && rect.top < innerHeight &&
+      rect.right > 0 && rect.left < innerWidth;
+    if (!visible) { tip.hidden = true; return; }
+    const title = document.createElement("strong");
+    title.textContent = state.label;
+    const timeLine = document.createElement("span");
+    timeLine.className = "unified-chart-tooltip-time";
+    timeLine.textContent = shortDateTime(timestamp);
+    tip.replaceChildren(title, timeLine);
+    for (const value of state.values(timestamp) || []) {
+      const line = document.createElement("span");
+      line.textContent = value;
+      tip.append(line);
+    }
+    tip.hidden = false;
+    tip.style.maxHeight = `${Math.max(160, Math.min(320,
+      innerHeight - rect.top - 12))}px`;
+    const crossX = rect.left + x * rect.width / Math.max(1, canvas.width);
+    const crossY = rect.top + y * rect.height / Math.max(1, canvas.height);
+    const margin = 8, gap = 12;
+    const maxLeft = Math.max(margin, innerWidth - tip.offsetWidth - margin);
+    const maxTop = Math.max(margin, innerHeight - tip.offsetHeight - margin);
+    let left = crossX + gap;
+    if (left > maxLeft) left = crossX - gap - tip.offsetWidth;
+    tip.style.left = `${Math.max(margin, Math.min(maxLeft, left))}px`;
+    tip.style.top = `${Math.max(margin, Math.min(maxTop,
+      crossY - Math.min(32, tip.offsetHeight / 2)))}px`;
+    tip.dataset.crosshairTime = String(timestamp);
+  }
+  function clearCanvas(canvas) {
+    const overlay = overlays.get(canvas);
+    if (overlay) overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
+    const tip = tooltips.get(canvas);
+    if (tip) tip.hidden = true;
+    delete canvas.dataset.crosshairTime;
+  }
+  function hide() {
+    for (const canvas of charts()) clearCanvas(canvas);
+    hideLegacyTooltips();
+    active = null;
+    lastTimestamp = null;
+  }
+  function refreshSource() {
+    if (!active) return null;
+    if (active.canvas.isConnected) return active.canvas;
+    // New metric cards replace their canvas during refresh. The renderer
+    // supplies a stable semantic key before detaching the old canvas.
+    if (active.sourceKey) {
+      const replacement = charts().find(canvas => canvas._hoverSourceKey === active.sourceKey);
+      if (replacement) return replacement;
+    }
+    return null;
+  }
+  function drawActive(canvas, timestamp, event) {
+    const sourceState = stateFor(canvas);
+    if (!sourceState) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width);
+    const py = (event.clientY - rect.top) * canvas.height / Math.max(1, rect.height);
+    if (canvas._drawState) {
+      canvas._drawState.hoverY = Math.max(sourceState.top,
+        Math.min(sourceState.bottom, py));
+    }
+    const expanded = document.querySelector(".request-metric-card.is-expanded");
+    for (const peer of charts()) {
+      if (expanded && peer !== canvas) { clearCanvas(peer); continue; }
+      const state = stateFor(peer);
+      if (!state) { clearCanvas(peer); continue; }
+      let overlay = overlays.get(peer);
+      if (!overlay) {
+        overlay = document.createElement("canvas");
+        overlay.className = "unified-chart-overlay";
+        peer.after(overlay); overlays.set(peer, overlay);
+      }
+      overlay._chart = peer;
+      overlay.hidden = false;
+      const peerRect = peer.getBoundingClientRect();
+      overlay.width = peer.width; overlay.height = peer.height;
+      overlay.style.width = `${peerRect.width}px`;
+      overlay.style.height = `${peerRect.height}px`;
+      overlay.style.left = `${peer.offsetLeft}px`;
+      overlay.style.top = `${peer.offsetTop}px`;
+      const ctx = overlay.getContext("2d");
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+      const x = state.left + (timestamp - state.t0) / Math.max(1e-9, state.t1 - state.t0) *
+        (state.right - state.left);
+      const y = peer === canvas ? py : (state.top + state.bottom) / 2;
+      ctx.strokeStyle = "#e6edf3"; ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]); ctx.globalAlpha = .8;
+      ctx.beginPath(); ctx.moveTo(x, state.top); ctx.lineTo(x, state.bottom);
+      ctx.moveTo(state.left, y); ctx.lineTo(state.right, y); ctx.stroke();
+      peer.dataset.crosshairTime = String(timestamp);
+      showTooltip(peer, state, timestamp, x, y);
+    }
+  }
+  function hover(canvas, event) {
+    if (!panelFor(canvas)) return;
+    active = {canvas, event: {clientX: event.clientX, clientY: event.clientY},
+      sourceKey: canvas._hoverSourceKey || null};
+    hideLegacyTooltips();
+    canvas.title = "";
+    const sourceState = stateFor(canvas);
+    if (!sourceState) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = (event.clientX - rect.left) * canvas.width / Math.max(1, rect.width);
+    const timestamp = sourceState.t0 + Math.max(0, Math.min(1,
+      (px - sourceState.left) / Math.max(1, sourceState.right - sourceState.left))) *
+      (sourceState.t1 - sourceState.t0);
+    lastTimestamp = timestamp;
+    drawActive(canvas, timestamp, active.event);
+  }
+  document.addEventListener("mousemove", event => {
+    const canvas = event.target.closest?.("canvas");
+    const panel = canvas && panelFor(canvas);
+    if (canvas) canvas.onmousemove = null;
+    if (canvas && panel && (canvas._chartHover || canvas._drawState)) hover(canvas, event);
+    else if (active) hide();
+  }, true);
+  document.addEventListener("mouseout", event => {
+    if (active && !active.canvas.contains(event.relatedTarget)) hide();
+  }, true);
+  document.addEventListener("scroll", () => { if (active) hide(); }, true);
+  window.redrawUnifiedHover = () => {
+    document.querySelectorAll(".unified-chart-tooltip, .unified-chart-overlay").forEach(el => {
+      if (!el.isConnected || el._chart && !el._chart.isConnected) el.remove();
+    });
+    if (!active) return;
+    const canvas = refreshSource();
+    if (!canvas || !stateFor(canvas)) { hide(); return; }
+    const previousCanvas = active.canvas;
+    if (previousCanvas !== canvas) {
+      const previousTip = tooltips.get(previousCanvas);
+      if (previousTip) previousTip.hidden = true;
+      const previousOverlay = overlays.get(previousCanvas);
+      if (previousOverlay) previousOverlay.hidden = true;
+    }
+    const timestamp = lastTimestamp;
+    active.canvas = canvas;
+    canvas.onmousemove = null;
+    hideLegacyTooltips();
+    // Keep the absolute timestamp: data windows slide forward on every poll,
+    // so recomputing it from pixels would make the tooltip jump between buckets.
+    if (Number.isFinite(timestamp)) drawActive(canvas, timestamp, active.event);
+  };
+})();
 // -- cell builders --------------------------------------------------------
 function legendHTML(items) {
   return items.map(([color, text, alpha]) =>
@@ -3033,13 +3559,48 @@ function cellHTML(c) {
     <span class="chart-label">${c.chartLabel || ""}</span>
   </div>`;
 }
+function addRequestMetricCards(panel, m, level) {
+  const metrics = m.request_metrics;
+  if (!metrics || !panel || typeof requestMetricCell !== "function" ||
+      panel.classList.contains("is-collapsed")) return;
+  const first = panel.querySelector(":scope > div");
+  if (!first) return;
+  let container = panel.querySelector(":scope > .request-metric-grid");
+  if (!container) {
+    container = document.createElement("div");
+    container.className = "request-metric-grid";
+    first.insertAdjacentElement("afterend", container);
+  }
+  // Refresh replaces the card canvases, but must not reset the reader's
+  // formula disclosure state every two seconds.
+  const formulaState = new Map([...container.children].map(item => [
+    item.dataset.metricKind,
+    item.querySelector(".request-metric-formula")?.open || false,
+  ]));
+  const expandedKind = document.body.classList.contains("request-metric-modal-open")
+    ? container.querySelector(".request-metric-card.is-expanded")?.dataset.metricKind : null;
+  container.innerHTML = ["gtps", "ttft", "tps"].map(kind =>
+    requestMetricCell(kind, metrics, (m.request_series || {})[kind] || [], level)
+  ).join("");
+  [...container.children].forEach((item, index) => {
+    const kind = ["gtps", "ttft", "tps"][index];
+    item.dataset.metricKind = kind;
+    item.querySelector("canvas")._hoverSourceKey =
+      `${panel.id || panel.dataset.metrics || "metrics"}:${kind}`;
+    const formula = item.querySelector(".request-metric-formula");
+    if (formula && formulaState.get(kind)) formula.open = true;
+    if (kind === expandedKind) item.classList.add("is-expanded");
+    drawRequestMetricCell(item, kind, (m.request_series || {})[kind] || []);
+  });
+  if (typeof redrawUnifiedHover === "function") redrawUnifiedHover();
+}
 function nimCells(m, level, providerLabel = "NIM API") {
   const who = level === "account" ? "账号" : level === "model" ? "模型" : "提供者";
   const short = providerShort(providerLabel);
   const cacheSub = level === "account" ? "本账号缓存输入 / 总输入"
     : level === "model" ? "本模型缓存输入 / 总输入" : "所有账号缓存输入 / 总输入";
   return [
-    {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window),
+    {label: `${who} 窗口吞吐 · ${windowLabel()}`, value: fmt(m.tps_window),
      sub: `tokens / 秒（${windowLabel()} 平均；按生成区间归属，结束后回填）`,
      points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: seriesOf(m).ttft,
@@ -3075,7 +3636,7 @@ function pgCells(m, level) {
   const who = level === "model" ? "模型" : "提供者";
   const queued = (DATA.router || {}).queued_now || 0;
   return [
-    {label: `${who} TPS · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
+    {label: `${who} 窗口吞吐 · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
      points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
@@ -3106,7 +3667,7 @@ function drawCells(panel, cells) {
     panel.innerHTML = cells.map(cellHTML).join("");
     panel.dataset.cellKey = "expanded";
   }
-  const items = panel.querySelectorAll(":scope > div");
+  const items = panel.querySelectorAll(":scope > div:not(.request-metric-grid)");
   cells.forEach((c, i) => {
     const item = items[i];
     if (!item) return;
@@ -3115,7 +3676,8 @@ function drawCells(panel, cells) {
     item.querySelector(":scope > span:not(.label):not(.chart-label):not(.chart-legend)").textContent = c.sub || "";
     item.querySelector(".chart-label").textContent = c.chartLabel || "";
   });
-  const canvases = panel.querySelectorAll("canvas");
+  const canvases = panel.querySelectorAll(
+    ":scope > div:not(.request-metric-grid) > canvas:not(.unified-chart-overlay)");
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
@@ -3180,7 +3742,7 @@ function providerHTML(p) {
     <div class="provider-heading">
       <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
       <div class="provider-summary">
-        <span>TPS · <span data-window-label>5min</span><strong data-ps="tps">–</strong></span>
+        <span>窗口吞吐 · <span data-window-label>5min</span><strong data-ps="tps">–</strong></span>
         <span>正在处理 · 实时<strong data-ps="active">–</strong></span>
         <span>Tokens · <span data-window-label>5min</span><strong data-ps="tokens">–</strong></span>
         <span>请求 / 错误 · <span data-window-label>5min</span><strong data-ps="reqs">–</strong></span>
@@ -3245,7 +3807,7 @@ function modelHTML(m) {
       <table class="account-table">
         <thead><tr>
           <th>${isNode ? "节点" : accountWord}</th><th>状态</th><th>正在处理 · 实时</th>
-          <th>TPS · <span data-window-label>5min</span></th>
+          <th>窗口吞吐 · <span data-window-label>5min</span></th>
           <th>TPS 检测<br><span class="sub">业务窗口聚合</span></th>
           <th>TTFT<br><span class="sub">业务 · 样本加权</span></th>
           <th>请求 · <span data-window-label>5min</span></th><th>错误 · <span data-window-label>5min</span></th>
@@ -3503,7 +4065,7 @@ function renderAggregate(data) {
     [CUMULATIVE_COLOR, "累计（右轴）"],
   ]);
   const cells = [
-    {label: `TPS · ${windowLabel()}`, value: cellHeadline("tps", g, providers), sub: providerPath,
+    {label: `窗口吞吐 · ${windowLabel()}`, value: cellHeadline("tps", g, providers), sub: providerPath,
      lines: lines("tps"),
      legend: legendHTML([
        ...providers.map(p => [p.style.color, `${p.short} TPS · 左轴`]),
@@ -3545,6 +4107,9 @@ function renderAggregate(data) {
       legend: legendHTML([[BLUE, "全局检测 TPS · 左轴 tokens/s"], ["#d2a8ff", "全局检测 TTFT · 右轴 ms / s"]]),
       chartLabel: `${trendLabel()} · Provider → 全局聚合 · 检测独立历史 · 无样本不补零`});
   drawCells(document.getElementById("aggregate-cells"), cells);
+  if (typeof addRequestMetricCards === "function") {
+    addRequestMetricCards(document.getElementById("aggregate-cells"), g, "全局");
+  }
 }
 function fillProviderSummary(p) {
   const root = document.querySelector(`[data-provider="${p.id}"]`);
@@ -3830,7 +4395,10 @@ function fillAccountsTable(m) {
   if (probeRow) updateProbeRow(probeRow, m);
   for (const leaf of openLeaves) {
     const panel = document.getElementById(detailId(leaf.scope));
-    if (panel) drawCells(panel.querySelector(".metrics"), accountCells(leaf));
+    if (panel) {
+      drawCells(panel.querySelector(".metrics"), accountCells(leaf));
+      addRequestMetricCards(panel.querySelector(".metrics"), leaf.metrics || {}, "账号");
+    }
   }
 }
 function update(data) {
@@ -3878,7 +4446,7 @@ function update(data) {
             panel.innerHTML = cells.map(c => cellHTML({...c, legend: ""})).join("");
             panel.dataset.cellKey = "collapsed";
           }
-          const items = panel.querySelectorAll(":scope > div");
+          const items = panel.querySelectorAll(":scope > div:not(.request-metric-grid)");
           cells.forEach((c, i) => {
             const item = items[i];
             if (!item) return;
@@ -3888,6 +4456,7 @@ function update(data) {
           });
         } else {
           drawCells(panel, cells);
+          addRequestMetricCards(panel, m.metrics || {}, "模型");
         }
       }
       const nebulaAlert = document.querySelector(`[data-nebula-alert="${m.scope}"]`);
@@ -3903,6 +4472,7 @@ function update(data) {
       fillAccountsTable(m);
     }
   }
+  if (typeof redrawUnifiedHover === "function") redrawUnifiedHover();
 }
 
 // -- interactions ----------------------------------------------------------
@@ -4354,6 +4924,7 @@ setInterval(tick, 1000);
 def overview_page() -> str:
     return (
         PAGE.replace("__TTFT_CHARTS__", TTFT_CHARTS)
+        .replace("__REQUEST_METRIC_CHARTS__", REQUEST_METRIC_CHARTS)
         .replace("__ROUTER_V1__", ROUTER_V1)
         .replace("__ROUTER_BASE__", f"http://127.0.0.1:{ROUTER_PORT}")
         .replace("__DEFAULT_MODEL__", DEFAULT_MODEL)

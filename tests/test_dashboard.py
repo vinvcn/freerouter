@@ -1990,7 +1990,10 @@ def test_http_routes(dash) -> None:
             assert "t0 === t1 ? left + plotW / 2" in html
             assert "shortTime(ts, t1 - t0 <= 180)" in html
             assert "drawStackedBars(cv, lines, opts)" in html
-            assert html.count("showChartTooltip(canvas, event,") == 6
+            # Standalone fallbacks remain, while the overview uses shared hover.
+            assert html.count("showChartTooltip(canvas, event,") >= 2
+            assert "window.redrawUnifiedHover" in html
+            assert "unified-chart-overlay" in html
             assert 'canvas.onmouseleave = () => hideChartTooltip(canvas)' in html
             assert 'role", "tooltip"' in html
             assert 'drawTtftSpark(tr.querySelector("canvas.spark"), seriesOf(m).tps, seriesOf(m).ttft, metrics)' in html

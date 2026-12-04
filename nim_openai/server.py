@@ -134,6 +134,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             status=status,
             duration_s=time.perf_counter() - started,
             ttft_s=first_token_s if completed else None,
+            request_completion_tokens=_usage_tokens(usage)[1] if is_stream else None,
             prompt_tokens=ptok,
             completion_tokens=ctok,
             reasoning_tokens=rtok,
@@ -579,6 +580,15 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+async def request_metric_events_endpoint(request: Request) -> JSONResponse:
+    metrics: Metrics = request.app.state.metrics
+    try:
+        since = max(0, int(request.query_params.get("since", "0")))
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid since"}, status_code=400)
+    return JSONResponse(metrics.request_metric_events(since))
+
+
 async def usage_events_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     log = getattr(backend, "usage_events", None)
@@ -624,6 +634,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/healthz", health_endpoint, methods=["GET"]),
             Route("/health", health_endpoint, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
+            Route("/request-metric-events", request_metric_events_endpoint, methods=["GET"]),
             Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
             Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),
