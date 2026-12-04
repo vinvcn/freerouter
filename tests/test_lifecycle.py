@@ -730,6 +730,7 @@ def test_disable_preserves_busy_wrapper_after_drain_deadline(
     manager._reconcile_enabled(KIMI)
     key = "kimi-k3.1-pro-ph01"
     runtime.active[key] = 1
+    calls_before_disable = len(runtime.calls)
 
     manager.set_desired(KIMI, False)
     manager._reconcile_disabled(KIMI)
@@ -739,6 +740,8 @@ def test_disable_preserves_busy_wrapper_after_drain_deadline(
     assert node["phase"] == "waiting"
     assert node["error"] == "disable drain timeout with 1 active requests"
     assert manager.snapshot()["models"][0]["phase"] == "draining"
+    assert "ph01" in runtime.chrome_ready
+    assert ("chrome-stop", "ph01", "") not in runtime.calls[calls_before_disable:]
 
     runtime.active[key] = 0
     manager._reconcile_disabled(KIMI)
@@ -757,6 +760,7 @@ def test_disable_does_not_treat_missing_activity_as_idle(
     manager._reconcile_enabled(KIMI)
     key = "kimi-k3.1-pro-ph01"
     monkeypatch.setattr(runtime, "active_requests", lambda spec, node: None)
+    calls_before_disable = len(runtime.calls)
 
     manager.set_desired(KIMI, False)
     manager._reconcile_disabled(KIMI)
@@ -765,6 +769,49 @@ def test_disable_does_not_treat_missing_activity_as_idle(
     assert key in runtime.wrappers
     assert node["phase"] == "waiting"
     assert node["error"] == "disable activity metrics unavailable; wrapper retained"
+    assert "ph01" in runtime.chrome_ready
+    assert ("chrome-stop", "ph01", "") not in runtime.calls[calls_before_disable:]
+
+
+@pytest.mark.parametrize("final_activity", [1, None])
+def test_disable_final_activity_check_preserves_wrapper_and_chrome(
+    tmp_path, monkeypatch, final_activity,
+) -> None:
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    node = manager.nodes["ph01"]
+    key = runtime.key(manager.models[KIMI], node)
+    original = runtime.active_requests
+    reads = 0
+
+    def arrive_after_unlocked_drain(spec, candidate):
+        nonlocal reads
+        result = original(spec, candidate)
+        if candidate == node:
+            reads += 1
+            if reads >= 2:
+                return final_activity
+        return result
+
+    monkeypatch.setattr(runtime, "active_requests", arrive_after_unlocked_drain)
+    calls_before_disable = len(runtime.calls)
+    manager.set_desired(KIMI, False)
+    manager._reconcile_disabled(KIMI)
+
+    state = manager.snapshot()["models"][0]
+    assert key in runtime.wrappers
+    assert state["nodes"][0]["phase"] == "waiting"
+    assert state["nodes"][0]["error"] == (
+        "disable request arrived or activity metrics unavailable; wrapper retained"
+    )
+    assert state["phase"] == "draining"
+    assert "ph01" in runtime.chrome_ready
+    assert ("wrapper-stop", KIMI, "ph01") not in runtime.calls
+    assert ("chrome-stop", "ph01", "") not in runtime.calls[calls_before_disable:]
 
 
 def test_router_payload_is_versioned_and_authoritative(tmp_path) -> None:

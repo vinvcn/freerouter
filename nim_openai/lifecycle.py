@@ -1841,6 +1841,18 @@ class LifecycleManager:
             with lock:
                 if self._is_desired(public_id):
                     return
+                if self.runtime.active_requests(spec, node) != 0:
+                    # A direct wrapper request can arrive after the unlocked
+                    # drain observed zero. Missing metrics are also not idle.
+                    error = (
+                        "disable request arrived or activity metrics "
+                        "unavailable; wrapper retained"
+                    )
+                    self._set_node(
+                        public_id, node.id, phase="waiting", error=error,
+                        next_retry_ts=None,
+                    )
+                    continue
                 error: str | None = None
                 try:
                     self.runtime.stop_wrapper(spec, node)
@@ -1882,9 +1894,18 @@ class LifecycleManager:
                 )
         if self._is_desired(public_id):
             return
-        # Shared Chrome exists only while some model still wants this node.
+        # Shared Chrome is needed by another desired model or by this model's
+        # retained busy/unmeasurable wrapper. Only a safely disabled node can
+        # release it; a disabled model with draining work must also retain the
+        # global browser resources until every node has actually stopped.
         shared_error: str | None = None
+        retained_nodes = {
+            node.id for node in self.config.nodes
+            if self._node_state(public_id, node.id).get("phase") != "disabled"
+        }
         for node in self.config.nodes:
+            if node.id in retained_nodes:
+                continue
             with self._locks[node.id]:
                 if not self._models_for_node(node.id):
                     try:
@@ -1892,7 +1913,7 @@ class LifecycleManager:
                     except Exception as exc:
                         shared_error = f"stop node Chrome {node.id} failed: {exc}"
                         log.warning("%s", shared_error)
-        if not any(
+        if not retained_nodes and not any(
             self._models_for_node(node.id) for node in self.config.nodes
         ):
             try:
