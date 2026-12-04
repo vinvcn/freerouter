@@ -218,8 +218,13 @@ async def measure_stream(
     payload: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
+    skip_error_body: bool = False,
 ) -> dict[str, Any]:
-    """Run one streaming request and return its probe measurement."""
+    """Run one streaming request and return its probe measurement.
+
+    ``skip_error_body`` is local control state; it is deliberately not part of
+    the upstream JSON body.
+    """
     started = time.monotonic()
     result = empty_measurement()
     buffer = ""
@@ -231,10 +236,7 @@ async def measure_stream(
             "POST", url, json=payload, headers=headers, timeout=timeout,
         ) as response:
             result["http_status"] = response.status_code
-            if (
-                payload.get("_nim_skip_error_body")
-                and response.status_code in (401, 403, 429)
-            ):
+            if skip_error_body and response.status_code in (401, 403, 429):
                 return
             response_headers = getattr(response, "headers", None) or {}
             timing_header = response_headers.get(_TIMING_HEADER)

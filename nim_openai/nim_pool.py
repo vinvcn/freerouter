@@ -684,9 +684,9 @@ class NimKeyPool:
             payload["stream"] = True
             payload["max_tokens"] = max_tokens
             # Credential tests classify 401/403/429 without retaining upstream
-            # response bodies, which may contain sensitive request material.
-            if account_test and max_tokens == 1:
-                payload["_nim_skip_error_body"] = True
+            # response bodies. This is local control state, never a request
+            # field: NVIDIA rejects unknown JSON keys with HTTP 400.
+            skip_error_body = account_test and max_tokens == 1
             request_epoch = leaf.rate_limit_epoch
             request_success_generation = leaf.success_generation
             if generation != self.generation:
@@ -700,6 +700,7 @@ class NimKeyPool:
                 payload=payload,
                 headers={"authorization": f"Bearer {key}"},
                 timeout=timeout,
+                skip_error_body=skip_error_body,
             )
             if not account_test:
                 if result.get("http_status") == 429:
