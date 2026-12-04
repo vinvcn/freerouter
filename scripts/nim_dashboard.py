@@ -1870,10 +1870,17 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         accounts_state = (models_state.get(model) or {}).get("accounts") or {}
         leaves = []
         model_scopes = []
+        # Model-level health rollup: how many accounts are cooling, and is
+        # the whole pool exhausted (every account unavailable for auto-route)?
+        total_accounts = 0
+        cooling_accounts = 0
         for label, st in accounts_state.items():
             scope = f"nim|{model}|{label}"
             model_scopes.append(scope)
             nim_scopes.append(scope)
+            total_accounts += 1
+            if st.get("rate_limit_state", "available") != "available":
+                cooling_accounts += 1
             leaves.append({
                 "id": label,
                 "kind": "account",
@@ -1904,6 +1911,30 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 },
                 **payload([scope]),
             })
+        # next recovery = soonest probe across cooling accounts only;
+        # available accounts have no pending probe and must not skew it.
+        next_probe = min(
+            (
+                a.get("next_recovery_probe_in_s")
+                for a in accounts_state.values()
+                if a.get("rate_limit_state", "available") != "available"
+                and a.get("next_recovery_probe_in_s") is not None
+            ),
+            default=None,
+        )
+        probe = model_probe(model)
+        # A model is only "all available" when no account is cooling AND the
+        # latest model probe is not reporting an upstream/auth failure.
+        probe_status = probe.get("status") or "unknown"
+        health = {
+            "total_accounts": total_accounts,
+            "cooling_accounts": cooling_accounts,
+            "pool_exhausted": total_accounts > 0
+            and cooling_accounts == total_accounts,
+            "next_recovery_in_s": next_probe,
+            "probe_status": probe_status,
+            "probe_error": probe.get("error"),
+        }
         nim_models.append({
             "id": model,
             "label": nim_labels.get(
@@ -1912,6 +1943,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "scope": f"nim|{model}",
             "probe": model_probe(model),
             "probe_metrics": model_probe_metrics(model),
+            "health": health,
             **payload(model_scopes),
             "leaves": leaves,
         })
@@ -2317,6 +2349,14 @@ PAGE = """
   .provider-actions { display: flex; gap: 8px; justify-content: flex-end; }
   .provider.is-collapsed .provider-body { display: none; }
   .provider-body { margin-top: 12px; }
+  .model-health { padding: 0 18px 4px; }
+  .model-health-banner { display: flex; align-items: center; gap: 6px;
+    font-size: 12px; padding: 4px 10px; border-radius: 4px; margin-top: 4px; }
+  .model-health-banner.healthy { color: #3fb950; background: rgba(63,185,80,.06); }
+  .model-health-banner.cooling { color: #d29922; background: rgba(210,153,34,.08); }
+  .model-health-banner.pool-exhausted { color: #f85149; background: rgba(248,81,73,.1);
+    border: 1px solid rgba(248,81,73,.3); }
+  .model-health-banner .dot { flex-shrink: 0; }
   .model-lifecycle { padding: 0 18px 10px; }
   .model-lifecycle-row { display: grid; grid-template-columns: minmax(260px, 1.5fr)
                          minmax(280px, 2fr) auto; gap: 10px 16px; align-items: center;
@@ -3156,6 +3196,31 @@ function providerHTML(p) {
     <div class="provider-body">${p.models.map(modelHTML).join("")}</div>
   </article>`;
 }
+function modelHealthHTML(m) {
+  const h = m.health;
+  if (!h || !h.total_accounts) return "";
+  if (h.pool_exhausted) {
+    const next = h.next_recovery_in_s != null ? ` · 距下次恢复探测 ${formatCoverage(h.next_recovery_in_s)}` : "";
+    return `<div class="model-health-banner pool-exhausted">
+      <span class="dot down"></span><strong>全账号冷却</strong> · ${h.cooling_accounts}/${h.total_accounts} 个账号限流中，自动路由已暂停${next}
+    </div>`;
+  }
+  if (h.cooling_accounts > 0) {
+    return `<div class="model-health-banner cooling">
+      <span class="dot warn"></span>${h.cooling_accounts}/${h.total_accounts} 个账号限流中 · 其余账号正常
+    </div>`;
+  }
+  // No account cooling, but the model probe may still report an upstream or
+  // auth failure — do not equate "not rate limited" with "healthy".
+  if (h.probe_status === "unhealthy") {
+    return `<div class="model-health-banner cooling">
+      <span class="dot warn"></span>${h.total_accounts} 个账号未限流 · 探测异常${h.probe_error ? `：${esc(h.probe_error)}` : ""}
+    </div>`;
+  }
+  return `<div class="model-health-banner healthy">
+    <span class="dot ok"></span>${h.total_accounts} 个账号全部可用
+  </div>`;
+}
 function modelHTML(m) {
   const isNode = m.leaves.length && m.leaves[0].kind === "node";
   const accountWord = m.account_kind === "credential" ? "凭据" : "账号";
@@ -3172,6 +3237,7 @@ function modelHTML(m) {
                 data-accounts-toggle="${m.scope}">${accountsCollapsed ? "展开列表 ▸" : "收起列表 ▾"}</button>` : ""}
       </div>
     </div>
+    <div class="model-health" data-model-health="${m.scope}">${modelHealthHTML(m)}</div>
     <div class="model-lifecycle" data-model-lifecycle="${m.scope}"></div>
     ${isNode ? `<div data-nebula-alert="${esc(m.scope)}">${nebulaAlertHTML(m)}</div>` : ""}
     ${hasLeaves ? `<div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
@@ -3826,6 +3892,14 @@ function update(data) {
       }
       const nebulaAlert = document.querySelector(`[data-nebula-alert="${m.scope}"]`);
       if (nebulaAlert) nebulaAlert.innerHTML = nebulaAlertHTML(m);
+      const healthSlot = document.querySelector(`[data-model-health="${m.scope}"]`);
+      if (healthSlot) {
+        const html = modelHealthHTML(m);
+        if (healthSlot.dataset.sig !== html) {
+          healthSlot.innerHTML = html;
+          healthSlot.dataset.sig = html;
+        }
+      }
       fillAccountsTable(m);
     }
   }
