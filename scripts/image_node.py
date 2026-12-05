@@ -18,6 +18,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.egress_core import mihomo_binary  # noqa: E402
+
 RUNTIME = ROOT / ".tmp"
 STATE = RUNTIME / "image-node.json"
 SOURCE = (
@@ -266,7 +270,7 @@ def start() -> None:
         proxy = spawn(
             f"mihomo-{worker['id']}",
             [
-                "verge-mihomo",
+                str(mihomo_binary()),
                 "-d",
                 str(RUNTIME / f"egress/{worker['id']}"),
                 "-f",
