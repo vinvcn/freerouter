@@ -18,6 +18,10 @@ import image_node
 from image_node import configure_egress, ports_for_base, wait_port
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.egress_core import mihomo_binary  # noqa: E402
+
 UNIT_NAMES = (
     "nim-image-xvfb.service",
     "nim-image-mihomo@1.service",
@@ -36,6 +40,7 @@ def render_units(
     ports, workers = ports_for_base(base)
     if not display.startswith(":") or not display[1:].isdigit():
         raise RuntimeError("NIM_IMAGE_DISPLAY must be a numeric display, such as :13")
+    core = mihomo_binary()
     auth = runtime / "xvfb/Xauthority"
     common = (
         "Type=simple\n"
@@ -89,7 +94,7 @@ Before=nim-image-chrome@{index}.service
 
 [Service]
 {common}ExecStartPre={python} {root}/scripts/image_systemd.py check-private-file {egress}/mihomo.yaml
-ExecStart=/usr/bin/verge-mihomo -d {egress} -f {egress}/mihomo.yaml
+ExecStart={core} -d {egress} -f {egress}/mihomo.yaml
 ExecStartPost={python} {root}/scripts/image_systemd.py wait-port --port {worker['proxy']}
 ExecStartPost=/usr/bin/systemctl --user start --no-block nim-image-chrome@{index}.service
 """

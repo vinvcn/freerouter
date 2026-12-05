@@ -30,6 +30,16 @@ There are eight units, not eight independent production entry points:
 | `nim-image-worker@{1,2}.service` | Single-task browser API | `PartOf` frontend; `BindsTo` same-index Chrome |
 | `nim-image-frontend.service` | Bounded queue and two-worker dispatch | `Wants` both workers; `After` both |
 
+### Egress core name
+
+The egress cores run as `~/.local/bin/nim-mihomo`, a symlink to
+`/usr/bin/verge-mihomo`, rather than directly as `verge-mihomo`. Clash Verge
+Rev 2.5.10+ refuses to start its own core while any process named
+`verge-mihomo` is running, so the alias keeps the Images egress cores distinct
+without copying the binary. `scripts/egress_core.py` creates the symlink on
+demand and honors `NIM_MIHOMO_BIN` for non-standard installs. Upgrading Clash
+Verge keeps the alias valid because it points at the package-owned binary.
+
 Intended behavior, **to be proved by rehearsal rather than inferred from unit
 text**:
 

@@ -36,6 +36,7 @@ from nim_openai.config import Config  # noqa: E402
 from nim_openai.tokens import TokenBroker  # noqa: E402
 from nim_openai.upstream import UpstreamClient  # noqa: E402
 from scripts.ttft_lab_bench import mint, payload_for, production_state, send  # noqa: E402
+from scripts.egress_core import mihomo_binary  # noqa: E402
 
 LAB = Path.home() / ".local/share/nim-openai-lab/ttft-lab/egress"
 SOURCE = Path.home() / (
@@ -350,7 +351,7 @@ class LabRuntime:
                 ["Xvfb", DISPLAY, "-screen", "0", "1440x900x24", "-nolisten", "tcp", "-ac"],
             )
             time.sleep(1)
-        self.spawn("mihomo", ["/usr/bin/verge-mihomo", "-d", str(self.lab), "-f", str(self.lab / "mihomo.yaml")])
+        self.spawn("mihomo", [str(mihomo_binary()), "-d", str(self.lab), "-f", str(self.lab / "mihomo.yaml")])
         deadline = time.monotonic() + 15
         while True:
             try:

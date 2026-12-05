@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from nim_openai.image_models import IMAGE_MODELS
+from scripts import egress_core
 from scripts.image_systemd import prepare_chrome, require_private_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +159,9 @@ def rendered_stack(tmp_path):
         "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n",
         encoding="utf-8",
     )
+    core = tmp_path / "nim-mihomo"
+    core.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    core.chmod(0o755)
     subprocess.run(
         ["bash", "scripts/image-systemd.sh", "--render-only"],
         cwd=ROOT,
@@ -168,17 +172,39 @@ def rendered_stack(tmp_path):
             "NIM_IMAGE_PYTHON": sys.executable,
             "NIM_IMAGE_PORT_BASE": "21240",
             "NIM_IMAGE_EGRESS_SOURCE": str(source),
+            "NIM_MIHOMO_BIN": str(core),
         },
         check=True,
         capture_output=True,
         text=True,
     )
     contents = {path.name: path.read_text() for path in unit_dir.glob("*.service")}
-    return unit_dir, runtime, contents
+    return unit_dir, runtime, contents, core
+
+
+def test_mihomo_binary_honors_env_override(monkeypatch, tmp_path):
+    configured = tmp_path / "custom-mihomo"
+    configured.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setenv("NIM_MIHOMO_BIN", str(configured))
+    assert egress_core.mihomo_binary() == configured
+
+
+def test_mihomo_binary_creates_alias_for_clash_verge(monkeypatch, tmp_path):
+    verge = tmp_path / "verge-mihomo"
+    verge.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    verge.chmod(0o755)
+    alias = tmp_path / "bin" / "nim-mihomo"
+    monkeypatch.delenv("NIM_MIHOMO_BIN", raising=False)
+    monkeypatch.setattr(egress_core, "VERGE_MIHOMO", verge)
+    monkeypatch.setattr(egress_core, "DEFAULT_ALIAS", alias)
+
+    assert egress_core.mihomo_binary() == alias
+    assert alias.is_symlink()
+    assert alias.resolve() == verge.resolve()
 
 
 def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
-    unit_dir, runtime, contents = rendered_stack
+    unit_dir, runtime, contents, core = rendered_stack
     assert set(contents) == {
         "nim-image-xvfb.service",
         "nim-image-mihomo@1.service",
@@ -241,6 +267,8 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
         assert f"--state-dir {runtime}/state/worker-{index}" in worker
         proxy = contents[f"nim-image-mihomo@{index}.service"]
         assert "check-private-file" in proxy
+        assert f"ExecStart={core} -d" in proxy
+        assert "/usr/bin/verge-mihomo" not in proxy
         assert f"wait-port --port {21240 + (index - 1) * 4 + 2}" in proxy
         assert "SuccessExitStatus=" not in proxy
         assert f"start --no-block nim-image-chrome@{index}.service" in proxy
@@ -255,7 +283,7 @@ def test_systemd_render_only_is_isolated_and_complete(rendered_stack):
 
 
 def test_render_refuses_real_user_unit_directory(rendered_stack):
-    _, runtime, _ = rendered_stack
+    _, runtime, _, _ = rendered_stack
     real_unit_dir = Path.home() / ".config/systemd/user/nim-image-render-test"
     result = subprocess.run(
         [
@@ -284,7 +312,7 @@ def test_shared_production_xvfb_prestart_is_unchanged():
 
 
 def test_render_refuses_symlink_unit_output_and_runtime(rendered_stack, tmp_path):
-    _, runtime, _ = rendered_stack
+    _, runtime, _, _ = rendered_stack
     source = tmp_path / "subscription.yaml"
     source.write_text(
         "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n"
