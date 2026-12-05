@@ -283,6 +283,30 @@ def make_two_node_router(tmp_path, monkeypatch, responses):
     return backend, client, fake
 
 
+def test_routing_metrics_initializes_observational_dispatch_counters(
+    tmp_path,
+) -> None:
+    make_instance(tmp_path, "kimi-k3.1-pro-ph01", 8000)
+    router = RouterBackend(Config(
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "no-keys.env"),
+    ))
+    routing = router.routing_metrics()
+    assert routing["playground_wrapper_dispatches_total"] == 0
+    assert routing["playground_wrapper_dispatches_by_kind"] == {
+        "automatic": 0, "pinned": 0,
+    }
+    assert routing["playground_capacity_failovers_total"] == 0
+    assert routing["monitor_probe_dispatches_total"] == 0
+    # These observational counters do not replace the existing route metrics.
+    assert routing["routes_total"] == 0
+    assert routing["sticky_routes"] == 0
+    assert routing["overflow_routes"] == 0
+    assert routing["queued_now"] == 0
+    assert routing["queue_waits_total"] == 0
+    assert routing["queue_timeouts_total"] == 0
+
+
 def make_router_app(
     tmp_path, monkeypatch, responses: dict[str, Any], api_keys: str = ""
 ) -> tuple[RouterBackend, httpx.AsyncClient, FakeClient]:
@@ -404,8 +428,17 @@ async def test_capacity_error_fails_over_to_another_node(
     assert len(fake.stream_calls) == 2
     # The second call went to the other wrapper, never the failed one again.
     assert fake.stream_calls[0][0] == KIMI
-    inflight = backend.routing_metrics()["inflight"]
-    assert all(value == 0 for value in inflight.values())
+    metrics = backend.routing_metrics()
+    assert all(value == 0 for value in metrics["inflight"].values())
+    assert metrics["playground_wrapper_dispatches_total"] == 2
+    assert metrics["playground_wrapper_dispatches_by_kind"] == {
+        "automatic": 2, "pinned": 0,
+    }
+    assert metrics["playground_capacity_failovers_total"] == 1
+    exposed = (await client.get("/metrics")).json()["routing"]
+    assert exposed["playground_wrapper_dispatches_total"] == 2
+    assert exposed["playground_capacity_failovers_total"] == 1
+    assert exposed["routes_total"] == metrics["routes_total"]
     await client.aclose()
     await backend.close()
 
@@ -424,9 +457,11 @@ async def test_capacity_failover_is_bounded_to_one_retry(
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "upstream_capacity"
     assert len(fake.stream_calls) == 2
-    assert all(
-        value == 0 for value in backend.routing_metrics()["inflight"].values()
-    )
+    metrics = backend.routing_metrics()
+    assert all(value == 0 for value in metrics["inflight"].values())
+    assert metrics["playground_wrapper_dispatches_total"] == 2
+    assert metrics["playground_wrapper_dispatches_by_kind"]["automatic"] == 2
+    assert metrics["playground_capacity_failovers_total"] == 1
     await client.aclose()
     await backend.close()
 
@@ -447,6 +482,12 @@ async def test_pinned_node_never_fails_over_on_capacity(
     r = await client.post("/v1/chat/completions", json=body)
     assert r.status_code == 503
     assert len(fake.stream_calls) == 1
+    metrics = backend.routing_metrics()
+    assert metrics["playground_wrapper_dispatches_total"] == 1
+    assert metrics["playground_wrapper_dispatches_by_kind"] == {
+        "automatic": 0, "pinned": 1,
+    }
+    assert metrics["playground_capacity_failovers_total"] == 0
     await client.aclose()
     await backend.close()
 
@@ -488,6 +529,10 @@ async def test_non_capacity_error_does_not_fail_over(
     r = await client.post("/v1/chat/completions", json=body)
     assert r.status_code == 400
     assert len(fake.stream_calls) == 1
+    metrics = backend.routing_metrics()
+    assert metrics["playground_wrapper_dispatches_total"] == 1
+    assert metrics["playground_wrapper_dispatches_by_kind"]["automatic"] == 1
+    assert metrics["playground_capacity_failovers_total"] == 0
     await client.aclose()
     await backend.close()
 
@@ -510,6 +555,9 @@ async def test_capacity_retry_does_not_wait_in_the_admission_queue(
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "upstream_capacity"
     assert backend._queued_now == 0
+    metrics = backend.routing_metrics()
+    assert metrics["playground_wrapper_dispatches_total"] == 1
+    assert metrics["playground_capacity_failovers_total"] == 0
     await client.aclose()
     await backend.close()
 
@@ -2604,6 +2652,11 @@ async def test_probes_use_unified_models_without_business_counters(
     routing = backend.routing_metrics()
     assert routing["routes_total"] == 0
     assert routing["sticky_routes"] == 0
+    assert routing["playground_wrapper_dispatches_total"] == 0
+    assert routing["playground_wrapper_dispatches_by_kind"] == {
+        "automatic": 0, "pinned": 0,
+    }
+    assert routing["playground_capacity_failovers_total"] == 0
     assert sum(routing["inflight"].values()) == 0
     models_state = backend.nim_pool.snapshot()["models_state"]
     assert set(models_state) == set(nim_pool.NIM_MODELS)
@@ -2616,6 +2669,28 @@ async def test_probes_use_unified_models_without_business_counters(
             for account in nim_state["accounts"].values()
         )
     assert sum(backend.nim_pool._probe_inflight.values()) == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_playground_monitor_probe_counts_only_monitor_dispatch(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, fake = make_router_app(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(200, OK_SSE),
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    await backend._probe_model("playground", KIMI)
+    routing = backend.routing_metrics()
+    assert len(fake.stream_calls) == 1
+    assert routing["monitor_probe_dispatches_total"] == 1
+    assert routing["playground_wrapper_dispatches_total"] == 0
+    assert routing["playground_wrapper_dispatches_by_kind"] == {
+        "automatic": 0, "pinned": 0,
+    }
+    assert routing["playground_capacity_failovers_total"] == 0
+    assert routing["routes_total"] == 0
     await client.aclose()
     await backend.close()
 
@@ -3510,6 +3585,61 @@ async def test_playground_non_stream_timeout_returns_504(
     assert "upstream read timeout after 300s" in r.text
     assert "wrapper-secret" not in r.text
     assert backend._inflight["kimi-k3.1-pro-ph01"] == 0
+    assert backend.routing_metrics()["playground_wrapper_dispatches_total"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_playground_stream_sync_create_failure_is_not_dispatched(
+    tmp_path, monkeypatch,
+) -> None:
+    class FailingClient(FakeClient):
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("synthetic create failure")
+
+    responses = {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    }
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, responses)
+    monkeypatch.setattr(
+        RouterBackend, "_get_client", lambda self: FailingClient(responses),
+    )
+    response = await client.post("/v1/chat/completions", json={
+        "model": KIMI,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 504
+    routing = backend.routing_metrics()
+    assert routing["playground_wrapper_dispatches_total"] == 0
+    assert routing["playground_capacity_failovers_total"] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_playground_dispatch_count_survives_stream_enter_timeout(
+    tmp_path, monkeypatch,
+) -> None:
+    class TimeoutStream(FakeStreamResponse):
+        async def __aenter__(self):
+            raise httpx.ReadTimeout("")
+
+    backend, client, _ = make_router_app(tmp_path, monkeypatch, {
+        URL: TimeoutStream(),
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    response = await client.post("/v1/chat/completions", json={
+        "model": KIMI,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+    assert response.status_code == 504
+    routing = backend.routing_metrics()
+    assert routing["playground_wrapper_dispatches_total"] == 1
+    assert routing["playground_wrapper_dispatches_by_kind"]["automatic"] == 1
+    assert routing["playground_capacity_failovers_total"] == 0
     await client.aclose()
     await backend.close()
 

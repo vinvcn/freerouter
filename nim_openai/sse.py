@@ -186,10 +186,20 @@ async def iter_sse_data(response: Any) -> AsyncIterator[str]:
         yield "\n".join(data_lines)
 
 
-async def iter_sse_json(response: Any) -> AsyncIterator[dict[str, Any]]:
-    """Yield JSON objects from an SSE response, stopping at ``[DONE]``."""
+async def iter_sse_json(
+    response: Any,
+    *,
+    on_done: Any = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield JSON objects from an SSE response, stopping at ``[DONE]``.
+
+    ``on_done`` is an optional observation hook for terminal accounting. It
+    does not alter parsing or make an EOF without ``[DONE]`` an exception.
+    """
     async for data in iter_sse_data(response):
         if data.strip() == "[DONE]":
+            if on_done is not None:
+                on_done()
             return
         try:
             obj = json.loads(data)

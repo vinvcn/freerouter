@@ -141,6 +141,24 @@ def _restore_stream_model(chunk: bytes, model: str) -> bytes:
     return b"".join(lines)
 
 
+class _MonitorProbeClient:
+    """Count wrapper probe streams without changing their HTTP behavior."""
+
+    def __init__(self, client: Any, on_dispatch: Any) -> None:
+        self._client = client
+        self._on_dispatch = on_dispatch
+
+    def stream(self, *args: Any, **kwargs: Any) -> Any:
+        cm = self._client.stream(*args, **kwargs)
+        # A Router-to-wrapper monitor operation, not a raw NVIDIA attempt.
+        # As for business dispatches, creation must succeed; entering may fail.
+        self._on_dispatch()
+        return cm
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 class RouterBackend:
     """Forward each request within its explicit model's instance group."""
 
@@ -175,6 +193,15 @@ class RouterBackend:
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
+        # Router-to-wrapper HTTP operations, not raw NVIDIA attempts. Count
+        # these only after client.stream() returns its context manager.
+        self._playground_wrapper_dispatches_total = 0
+        self._playground_wrapper_dispatches_by_kind = {
+            "automatic": 0,
+            "pinned": 0,
+        }
+        self._playground_capacity_failovers_total = 0
+        self._monitor_probe_dispatches_total = 0
         self._prompt_tokens_total = 0
         self._completion_tokens_total = 0
         self._cached_tokens_total = 0
@@ -1052,6 +1079,9 @@ class RouterBackend:
                             "capacity retry route model=%s instance=%s",
                             model, chosen,
                         )
+                        # Only a successfully selected different node is a
+                        # failover; a decision with no spare node is not one.
+                        self._playground_capacity_failovers_total += 1
                         return chosen, self.instances[chosen]
                     if queue and (queued_at is None or queue[0] is not waiter):
                         # Only the head may reserve capacity. A later waiter
@@ -1264,8 +1294,13 @@ class RouterBackend:
                         body, monitor_probe=True
                     )
                     target = f"@{inst['node_id'] or selected_name}"
+                    # Count actual probe streams separately from business
+                    # traffic; neither is a raw NVIDIA attempt count.
+                    probe_client = _MonitorProbeClient(
+                        self._get_client(), self._note_monitor_probe_dispatch
+                    )
                     result = await measure_stream(
-                        self._get_client(),
+                        probe_client,
                         url=inst["url"] + "/v1/chat/completions",
                         payload=body,
                         headers=probe_headers(
@@ -1499,6 +1534,17 @@ class RouterBackend:
             "routes_total": self._routes_total,
             "sticky_routes": self._sticky_routes,
             "overflow_routes": self._overflow_routes,
+            # Router-to-wrapper dispatch counts, not raw NVIDIA attempts.
+            "playground_wrapper_dispatches_total": (
+                self._playground_wrapper_dispatches_total
+            ),
+            "playground_wrapper_dispatches_by_kind": dict(
+                self._playground_wrapper_dispatches_by_kind
+            ),
+            "playground_capacity_failovers_total": (
+                self._playground_capacity_failovers_total
+            ),
+            "monitor_probe_dispatches_total": self._monitor_probe_dispatches_total,
             "queued_now": self._queued_now,
             "queue_waits_total": self._queue_waits_total,
             "queue_wait_samples_total": self._queue_wait_samples_total,
@@ -1678,6 +1724,13 @@ class RouterBackend:
             if payload.get("stream"):
                 try:
                     cm = client.stream("POST", url, json=payload)
+                    # This Router-to-wrapper HTTP operation is not a raw
+                    # NVIDIA attempt. A synchronous client.stream() failure
+                    # has no context manager and is not counted; a subsequent
+                    # transport timeout or error in __aenter__ still counts.
+                    self._playground_wrapper_dispatches_total += 1
+                    kind = "pinned" if "@" in model else "automatic"
+                    self._playground_wrapper_dispatches_by_kind[kind] += 1
                     upstream = await cm.__aenter__()
                 except BaseException as exc:
                     if isinstance(exc, httpx.TimeoutException):
@@ -1785,6 +1838,9 @@ class RouterBackend:
 
                 return StreamingResponse(stream(), media_type="text/event-stream")
             raise AssertionError("non-streaming requests use the aggregation path")
+
+    def _note_monitor_probe_dispatch(self) -> None:
+        self._monitor_probe_dispatches_total += 1
 
     def _release_probe(self, name: str) -> None:
         self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)

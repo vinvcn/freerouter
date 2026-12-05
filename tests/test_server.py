@@ -86,7 +86,7 @@ class FakeBackend:
         self.handle = FakeHandle()
         return self.handle
 
-    async def complete(self, req):
+    async def complete(self, req, **kwargs):
         return {
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -283,6 +283,62 @@ async def test_metrics_omits_queue_for_backends_without_it() -> None:
     async with client:
         body = (await client.get("/metrics")).json()
     assert "queue" not in body
+    assert "attempts" not in body
+
+
+class AttemptBackend(FakeBackend):
+    class Ledger:
+        def snapshot(self):
+            return {"mode": "observe_only", "raw_attempts_total": 3}
+
+    attempts = Ledger()
+
+
+@pytest.mark.asyncio
+async def test_metrics_exposes_attempt_ledger_additively() -> None:
+    client, _ = make_client(backend=AttemptBackend())
+    async with client:
+        body = (await client.get("/metrics")).json()
+    assert body["attempts"] == {
+        "mode": "observe_only", "raw_attempts_total": 3,
+    }
+    assert body["requests_total"] == 0
+    assert body["probe_timings"] == []
+
+
+@pytest.mark.asyncio
+async def test_non_stream_probe_is_classified_in_real_attempt_ledger() -> None:
+    from nim_openai.backend import PlaygroundBackend
+    from tests.test_backend import FakeBroker, FakeUpstream
+
+    backend = PlaygroundBackend(
+        Config(nim_monitor_probe_key="probe-secret"),
+        broker=FakeBroker(),
+        upstream=FakeUpstream([None]),
+    )
+    app = create_app(backend.cfg, backend=backend)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    )
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "probe"}],
+            },
+            headers=probe_headers(
+                "probe-secret", "ledger-probe", timeout=30,
+            ),
+        )
+        metrics = (await client.get("/metrics")).json()
+    assert response.status_code == 200
+    assert metrics["attempts"]["raw_attempts_by_source"] == {
+        "monitor_probe": 1,
+    }
+    assert metrics["attempts"]["wrapper_requests_completed_total"] == 1
+    assert metrics["requests_total"] == 0
+    assert metrics["completion_tokens_total"] == 0
 
 
 @pytest.mark.asyncio

@@ -16,9 +16,10 @@ from .adapter import (
     normalize_chunk,
     wants_usage,
 )
+from .attempts import AttemptLedger
 from .cdp import CDPClient, CDPTransport
 from .config import Config
-from .errors import UpstreamHTTPError
+from .errors import UpstreamHTTPError, UpstreamTimeout
 from .harness_cdp import HarnessCDPClient
 from .idle import IdleFreezer
 from .sse import iter_sse_json
@@ -42,6 +43,7 @@ class StreamHandle:
         model: str,
         release: Callable[[], None] | None = None,
         timings: dict[str, float] | None = None,
+        on_finish: Callable[[str, str | None], None] | None = None,
     ) -> None:
         self._cm = context_manager
         self._response = response
@@ -49,15 +51,36 @@ class StreamHandle:
         self._expose_reasoning = expose_reasoning
         self._model = model
         self._release = release
+        self._on_finish = on_finish
         self._closed = False
+        self._finished = False
+        self._consumed = False
+        self._saw_done = False
         self.usage: dict[str, Any] | None = None
         self.meta: dict[str, Any] = {}
         self.timings: dict[str, float] = dict(timings or {})
         self._on_close: Callable[[], Any] | None = None
 
+    def _finish(self, outcome: str, error: BaseException | None = None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self._on_finish is not None:
+            self._on_finish(
+                outcome,
+                type(error).__name__ if error is not None else None,
+            )
+            self._on_finish = None
+
     async def chunks(self) -> AsyncIterator[dict[str, Any]]:
+        self._consumed = True
+        completed = False
+
+        def mark_done() -> None:
+            self._saw_done = True
+
         try:
-            async for chunk in iter_sse_json(self._response):
+            async for chunk in iter_sse_json(self._response, on_done=mark_done):
                 for key in ("id", "created", "model"):
                     if chunk.get(key) is not None:
                         self.meta[key] = chunk[key]
@@ -79,7 +102,21 @@ class StreamHandle:
                 meta = dict(self.meta)
                 meta["model"] = self._model
                 yield make_usage_chunk(meta, self.usage)
+            completed = True
+            # Keep serving legacy streams that omit [DONE], but never count
+            # their early EOF as completed goodput in the observation ledger.
+            self._finish("completed" if self._saw_done else "failed")
+        except (asyncio.CancelledError, GeneratorExit) as exc:
+            self._finish("cancelled", exc)
+            raise
+        except BaseException as exc:
+            self._finish("failed", exc)
+            raise
         finally:
+            if not completed and not self._finished:
+                # Closing an unconsumed response or a client disconnect does
+                # not turn accepted HTTP headers into a completed request.
+                self._finish("cancelled")
             await self.close()
             if self._on_close is not None:
                 await self._on_close()
@@ -89,6 +126,17 @@ class StreamHandle:
         if self._closed:
             return
         self._closed = True
+        if not self._finished:
+            if not self._consumed:
+                self._finish("cancelled")
+            elif self._saw_done:
+                # [DONE] was observed even if a racing close prevented the
+                # iterator from resuming after the upstream parser returned.
+                self._finish("completed")
+            else:
+                # The consumer may never resume after resource cleanup. Do
+                # not leave an active request waiting forever for its finally.
+                self._finish("cancelled")
         try:
             await self._cm.__aexit__(None, None, None)
         finally:
@@ -106,7 +154,9 @@ class Backend(Protocol):
     async def open_stream(
         self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
     ) -> StreamHandle: ...
-    async def complete(self, req: ChatRequest) -> dict[str, Any]: ...
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
 
@@ -121,6 +171,7 @@ class PlaygroundBackend:
         self.cfg = cfg
         self.broker = broker
         self.upstream = upstream
+        self.attempts = AttemptLedger()
         self._limit = max(1, cfg.max_concurrency)
         self._semaphore = asyncio.Semaphore(self._limit)
         # Explicit slot accounting for /health and /metrics. Reading
@@ -229,83 +280,191 @@ class PlaygroundBackend:
     ) -> StreamHandle:
         stage_timings = timings if timings is not None else {}
         stage_timings.clear()
+        source = "monitor_probe" if timings is not None else "business"
+        ledger_request_id = self.attempts.begin_request(source=source)
         started = time.perf_counter()
-        if self._freezer is not None:
-            await self._freezer.wake()
-        woke = time.perf_counter()
-        stage_timings["wake_ms"] = round((woke - started) * 1000, 1)
-        payload = build_upstream_payload(req, self.cfg)
-        include_usage = wants_usage(req)
-
-        await self._acquire_slot()
-        acquired_slot = time.perf_counter()
-        stage_timings["queue_ms"] = round(
-            (acquired_slot - woke) * 1000, 1
-        )
-        token_ready = acquired_slot
-        handle: StreamHandle | None = None
         try:
             if self._freezer is not None:
-                await self._freezer.begin_request()
-            last_error: Exception | None = None
-            for attempt in range(4):
-                lease = await self.broker.acquire()
-                token_ready = time.perf_counter()
-                stage_timings["captcha_ms"] = round(
-                    (token_ready - acquired_slot) * 1000, 1
-                )
-                stage_timings["upstream_wait_started_ts"] = time.time()
-                try:
-                    cm = self.upstream.open_stream(payload, token=lease.value)
-                    response = await cm.__aenter__()
-                except UpstreamHTTPError as exc:
-                    last_error = exc
-                    if exc.is_token_error() and attempt == 0:
-                        log.warning("captcha token rejected; minting another")
-                        continue
-                    if not exc.is_capacity_error() or attempt == 2:
-                        raise
-                    delay = random.uniform(0, (2.0, 6.0, 15.0)[attempt])
-                    log.warning(
-                        "upstream capacity error (HTTP %d); retry %d in %.1fs",
-                        exc.upstream_status,
-                        attempt + 1,
-                        delay,
-                    )
-                    await asyncio.sleep(delay)
-                else:
-                    headers_received = time.perf_counter()
-                    stage_timings["upstream_headers_ms"] = round(
-                        (headers_received - token_ready) * 1000, 1
-                    )
-                    stage_timings.pop("upstream_wait_started_ts", None)
-                    handle = StreamHandle(
-                        cm,
-                        response,
-                        include_usage=include_usage,
-                        expose_reasoning=self.cfg.expose_reasoning,
-                        model=req.model,
-                        release=self._release_slot,
-                        timings={
-                            key: value for key, value in stage_timings.items()
-                            if isinstance(value, (int, float))
-                        },
-                    )
-                    if self._freezer is not None:
-                        handle._on_close = self._freezer.done
-                    return handle
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError("unreachable")
-        except BaseException:
-            self._release_slot()
-            raise
-        finally:
-            if self._freezer is not None and handle is None:
-                await self._freezer.done()
+                await self._freezer.wake()
+            woke = time.perf_counter()
+            stage_timings["wake_ms"] = round((woke - started) * 1000, 1)
+            payload = build_upstream_payload(req, self.cfg)
+            include_usage = wants_usage(req)
 
-    async def complete(self, req: ChatRequest) -> dict[str, Any]:
-        handle = await self.open_stream(req)
+            await self._acquire_slot()
+            acquired_slot = time.perf_counter()
+            stage_timings["queue_ms"] = round(
+                (acquired_slot - woke) * 1000, 1
+            )
+            token_ready = acquired_slot
+            handle: StreamHandle | None = None
+            try:
+                if self._freezer is not None:
+                    await self._freezer.begin_request()
+                last_error: Exception | None = None
+                for attempt in range(4):
+                    self.attempts.record_mint(ledger_request_id)
+                    try:
+                        lease = await self.broker.acquire()
+                    except asyncio.CancelledError:
+                        self.attempts.record_mint_result(
+                            ledger_request_id, outcome="cancelled",
+                        )
+                        raise
+                    except BaseException:
+                        self.attempts.record_mint_result(
+                            ledger_request_id, outcome="failed",
+                        )
+                        raise
+                    self.attempts.record_mint_result(
+                        ledger_request_id, outcome="succeeded",
+                    )
+                    token_ready = time.perf_counter()
+                    stage_timings["captcha_ms"] = round(
+                        (token_ready - acquired_slot) * 1000, 1
+                    )
+                    stage_timings["upstream_wait_started_ts"] = time.time()
+                    attempt_started = time.perf_counter()
+                    try:
+                        cm = self.upstream.open_stream(
+                            payload, token=lease.value,
+                        )
+                        response = await cm.__aenter__()
+                    except UpstreamHTTPError as exc:
+                        self.attempts.record_attempt(
+                            ledger_request_id,
+                            attempt_seq=attempt + 1,
+                            source=source,
+                            upstream_ms=(
+                                time.perf_counter() - attempt_started
+                            ) * 1000,
+                            upstream_status=exc.upstream_status,
+                            outcome="http_error",
+                            failure_category=(
+                                "capacity" if exc.is_capacity_error()
+                                else "captcha" if exc.is_token_error()
+                                else "upstream_http"
+                            ),
+                            error_type=type(exc).__name__,
+                        )
+                        last_error = exc
+                        if exc.is_token_error() and attempt == 0:
+                            log.warning(
+                                "captcha token rejected; minting another",
+                            )
+                            continue
+                        if not exc.is_capacity_error() or attempt == 2:
+                            raise
+                        delay = random.uniform(
+                            0, (2.0, 6.0, 15.0)[attempt],
+                        )
+                        log.warning(
+                            "upstream capacity error (HTTP %d); "
+                            "retry %d in %.1fs",
+                            exc.upstream_status,
+                            attempt + 1,
+                            delay,
+                        )
+                        self.attempts.record_backoff()
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError as exc:
+                        self.attempts.record_attempt(
+                            ledger_request_id,
+                            attempt_seq=attempt + 1,
+                            source=source,
+                            upstream_ms=(
+                                time.perf_counter() - attempt_started
+                            ) * 1000,
+                            outcome="cancelled",
+                            failure_category="cancelled",
+                            error_type=type(exc).__name__,
+                        )
+                        raise
+                    except BaseException as exc:
+                        self.attempts.record_attempt(
+                            ledger_request_id,
+                            attempt_seq=attempt + 1,
+                            source=source,
+                            upstream_ms=(
+                                time.perf_counter() - attempt_started
+                            ) * 1000,
+                            outcome="transport",
+                            failure_category=(
+                                "timeout"
+                                if isinstance(exc, UpstreamTimeout)
+                                else "transport"
+                            ),
+                            error_type=type(exc).__name__,
+                        )
+                        raise
+                    else:
+                        self.attempts.record_attempt(
+                            ledger_request_id,
+                            attempt_seq=attempt + 1,
+                            source=source,
+                            upstream_ms=(
+                                time.perf_counter() - attempt_started
+                            ) * 1000,
+                            upstream_status=200,
+                            accepted=True,
+                            outcome="accepted",
+                        )
+                        headers_received = time.perf_counter()
+                        stage_timings["upstream_headers_ms"] = round(
+                            (headers_received - token_ready) * 1000, 1
+                        )
+                        stage_timings.pop("upstream_wait_started_ts", None)
+
+                        def finish_stream(
+                            outcome: str, error_type: str | None,
+                        ) -> None:
+                            self.attempts.finish_request(
+                                ledger_request_id,
+                                outcome=outcome,
+                                error_type=error_type,
+                            )
+
+                        handle = StreamHandle(
+                            cm,
+                            response,
+                            include_usage=include_usage,
+                            expose_reasoning=self.cfg.expose_reasoning,
+                            model=req.model,
+                            release=self._release_slot,
+                            timings={
+                                key: value
+                                for key, value in stage_timings.items()
+                                if isinstance(value, (int, float))
+                            },
+                            on_finish=finish_stream,
+                        )
+                        if self._freezer is not None:
+                            handle._on_close = self._freezer.done
+                        return handle
+                if last_error is not None:
+                    raise last_error
+                raise RuntimeError("unreachable")
+            except BaseException:
+                self._release_slot()
+                raise
+            finally:
+                if self._freezer is not None and handle is None:
+                    await self._freezer.done()
+        except BaseException as exc:
+            self.attempts.finish_request(
+                ledger_request_id,
+                outcome=(
+                    "cancelled"
+                    if isinstance(exc, asyncio.CancelledError) else "failed"
+                ),
+                error_type=type(exc).__name__,
+            )
+            raise
+
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        handle = await self.open_stream(req, timings=timings)
         chunks: list[dict[str, Any]] = []
         async for chunk in handle.chunks():
             chunks.append(chunk)
@@ -373,8 +532,10 @@ class NimBackend:
             model=req.model,
         )
 
-    async def complete(self, req: ChatRequest) -> dict[str, Any]:
-        handle = await self.open_stream(req)
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        handle = await self.open_stream(req, timings=timings)
         chunks: list[dict[str, Any]] = []
         async for chunk in handle.chunks():
             chunks.append(chunk)
