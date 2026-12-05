@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from nim_openai import lifecycle
+from nim_openai import lifecycle, lifecycle_runtime
 from nim_openai.failures import classify_failure
 from nim_openai.lifecycle import LifecycleManager, LifecycleStore
 from nim_openai.lifecycle_runtime import (
@@ -1089,3 +1089,27 @@ def test_managed_env_has_signed_probe_key_and_unverified_opt_in(tmp_path) -> Non
     assert len(key) == 64
     assert path.stat().st_mode & 0o777 == 0o600
     assert runtime.probe_key(config.models[1], node) == key
+
+
+def test_local_start_wrapper_uses_five_slot_concurrency(tmp_path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    runtime = LocalRuntime(config)
+    commands = []
+
+    class FakeProcess:
+        pid = 12345
+
+    monkeypatch.setattr(runtime, "wrapper_health", lambda model, node: {"ok": False})
+    monkeypatch.setattr(runtime, "read_ws", lambda node: "ws://test.local/devtools")
+    monkeypatch.setattr(runtime, "_wait_health", lambda model, node, timeout: None)
+    monkeypatch.setattr(runtime, "_proc_group", lambda pid: ("S", 100))
+    monkeypatch.setattr(lifecycle_runtime.os, "getpgid", lambda pid: 12345)
+    monkeypatch.setattr(
+        lifecycle_runtime.subprocess, "Popen",
+        lambda cmd, **kwargs: commands.append(cmd) or FakeProcess(),
+    )
+
+    runtime.start_wrapper(config.models[0], config.nodes[0])
+
+    cmd = commands[0]
+    assert cmd[cmd.index("--max-concurrency") + 1] == "5"

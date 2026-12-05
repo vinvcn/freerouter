@@ -108,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("NIM_MONITOR_PROBE_KEY"),
         help=argparse.SUPPRESS,  # supplied privately by the instance env
     )
-    s.add_argument("--max-concurrency", type=int, default=2)
+    s.add_argument("--max-concurrency", type=int, default=5)
     s.add_argument(
         "--proxy",
         default=None,

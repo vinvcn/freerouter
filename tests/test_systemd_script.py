@@ -85,6 +85,7 @@ def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
         assert '--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}' in text
         assert '${NIM_FREEZE_IDLE:-1}' in text
         assert "--no-freeze-idle" in text
+        assert "--max-concurrency 5" in text
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")

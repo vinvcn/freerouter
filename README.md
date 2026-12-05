@@ -307,7 +307,7 @@ Manual equivalent:
 cd /home/pc/projects/intercept_nvidia_nim_web
 WS=$(cat ~/.local/share/nim-openai/ph-chrome.ws)
 python3 -m nim_openai --backend playground --port 8000 \
-  --max-concurrency 2 \
+  --max-concurrency 5 \
   --proxy http://127.0.0.1:17897 \
   --cdp-transport ws --cdp-ws "$WS"
 ```
@@ -424,8 +424,8 @@ isolated `ph01` request succeeds.
 
 Each new wrapper uses `nim-playground@<escaped-node__model>.service`, with
 `NIM_CHROME_INSTANCE` selecting its node's retained Chrome. Every wrapper has
-its own CDP connection, TokenBroker and two-request semaphore. Each active
-model adds 4 nodes × 2 in-flight slots; beyond that, automatic requests wait in
+its own CDP connection, TokenBroker and five-request semaphore. Each active
+model adds 4 nodes × 5 in-flight slots; beyond that, automatic requests wait in
 the router queue, while pinned or direct clients can still queue inside one
 wrapper.
 
@@ -827,7 +827,7 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   form a SHA-256 session key; the router stores only that hash and a node name.
   Repeated turns prefer the same node for prefix-cache locality while spare
   active capacity remains. Automatic routing selects the active node with
-  the least business traffic and a free slot (2 local in-flight requests); it wakes one
+  the least business traffic and a free slot (5 local in-flight requests); it wakes one
   healthy frozen node only when no active free slot remains, never in a batch.
   There is no round-robin distribution. A full active node spills to another
   active free node before considering frozen capacity. Affinity expires after
@@ -877,7 +877,7 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   The dashboard shows `排队 N` beside a full node and a queue card on the
   instance detail page.
   `active_streams` still counts
-  accepted requests, so `3 / 2` means one request is waiting inside that
+  accepted requests, so `6 / 5` means one request is waiting inside that
   wrapper (typically a pinned or direct client).
 - **Model probes.** Every enabled unified model (not every fixed
   `@node`/`@account`) is probed through automatic routing every 300 s.

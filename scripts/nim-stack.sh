@@ -114,7 +114,7 @@ start_legacy() {
   local ws
   ws=$(cat "$WS_FILE")
   setsid nohup python3 -m nim_openai --backend playground --port "$PORT" \
-    --max-concurrency 2 \
+    --max-concurrency 5 \
     --proxy "$PROXY" \
     --cdp-transport ws --cdp-ws "$ws" \
     >>"$LOG_FILE" 2>&1 </dev/null &
