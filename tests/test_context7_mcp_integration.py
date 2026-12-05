@@ -47,7 +47,7 @@ async def serve_upstream(server: MCPServer, port: int, ready: asyncio.Event):
 
 
 @pytest.mark.asyncio
-async def test_remote_http_mcp_call_round_trip():
+async def test_remote_http_mcp_call_round_trip(tmp_path):
     calls = []
 
     upstream = MCPServer("fixture-context7")
@@ -68,7 +68,7 @@ async def test_remote_http_mcp_call_round_trip():
     try:
         remote = RemoteContext7(endpoint, api_key="fixture-key")
         args = {"libraryId": "/org/docs", "query": "caching"}
-        with CacheStore(Path("/tmp/opencode") / f"context7-remote-{port}.sqlite3") as store:
+        with CacheStore(tmp_path / "remote-cache.sqlite3") as store:
             proxy = CacheProxy(store=store, upstream=remote, secret=bytes(range(32)), endpoint=endpoint)
             first = await proxy.call_tool("query-docs", args)
             second = await proxy.call_tool("query-docs", args)

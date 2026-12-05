@@ -609,6 +609,10 @@ Tests:
 python scripts/live_smoke.py    # wrapper must be running
 ```
 
+The `check` GitHub Actions workflow runs `./scripts/check.sh` on every pull
+request and push to `main`, using Python 3.12, Node.js 22, Xvfb and systemd
+validation. It needs no production credentials or live NVIDIA services.
+
 The live smoke test was verified with non-stream, stream, a custom tool call,
 and a tool-result round trip.
 

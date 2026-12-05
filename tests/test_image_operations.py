@@ -134,8 +134,7 @@ def test_operations_shell_respects_explicit_release_python(tmp_path: Path):
     key.write_text("fixture-not-a-production-secret\n", encoding="utf-8")
     key.chmod(0o600)
     units = tmp_path / "units"
-    python = tmp_path / "release-python"
-    python.symlink_to(sys.executable)
+    python = Path(sys.executable)
     subprocess.run(
         ["bash", "scripts/image-operations.sh", "--render-only"],
         cwd=ROOT,
@@ -161,8 +160,7 @@ def test_systemd_shell_respects_explicit_release_python(tmp_path: Path):
         "proxies:\n  - {name: '🇭🇰 Hong Kong丨02', server: hk.example}\n",
         encoding="utf-8",
     )
-    python = tmp_path / "release-python"
-    python.symlink_to(sys.executable)
+    python = Path(sys.executable)
     subprocess.run(
         ["bash", "scripts/image-systemd.sh", "--render-only"],
         cwd=ROOT,

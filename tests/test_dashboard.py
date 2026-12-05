@@ -171,7 +171,6 @@ def test_managed_wrapper_env_exposes_cdp_port_to_dashboard(
     dash, tmp_path,
 ) -> None:
     from nim_openai.lifecycle_runtime import LifecycleConfig, ModelSpec, NodeSpec
-    from scripts.nim_dashboard import discover
 
     root = tmp_path / "expanded"
     node = NodeSpec(
@@ -191,7 +190,7 @@ def test_managed_wrapper_env_exposes_cdp_port_to_dashboard(
 
     BaseRuntime(config).write_env(model, node)
     dash.INSTANCES_DIR = str(root / "instances")
-    discovered = next(item for item in discover() if item["name"].endswith("hk01"))
+    discovered = next(item for item in dash.discover() if item["name"].endswith("hk01"))
     assert discovered["cdp_port"] == "9337"
     assert discovered["chrome_instance"] == node.chrome_instance
 

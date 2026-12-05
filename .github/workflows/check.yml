@@ -1,0 +1,75 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Ruff, pytest and systemd checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HOME: ${{ github.workspace }}/.ci-home
+      TMPDIR: ${{ github.workspace }}/.ci-tmp
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          # A regression test compares the shared Xvfb script with origin/main.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            requirements-context7-mcp.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install OS test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends systemd xvfb xauth
+
+      - name: Install mihomo for systemd verification
+        run: |
+          mkdir -p "$TMPDIR"
+          version=v1.19.34
+          archive=mihomo-linux-amd64-compatible-$version.gz
+          curl --fail --location --retry 3 --output "$TMPDIR/$archive" \
+            "https://github.com/MetaCubeX/mihomo/releases/download/$version/$archive"
+          echo '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06  '"$TMPDIR/$archive" \
+            | sha256sum --check
+          gzip --decompress --stdout "$TMPDIR/$archive" \
+            | sudo tee /usr/bin/verge-mihomo >/dev/null
+          sudo chmod 0755 /usr/bin/verge-mihomo
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            -r requirements.txt \
+            -r requirements-dev.txt \
+            -r requirements-context7-mcp.txt
+
+      - name: Run repository checks
+        run: |
+          mkdir -p "$HOME" "$TMPDIR" /tmp/opencode
+          ./scripts/check.sh
