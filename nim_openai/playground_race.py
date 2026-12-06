@@ -1,0 +1,578 @@
+"""Arbitrate independent Playground streams without altering their bytes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import httpx
+from starlette.responses import JSONResponse, StreamingResponse
+
+from .completion import SseCompletionAggregator
+from .errors import OpenAIError, upstream_timeout_error
+from .sse import SseTokenDetector
+
+
+class _BytesStream:
+    def __init__(self, chunks: list[bytes], remaining: Any = None) -> None:
+        self.chunks = chunks
+        self.remaining = remaining
+
+    async def aiter_bytes(self):
+        for chunk in self.chunks:
+            yield chunk
+        if self.remaining is not None:
+            async for chunk in self.remaining:
+                yield chunk
+
+
+class RaceRouter(Protocol):
+    cfg: Any
+    instances: dict[str, dict[str, str]]
+
+    def _get_client(self) -> httpx.AsyncClient: ...
+    def _release(self, name: str) -> None: ...
+    def _drop_affinity(self, model: str, name: str) -> None: ...
+    def _note_route_result(self, name: str, ok: bool, **kwargs: Any) -> None: ...
+    def _observe_sse(self, chunk: bytes) -> str | None: ...
+    def _record_usage(self, payload: Any) -> None: ...
+    def _race_record_attempt(self, model: str, name: str) -> None: ...
+    def _race_record_cancelled(self, model: str, lane: "Lane") -> None: ...
+    def _race_rollback_attempt(self, lane: "Lane") -> None: ...
+    def _race_select_replacement(
+        self, body: dict[str, Any], exclude: set[str]
+    ) -> tuple[str, dict[str, str]] | None: ...
+    def _race_commit(self, model: str, lanes: list["Lane"], winner: "Lane") -> None: ...
+    def _race_rollback(self, lanes: list["Lane"]) -> None: ...
+    def _race_headers_error(
+        self, model: str, name: str, response: JSONResponse, category: str | None
+    ) -> None: ...
+    def _race_empty_fallback(self, model: str, lane: "Lane") -> None: ...
+    def _race_failures(self, model: str, lanes: list["Lane"]) -> None: ...
+    def _race_winner(self, model: str, lane: "Lane", elapsed_ms: float) -> None: ...
+    def _race_client_cancelled(self, model: str) -> None: ...
+
+
+@dataclass
+class Lane:
+    name: str
+    inst: dict[str, str]
+    model: str
+    router: RaceRouter
+    body: dict[str, Any]
+    index: int
+    attempts: int = 0
+    prefix: list[bytes] = field(default_factory=list)
+    detector: SseTokenDetector = field(default_factory=SseTokenDetector)
+    task: asyncio.Task[None] | None = None
+    cm: Any = None
+    upstream: Any = None
+    byte_stream: Any = None
+    response: Any = None
+    reserved: bool = True
+    closed: bool = False
+    exhausted: bool = False
+    token: bool = False
+    token_at: float | None = None
+    failed: bool = False
+    failover_used: bool = False
+    error: BaseException | JSONResponse | None = None
+    capacity_response: JSONResponse | None = None
+    empty_at: float | None = None
+    active_error: bool = False
+    stream_started: bool = False
+    cancelled_recorded: bool = False
+    aggregate_result: JSONResponse | None = None
+    sticky: bool = False
+    overflow: bool = False
+    route_counted: bool = True
+    cancel_requested: bool = False
+
+    def release(self) -> None:
+        if self.reserved:
+            self.reserved = False
+            self.router._release(self.name)
+
+    async def close_http(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        cm, self.cm, self.upstream = self.cm, None, None
+        self.byte_stream = None
+        try:
+            if cm is not None:
+                await cm.__aexit__(None, None, None)
+        finally:
+            self.release()
+
+    async def cancel(self) -> None:
+        """Cancellation is expected for losers and must not affect health."""
+        if self.task is None and not self.reserved and self.closed:
+            return
+        self.response = None
+        self.error = None
+        self.cancel_requested = True
+        task = self.task
+        if task is not None and not task.done():
+            task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await self.close_http()
+        self.release()
+        self.task = None
+
+
+class PlaygroundRace:
+    """One request owns all lane tasks until its response body has finished."""
+
+    def __init__(
+        self,
+        router: RaceRouter,
+        body: dict[str, Any],
+        lanes: list[Lane],
+        *,
+        started: float,
+    ) -> None:
+        self.router = router
+        self.body = body
+        self.lanes = lanes
+        self.started = started
+        self.model = str(body.get("model") or "")
+        self.aggregate = not body.get("stream")
+        self.winner: Lane | None = None
+        self.committed = False
+        self.cancelled = False
+        self.payload = dict(body)
+        if self.aggregate:
+            self.payload["stream"] = True
+            options = dict(self.payload.get("stream_options") or {})
+            options["include_usage"] = True
+            self.payload["stream_options"] = options
+
+    async def run(self) -> JSONResponse | StreamingResponse:
+        try:
+            for lane in self.lanes:
+                lane.task = asyncio.create_task(
+                    self._run_lane(lane),
+                    name=f"playground-race-{self.model}-{lane.index}",
+                )
+            while self.winner is None:
+                pending = [lane.task for lane in self.lanes if lane.task and not lane.task.done()]
+                if not pending:
+                    return await self._all_finished()
+                done, _ = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                # Task completion batches do not preserve token arrival order.
+                # Detection time breaks batches correctly; lane index is only a
+                # deterministic tie-break for genuinely indistinguishable times.
+                for task in sorted(done, key=lambda item: (
+                    self.lanes[self._lane_index(item)].token_at or time.monotonic(),
+                    self._lane_index(item),
+                )):
+                    lane = self.lanes[self._lane_index(task)]
+                    try:
+                        task.result()
+                    except asyncio.CancelledError:
+                        lane.failed = True
+                        lane.sticky = lane.overflow = False
+                        lane.error = lane.error or OpenAIError(
+                            "Playground race lane was cancelled",
+                            status_code=502, error_type="upstream_error",
+                            code="race_lane_cancelled",
+                        )
+                    except BaseException as exc:
+                        lane.failed = True
+                        lane.sticky = lane.overflow = False
+                        lane.error = exc
+                    if lane.token and not lane.failed:
+                        self.winner = lane
+                        break
+            return await self._win(self.winner)
+        except asyncio.CancelledError:
+            if not self.cancelled:
+                self.cancelled = True
+                self.router._race_client_cancelled(self.model)
+            await self._cancel_lanes()
+            if not self.committed:
+                self.router._race_rollback(self.lanes)
+            raise
+        except BaseException:
+            await self._cancel_lanes()
+            if not self.committed:
+                self.router._race_rollback(self.lanes)
+            raise
+
+    def _lane_index(self, task: asyncio.Task[Any]) -> int:
+        return next(lane.index for lane in self.lanes if lane.task is task)
+
+    async def _run_lane(self, lane: Lane) -> None:
+        while True:
+            lane.attempts += 1
+            self.router._race_record_attempt(self.model, lane.name)
+            lane.cm = self.router._get_client().stream(
+                "POST", lane.inst["url"] + "/v1/chat/completions", json=self.payload
+            )
+            lane.closed = False
+            try:
+                lane.upstream = await lane.cm.__aenter__()
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    await lane.close_http()
+                    raise
+                if isinstance(exc, httpx.TimeoutException):
+                    error = upstream_timeout_error(
+                        exc,
+                        read_timeout=self.router.cfg.read_timeout,
+                        connect_timeout=self.router.cfg.connect_timeout,
+                        stage="waiting for response headers",
+                    )
+                    self.router._note_route_result(
+                        lane.name, False, error=str(error), stage="stream_connect"
+                    )
+                    lane.error = error
+                else:
+                    if isinstance(exc, Exception):
+                        self.router._note_route_result(
+                            lane.name, False,
+                            error=f"{type(exc).__name__}: {exc}", stage="stream_connect",
+                        )
+                    lane.error = exc
+                lane.failed = True
+                if lane.route_counted:
+                    async with self.router._route_lock:
+                        self.router._drop_affinity(self.model, lane.name)
+                        self.router._race_rollback_attempt(lane)
+                await lane.close_http()
+                return
+            if lane.upstream.status_code >= 400:
+                response, category = await self._headers_error(lane)
+                lane.error = response
+                lane.failed = True
+                if lane.cancel_requested:
+                    return
+                if (category != "capacity" or lane.failover_used) and lane.route_counted:
+                    async with self.router._route_lock:
+                        self.router._drop_affinity(self.model, lane.name)
+                        self.router._race_rollback_attempt(lane)
+                if category == "capacity" and not lane.failover_used:
+                    lane.failover_used = True
+                    lane.capacity_response = response
+                    excluded = {other.name for other in self.lanes} | {lane.name}
+                    failed_sticky, failed_overflow = lane.sticky, lane.overflow
+                    async with self.router._route_lock:
+                        self.router._drop_affinity(self.model, lane.name)
+                        self.router._race_rollback_attempt(lane)
+                        replacement = self.router._race_select_replacement(
+                            self.body, excluded
+                        )
+                    if replacement is not None:
+                        lane.name, lane.inst = replacement
+                        lane.reserved = True
+                        lane.response = None
+                        lane.error = None
+                        lane.capacity_response = response
+                        lane.sticky, lane.overflow = failed_sticky, failed_overflow
+                        lane.route_counted = True
+                        lane.failed = False
+                        if lane.cancel_requested:
+                            lane.failed = True
+                            await lane.close_http()
+                            return
+                        continue
+                return
+            try:
+                lane.byte_stream = lane.upstream.aiter_bytes()
+                async for chunk in lane.byte_stream:
+                    lane.prefix.append(chunk)
+                    if lane.detector.observe(chunk):
+                        lane.token = True
+                        lane.token_at = time.monotonic()
+                        return
+                if lane.detector.finish():
+                    lane.token = True
+                    lane.token_at = time.monotonic()
+                    return
+                lane.empty_at = time.monotonic()
+                lane.exhausted = True
+                await lane.close_http()
+                # A normal empty response never wins while another lane lives.
+                return
+            except asyncio.CancelledError:
+                await lane.close_http()
+                raise
+            except BaseException as exc:
+                if isinstance(exc, httpx.TimeoutException):
+                    exc = upstream_timeout_error(
+                        exc,
+                        read_timeout=self.router.cfg.read_timeout,
+                        connect_timeout=self.router.cfg.connect_timeout,
+                        stage="stream response",
+                    )
+                lane.active_error = True
+                lane.failed = True
+                lane.error = exc
+                if lane.route_counted:
+                    async with self.router._route_lock:
+                        self.router._drop_affinity(self.model, lane.name)
+                        self.router._race_rollback_attempt(lane)
+                self.router._note_route_result(
+                    lane.name, False, error=f"{type(exc).__name__}: {exc}", stage="stream"
+                )
+                await lane.close_http()
+                return
+
+    async def _headers_error(self, lane: Lane) -> tuple[JSONResponse, str | None]:
+        upstream = lane.upstream
+        category: str | None = None
+        try:
+            try:
+                data = await upstream.aread()
+            except httpx.TimeoutException as exc:
+                error = upstream_timeout_error(
+                    exc,
+                    read_timeout=self.router.cfg.read_timeout,
+                    connect_timeout=self.router.cfg.connect_timeout,
+                    stage="reading error response",
+                )
+                self.router._note_route_result(
+                    lane.name, False, error=str(error), stage="stream_request"
+                )
+                response = JSONResponse(error.to_dict(), status_code=504)
+                self.router._race_headers_error(
+                    self.model, lane.name, response, "timeout"
+                )
+                return response, "timeout"
+            status = upstream.status_code
+            text = data.decode(errors="replace")
+            try:
+                payload: Any = json.loads(data)
+            except ValueError:
+                payload = {"error": {"message": text[:400]}}
+            from .failures import classify_failure
+            category = classify_failure(status, text[:500], stage="stream_request").category
+            self.router._note_route_result(
+                lane.name, False, status_code=status,
+                error=text[:500], stage="stream_request",
+            )
+            response = JSONResponse(payload, status_code=status)
+            self.router._race_headers_error(self.model, lane.name, response, category)
+            return response, category
+        finally:
+            await lane.close_http()
+
+    async def _win(self, lane: Lane) -> JSONResponse | StreamingResponse:
+        self.committed = True
+        elapsed_ms = (time.perf_counter() - self.started) * 1000
+        for loser in self.lanes:
+            if loser is not lane:
+                self.router._race_record_cancelled(self.model, loser)
+                if loser.route_counted:
+                    self.router._race_rollback_attempt(loser)
+        self.router._race_commit(self.model, self.lanes, lane)
+        self.router._race_winner(self.model, lane, elapsed_ms)
+        if self.aggregate:
+            losers = [loser for loser in self.lanes if loser is not lane]
+            cancellation = asyncio.gather(
+                *(loser.cancel() for loser in losers), return_exceptions=True,
+            )
+            lane.task = asyncio.create_task(self._collect_winner(lane))
+            await cancellation
+            return await self._await_aggregate(lane)
+        # Teardown tasks run concurrently with the first response-body flush.
+        for loser in self.lanes:
+            if loser is not lane:
+                asyncio.create_task(
+                    loser.cancel(), name=f"playground-race-loser-{lane.index}"
+                )
+        return StreamingResponse(
+            self._deliver_winner(lane), media_type="text/event-stream"
+        )
+
+    async def _collect_winner(self, lane: Lane) -> None:
+        collector = SseCompletionAggregator(self.payload, started=self.started)
+        try:
+            async for _ in collector.iter_chunks(
+                _BytesStream(lane.prefix, lane.byte_stream)
+            ):
+                pass
+            result = collector.finish()
+            self.router._record_usage(result)
+            self.router._note_route_result(lane.name, True, stage="request")
+            lane.aggregate_result = JSONResponse(result)
+        except Exception as exc:
+            if isinstance(exc, httpx.TimeoutException):
+                exc = upstream_timeout_error(
+                    exc,
+                    read_timeout=self.router.cfg.read_timeout,
+                    connect_timeout=self.router.cfg.connect_timeout,
+                    stage="non-streaming response",
+                )
+            self.router._note_route_result(
+                lane.name, False, error=str(exc), stage="request"
+            )
+            lane.error = exc
+        finally:
+            lane.prefix.clear()
+            await lane.close_http()
+
+    async def _await_aggregate(self, lane: Lane) -> JSONResponse:
+        assert lane.task is not None
+        try:
+            await asyncio.shield(lane.task)
+        except asyncio.CancelledError:
+            if not self.cancelled:
+                self.cancelled = True
+                self.router._race_client_cancelled(self.model)
+            await self._cancel_lanes()
+            raise
+        finally:
+            await asyncio.gather(
+                *(loser.cancel() for loser in self.lanes if loser is not lane),
+                return_exceptions=True,
+            )
+        if lane.aggregate_result is not None:
+            return lane.aggregate_result
+        error = lane.error
+        if isinstance(error, BaseException) and not isinstance(error, Exception):
+            raise error
+        if isinstance(error, OpenAIError):
+            return JSONResponse(error.to_dict(), status_code=error.status_code)
+        return JSONResponse(
+            {"error": {"message": str(error), "type": "upstream_error", "code": "upstream_error"}},
+            status_code=502,
+        )
+
+    async def _deliver_winner(self, lane: Lane):
+        error_text: str | None = None
+        completed = False
+        client_cancelled = False
+        try:
+            try:
+                for chunk in lane.prefix:
+                    sse_error = self.router._observe_sse(chunk)
+                    if sse_error and error_text is None:
+                        error_text = sse_error
+                    yield chunk
+                lane.prefix.clear()
+                lane.stream_started = True
+                if lane.exhausted or lane.byte_stream is None:
+                    completed = True
+                    return
+                async for chunk in lane.byte_stream:
+                    sse_error = self.router._observe_sse(chunk)
+                    if sse_error and error_text is None:
+                        error_text = sse_error
+                    yield chunk
+                completed = True
+            except (GeneratorExit, asyncio.CancelledError):
+                client_cancelled = True
+                self.router._race_client_cancelled(self.model)
+                raise
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                await asyncio.shield(lane.close_http())
+                if error_text is not None:
+                    self.router._note_route_result(
+                        lane.name, False, error=error_text, stage="stream"
+                    )
+                elif completed and not client_cancelled:
+                    self.router._note_route_result(lane.name, True, stage="stream")
+        finally:
+            await asyncio.shield(self._cancel_lanes(exclude=lane))
+
+    async def _all_finished(self) -> JSONResponse | StreamingResponse:
+        await asyncio.gather(
+            *(lane.close_http() for lane in self.lanes), return_exceptions=True
+        )
+        empty = [lane for lane in self.lanes if lane.exhausted and not lane.failed]
+        if empty:
+            first = min(empty, key=lambda lane: (lane.empty_at or 0, lane.index))
+            self.committed = True
+            for lane in self.lanes:
+                if lane is not first and lane.route_counted:
+                    self.router._race_rollback_attempt(lane)
+            self.router._race_empty_fallback(self.model, first)
+            self.router._race_commit(self.model, self.lanes, first)
+            for lane in self.lanes:
+                if lane is not first:
+                    await lane.close_http()
+                    lane.task = None
+            if self.aggregate:
+                return await self._aggregate_empty(first)
+            return StreamingResponse(
+                self._deliver_winner(first), media_type="text/event-stream"
+            )
+        return self._failed_response()
+
+    async def _aggregate_empty(self, lane: Lane) -> JSONResponse:
+        collector = SseCompletionAggregator(self.payload, started=self.started)
+        try:
+            async for _ in collector.iter_chunks(_BytesStream(lane.prefix)):
+                pass
+            result = collector.finish()
+            self.router._record_usage(result)
+            self.router._note_route_result(lane.name, True, stage="request")
+            return JSONResponse(result)
+        except Exception as exc:
+            self.router._note_route_result(
+                lane.name, False, error=str(exc), stage="request"
+            )
+            if isinstance(exc, OpenAIError):
+                return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+            return JSONResponse(
+                {"error": {"message": str(exc), "type": "upstream_error", "code": "upstream_error"}},
+                status_code=502,
+            )
+
+    def _failed_response(self) -> JSONResponse:
+        self.router._race_rollback(self.lanes)
+        self.router._race_failures(self.model, self.lanes)
+        for lane in self.lanes:
+            if isinstance(lane.capacity_response, JSONResponse):
+                return lane.capacity_response
+        for lane in reversed(self.lanes):
+            if isinstance(lane.error, JSONResponse):
+                return lane.error
+            if isinstance(lane.error, OpenAIError):
+                return JSONResponse(lane.error.to_dict(), status_code=lane.error.status_code)
+        latest = next((lane.error for lane in reversed(self.lanes) if lane.error), None)
+        if isinstance(latest, Exception):
+            return JSONResponse(
+                {"error": {"message": str(latest), "type": "upstream_error", "code": "upstream_error"}},
+                status_code=502,
+            )
+        return JSONResponse(
+            {"error": {"message": "All Playground race lanes failed", "type": "upstream_error", "code": "race_all_failed"}},
+            status_code=502,
+        )
+
+    async def _cancel_lanes(self, *, exclude: Lane | None = None) -> None:
+        await asyncio.gather(
+            *(lane.cancel() for lane in self.lanes if lane is not exclude),
+            return_exceptions=True,
+        )
+
+
+async def race_playground(
+    router: RaceRouter,
+    body: dict[str, Any],
+    lanes: list[tuple[str, dict[str, str], bool, bool]],
+    *,
+    started: float | None,
+) -> JSONResponse | StreamingResponse:
+    """Public entry point; reservations were made atomically by the router."""
+    request_started = time.perf_counter() if started is None else started
+    objects = [
+        Lane(
+            name, inst, str(body.get("model") or ""), router, body, index,
+            sticky=sticky, overflow=overflow,
+        )
+        for index, (name, inst, sticky, overflow) in enumerate(lanes)
+    ]
+    return await PlaygroundRace(router, body, objects, started=request_started).run()
