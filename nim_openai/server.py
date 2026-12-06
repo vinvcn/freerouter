@@ -95,8 +95,15 @@ async def health_endpoint(request: Request) -> JSONResponse:
 
 
 def backend_probe(request: Request) -> bool:
-    """Validate the wrapper's signed credential; a bare marker is not enough."""
+    """Validate the wrapper's own signed probe; never a per-node Router key.
+
+    Router monitor probes call wrappers directly, so the Router HTTP endpoint
+    deliberately has no probe bypass: a node key must never authorise arbitrary
+    cross-provider business traffic or hide it from business metrics.
+    """
     cfg: Config = request.app.state.cfg
+    if getattr(request.app.state.backend, "is_router", False):
+        return False
     return valid_probe_header(
         request.headers.get("x-nim-monitor-probe"),
         cfg.nim_monitor_probe_key,
@@ -163,6 +170,18 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         )
 
     try:
+        backend: Backend = request.app.state.backend
+        if (
+            getattr(backend, "is_router", False)
+            and backend.maintenance.enabled
+            and not backend_probe(request)
+        ):
+            raise OpenAIError(
+                "Router is in maintenance mode; new business requests are paused",
+                status_code=503,
+                code="router_maintenance",
+                headers={"Retry-After": "5"},
+            )
         _check_auth(request)
         try:
             body = await request.json()
@@ -176,12 +195,21 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
         validate_request(req)
         monitor_probe = backend_probe(request)
-        if not monitor_probe:
-            metrics.record_start(stream=bool(req.stream))
-            request_counted = True
         is_stream = bool(req.stream)
-
         backend: Backend = request.app.state.backend
+        if getattr(backend, "is_router", False) and not monitor_probe:
+            if not backend.maintenance.admit(metrics, stream=is_stream):
+                raise OpenAIError(
+                    "Router is in maintenance mode; new business requests are paused",
+                    status_code=503,
+                    code="router_maintenance",
+                    headers={"Retry-After": "5"},
+                )
+            request_counted = True
+        elif not monitor_probe:
+            metrics.record_start(stream=is_stream)
+            request_counted = True
+
         log.info(
             "chat request %s model=%s stream=%s messages=%d tools=%d",
             request_id,
@@ -365,6 +393,104 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         return _error_response(exc, request_id)
 
 
+def _loopback_client(request: Request) -> bool:
+    """True only for a direct socket peer on loopback.
+
+    The server runs with ProxyHeaders disabled (see __main__), so the ASGI
+    client is the real peer and forwarding headers cannot spoof it.
+    """
+    import ipaddress
+
+    client = request.scope.get("client")
+    host = client[0] if client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _loopback_name(value: str) -> bool:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return value.lower() == "localhost"
+
+
+def _request_host(request: Request) -> str:
+    """Parse Host without confusing IPv6 brackets, ports or userinfo."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit("//" + request.headers.get("host", "")).hostname or ""
+    except ValueError:
+        return ""
+
+
+def _maintenance_control_allowed(request: Request) -> str | None:
+    if not _loopback_client(request) or not _loopback_name(_request_host(request)):
+        return "direct loopback client and Host required"
+    fetch_site = request.headers.get("sec-fetch-site", "").lower()
+    if fetch_site in {"cross-site", "same-site"}:
+        return "cross-origin control request refused"
+    origin = request.headers.get("origin", "")
+    if origin:
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(origin)
+            origin_host = parsed.hostname or ""
+            origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            request_port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            same_origin = (
+                parsed.scheme == request.url.scheme
+                and _loopback_name(origin_host)
+                and origin_port == request_port
+                and not parsed.username and not parsed.password
+                and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment
+            )
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            return "cross-origin control request refused"
+    if request.method == "POST":
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return "application/json required"
+        if request.headers.get("sec-fetch-mode", "").lower() == "no-cors":
+            return "browser no-cors control request refused"
+    return None
+
+
+async def maintenance_control_endpoint(request: Request) -> JSONResponse:
+    """Loopback + same-origin + JSON-only Router maintenance control."""
+    refused = _maintenance_control_allowed(request)
+    if refused is not None:
+        return JSONResponse({"ok": False, "error": refused}, 403)
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    state = backend.maintenance
+    if request.method == "GET":
+        return JSONResponse(state.snapshot(), headers={"cache-control": "no-store"})
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    if set(payload) != {"enabled"} or not isinstance(payload.get("enabled"), bool):
+        return JSONResponse(
+            {"ok": False, "error": "exactly one boolean enabled field required"}, 400,
+        )
+    try:
+        snapshot = state.set_enabled(payload["enabled"])
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
 async def lifecycle_control_endpoint(request: Request) -> JSONResponse:
     backend: Backend = request.app.state.backend
     if not getattr(backend, "is_router", False):
@@ -515,6 +641,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/healthz",
                 "/health",
                 "/control/lifecycle",
+                "/control/maintenance",
                 "/control/nim/settings",
                 "/control/nim/test",
                 "/control/nim/test-key",
@@ -599,6 +726,7 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
+        payload["maintenance"] = backend.maintenance.snapshot()
     # Local wrapper admission state: slots in use and requests waiting for one.
     queue_snapshot = getattr(backend, "queue_snapshot", None)
     if callable(queue_snapshot):
@@ -652,6 +780,11 @@ async def usage_events_endpoint(request: Request) -> JSONResponse:
 def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     if backend is None:
         backend = build_backend(cfg)
+    if getattr(backend, "is_router", False) and not hasattr(backend, "maintenance"):
+        # Test/custom Router implementations get the same isolated control state.
+        from .maintenance import MaintenanceState
+
+        backend.maintenance = MaintenanceState(cfg.router_maintenance_state)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -685,6 +818,10 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/request-metric-events", request_metric_events_endpoint, methods=["GET"]),
             Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
+            Route(
+                "/control/maintenance", maintenance_control_endpoint,
+                methods=["GET", "POST"],
+            ),
             Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),
             Route("/control/nim/test", nim_test_endpoint, methods=["POST"]),
             Route("/control/nim/test-key", nim_test_key_endpoint, methods=["POST"]),

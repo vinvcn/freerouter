@@ -10,6 +10,7 @@
 #   scripts/nim-stack.sh [--instance NAME] status
 #   scripts/nim-stack.sh [--instance NAME] stop     # wrapper only unless NIM_STOP_CHROME=1
 #   scripts/nim-stack.sh [--instance NAME] restart  # wrapper only unless NIM_RESTART_CHROME=1
+#   scripts/nim-stack.sh maintenance on|off|status  # unified Router fence
 #
 # Default instance: kimi-k3.1-pro-ph01 (port 8000).
 # Wrapper log: ~/.local/share/nim-openai/instances/<name>/wrapper.log
@@ -32,6 +33,94 @@ while [ $# -gt 0 ]; do
   esac
 done
 CMD="${ARGS[0]:-}"
+
+# Router maintenance is independent of wrapper instances and their unit state.
+ROUTER_URL="${NIM_ROUTER_URL:-http://127.0.0.1:8011}"
+maintenance() {
+  local action="${1:-}"
+  case "$action" in
+    on|off)
+      local enabled=false
+      [ "$action" = "on" ] && enabled=true
+      local response
+      response=$(curl --noproxy '*' --fail-with-body --silent --show-error --max-time 15 \
+        -H 'Content-Type: application/json' \
+        -d "{\"enabled\":$enabled}" "$ROUTER_URL/control/maintenance")
+      # HTTP 2xx is not enough: prove the persisted fence matches the request.
+      python3 - "$enabled" "$response" <<'PY'
+import json
+import sys
+
+expected = sys.argv[1] == "true"
+try:
+    state = json.loads(sys.argv[2])
+except json.JSONDecodeError:
+    raise SystemExit(f"maintenance returned non-JSON response: {sys.argv[2][:200]}")
+if not isinstance(state, dict):
+    raise SystemExit("maintenance response must be an object")
+if state.get("enabled") is not expected:
+    raise SystemExit(f"maintenance transition did not persist: {state}")
+if state.get("persistent") is not True or state.get("degraded") is not False:
+    raise SystemExit(f"maintenance state is not reliably persisted: {state}")
+print(json.dumps(state))
+PY
+      ;;
+    status)
+      local response
+      response=$(curl --noproxy '*' --fail-with-body --silent --show-error --max-time 10 \
+        "$ROUTER_URL/control/maintenance")
+      python3 - "$response" <<'PY'
+import json
+import sys
+
+try:
+    state = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    raise SystemExit(f"maintenance returned non-JSON response: {sys.argv[1][:200]}")
+if not isinstance(state, dict) or not isinstance(state.get("enabled"), bool):
+    raise SystemExit(f"invalid maintenance status: {state}")
+print(json.dumps(state))
+PY
+      ;;
+    *)
+      echo "usage: $0 maintenance {on|off|status}" >&2
+      return 2
+      ;;
+  esac
+}
+if [ "$CMD" = "maintenance" ]; then
+  if [ "${#ARGS[@]}" -ne 2 ] || [ "$INSTANCE" != "${NIM_INSTANCE:-kimi-k3.1-pro-ph01}" ]; then
+    echo "usage: $0 maintenance {on|off|status} (no --instance or extra arguments)" >&2
+    exit 2
+  fi
+  # Validate only this control-plane command; wrapper commands never depend on
+  # the Router URL or its JSON parser.
+  python3 - "$ROUTER_URL" <<'PY'
+import ipaddress
+import sys
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+host = url.hostname or ""
+try:
+    loopback = ipaddress.ip_address(host).is_loopback
+except ValueError:
+    loopback = host.lower() == "localhost"
+try:
+    url.port
+except ValueError:
+    raise SystemExit(f"NIM_ROUTER_URL has an invalid port: {sys.argv[1]}")
+if not (
+    url.scheme == "http" and loopback and not url.username and not url.password
+    and url.path in {"", "/"} and not url.query and not url.fragment
+):
+    raise SystemExit(f"NIM_ROUTER_URL must be a loopback http URL: {sys.argv[1]}")
+PY
+  ROUTER_URL="${ROUTER_URL%/}"
+  maintenance "${ARGS[1]:-}"
+  exit $?
+fi
+
 # Bracket trick: the pattern text never matches itself (plain "python3" absent).
 WRAPPER_PAT='[p]ython3 -m nim_openai --backend playground'
 INSTANCE_DIR="$HOME/.local/share/nim-openai/instances/${INSTANCE}"

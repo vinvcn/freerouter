@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
+from .maintenance import MaintenanceState
 from .models import model_by_public_id, model_for_instance, node_id
 from .nim_pool import NimKeyPool, load_api_keys
 from .nim_provider_settings import (
@@ -147,6 +148,7 @@ class RouterBackend:
     def __init__(self, cfg: Any) -> None:
         self.cfg = cfg
         self.is_router = True
+        self.maintenance = MaintenanceState(cfg.router_maintenance_state)
         self.instances = discover_instances(cfg.router_instances_dir)
         self._client: httpx.AsyncClient | None = None
         self._refresh_lock = asyncio.Lock()
@@ -1531,6 +1533,7 @@ class RouterBackend:
                 if count
             },
             "lifecycle": self.lifecycle_snapshot(),
+            "maintenance": self.maintenance.snapshot(),
             "instance_failures": self._failure_snapshot(),
             "probes": self._probe_snapshot(),
             "probe_history": {
@@ -1858,21 +1861,24 @@ class RouterBackend:
         return JSONResponse(payload, status_code=status), category
 
     async def close(self) -> None:
-        if self._probe_task is not None:
-            self._probe_task.cancel()
-            try:
-                await self._probe_task
-            except asyncio.CancelledError:
-                pass
-            self._probe_task = None
-        attempts = list(self._probe_attempts.values())
-        for attempt in attempts:
-            attempt.cancel()
-        if attempts:
-            await asyncio.gather(*attempts, return_exceptions=True)
-        self._probe_attempts.clear()
-        await self.nim_pool.close()
-        await self.opencode_go.close()
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        try:
+            if self._probe_task is not None:
+                self._probe_task.cancel()
+                try:
+                    await self._probe_task
+                except asyncio.CancelledError:
+                    pass
+                self._probe_task = None
+            attempts = list(self._probe_attempts.values())
+            for attempt in attempts:
+                attempt.cancel()
+            if attempts:
+                await asyncio.gather(*attempts, return_exceptions=True)
+            self._probe_attempts.clear()
+            await self.nim_pool.close()
+            await self.opencode_go.close()
+            if self._client is not None:
+                await self._client.aclose()
+                self._client = None
+        finally:
+            self.maintenance.close()
