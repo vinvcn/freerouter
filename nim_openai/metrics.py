@@ -122,6 +122,7 @@ class Metrics:
         reasoning_tokens: int = 0,
         ttft_s: float | None = None,
         request_completion_tokens: int | None = None,
+        usage_known: bool = True,
         error: str | None = None,
         counted: bool = True,
     ) -> None:
@@ -129,6 +130,8 @@ class Metrics:
 
         For streamed requests pass zero token counts here when the
         tokens were already counted incrementally via ``record_tokens``.
+        ``usage_known=False`` suppresses throughput samples without treating
+        absent upstream usage as a measured zero; timing samples remain valid.
         Request activity is always decremented; ``counted=False`` excludes
         control-plane probes from all business counters and history.
         """
@@ -162,8 +165,9 @@ class Metrics:
                     completion_tokens=tokens,
                     duration_s=duration_s, ttft_s=ttft_s, stream=stream,
                 )
-                add_request_metrics(self._request_metrics, request_sample)
-                self._request_metric_events.record(request_sample, end_ts=now)
+                if usage_known:
+                    add_request_metrics(self._request_metrics, request_sample)
+                    self._request_metric_events.record(request_sample, end_ts=now)
             self._events.append(
                 {
                     "kind": "end",

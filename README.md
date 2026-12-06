@@ -992,11 +992,13 @@ New request-metric definitions:
   TPS only. Overall and per-request averages use their corresponding raw
   totals, never averages of bucket or provider averages.
 - **TTFT** cards show total wait, sample-weighted mean, population sigma
-  (`÷ n`), P30 and P90 with linear interpolation. Thirty-second buckets show
-  the mean bar, mean±sigma interval, P30 dashed line/circle, P90 diamond and
-  sample count. Sigma intervals are omitted for `n < 2`. Raw TTFT samples
-  across all selected nodes and providers are combined before P30/P90; bucket
-  percentiles are never averaged.
+  (`÷ n`), P30 and P90 with linear interpolation. GTPS, TPS and TTFT share
+  the window-throughput bucket grid: `max(1, ceil(window_seconds / 96))`
+  seconds per bucket (1s/4s/19s/75s/225s for 60s/5min/30min/2h/6h). Each
+  bucket shows the mean bar, mean±sigma interval, P30 dashed line/circle, P90
+  diamond and sample count as applicable. Sigma intervals are omitted for
+  `n < 2`. Raw TTFT samples across all selected nodes and providers are
+  combined before P30/P90; bucket percentiles are never averaged.
 - Every request belongs wholly to the bucket containing its `end_ts`.
   Empty buckets stay empty. The existing time-attributed chart remains
   labelled **窗口吞吐** for comparison; it is not the new per-request TPS.

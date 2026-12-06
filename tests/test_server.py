@@ -115,6 +115,7 @@ def make_client(cfg: Config | None = None, backend: FakeBackend | None = None):
     cfg = cfg or Config()
     backend = backend or FakeBackend()
     app = create_app(cfg, backend=backend)
+    backend.app = app
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
@@ -329,11 +330,250 @@ async def test_metrics_records_stream_incrementally() -> None:
     body = response.json()
     assert body["requests_total"] == 1
     assert body["active_streams"] == 0
-    # FakeHandle.usage (2 completion tokens) is picked up mid-stream.
+    assert body["prompt_tokens_total"] == 3
+    assert body["completion_tokens_total"] == 2
+    assert body["windows"]["ptok_60s"] == 3
+    # Final handle.usage closes the per-request sample without adding the
+    # incrementally recorded completion tokens to the throughput window again.
+    assert body["request_completion_tokens_total"] == 2
+    assert body["request_duration_samples"] == 1
+    assert body["request_gtps_samples"] == 1
     assert body["windows"]["tps_60s"] == pytest.approx(2 / 60, rel=1e-2)
     assert body["ttft_samples_total"] == 1
     assert body["ttft_ms_total"] >= 0
     assert body["windows"]["ttft_ms_avg_60s"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_metrics_records_non_stream_reasoning_usage() -> None:
+    class ReasoningBackend(FakeBackend):
+        async def complete(self, req):
+            result = await super().complete(req)
+            result["usage"] = {
+                "prompt_tokens": 11,
+                "completion_tokens": 8,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            }
+            return result
+
+    client, _ = make_client(backend=ReasoningBackend())
+    async with client:
+        await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        body = (await client.get("/metrics")).json()
+    assert body["prompt_tokens_total"] == 11
+    assert body["completion_tokens_total"] == 8
+    assert body["request_completion_tokens_total"] == 8
+    assert body["request_duration_samples"] == 1
+    assert body["windows"]["tps_60s_rtok"] == pytest.approx(3 / 60, rel=1e-2)
+
+
+@pytest.mark.asyncio
+async def test_non_stream_without_usage_is_not_a_zero_token_sample() -> None:
+    class NoUsageBackend(FakeBackend):
+        async def complete(self, req):
+            result = await super().complete(req)
+            result.pop("usage")
+            return result
+
+    client, backend = make_client(backend=NoUsageBackend())
+    async with client:
+        await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        snapshot = backend_metrics(backend)
+    assert snapshot["request_duration_samples"] == 0
+    assert snapshot["request_completion_tokens_total"] == 0
+    assert snapshot["ttft_samples_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_updates_are_cumulative_and_counted_once() -> None:
+    class ProgressiveHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.usage = {"prompt_tokens": 7, "completion_tokens": 1}
+
+        async def chunks(self):
+            yield {
+                "choices": [{"delta": {"reasoning_content": "think"}}],
+            }
+            self.usage = {
+                "prompt_tokens": 7,
+                "completion_tokens": 4,
+                "completion_tokens_details": {"reasoning_tokens": 2},
+            }
+            yield {
+                "choices": [{"delta": {"tool_calls": [{"index": 0}]}}],
+            }
+            self.usage = {
+                "prompt_tokens": 7,
+                "completion_tokens": 6,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            }
+            yield {"choices": [{"delta": {"content": "done"}}]}
+
+    class ProgressiveBackend(FakeBackend):
+        async def open_stream(self, req, **kwargs):
+            self.handle = ProgressiveHandle()
+            return self.handle
+
+    client, _ = make_client(backend=ProgressiveBackend())
+    async with client:
+        async with client.stream(
+            "POST", "/v1/chat/completions",
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        ) as response:
+            await response.aread()
+        body = (await client.get("/metrics")).json()
+    assert body["prompt_tokens_total"] == 7
+    assert body["completion_tokens_total"] == 6
+    assert body["request_completion_tokens_total"] == 6
+    assert body["request_duration_samples"] == 1
+    assert body["windows"]["ptok_60s"] == 7
+    assert body["windows"]["tps_60s"] == pytest.approx(6 / 60, rel=1e-2)
+    assert body["windows"]["tps_60s_rtok"] == pytest.approx(3 / 60, rel=1e-2)
+
+
+class SuccessfulStreamingRouter(FakeBackend):
+    is_router = True
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        super().__init__()
+        self.chunks = chunks
+
+    async def proxy_chat(self, body, *, started=None, session=None):
+        async def original_stream():
+            for chunk in self.chunks:
+                yield chunk
+
+        return StreamingResponse(original_stream(), media_type="text/event-stream")
+
+
+def chat_payload() -> dict[str, Any]:
+    return {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+
+
+async def read_stream(client: httpx.AsyncClient, **kwargs) -> str:
+    async with client.stream("POST", "/v1/chat/completions", **kwargs) as response:
+        assert response.status_code == 200
+        return (await response.aread()).decode()
+
+
+def backend_metrics(backend: FakeBackend) -> dict[str, Any]:
+    return backend.app.state.metrics.snapshot()
+
+
+@pytest.mark.asyncio
+async def test_router_stream_usage_survives_split_crlf_events() -> None:
+    chunks = [
+        b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\r',
+        b'\n\r\n',
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\r\n',
+        b'\r\ndata: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":13,"completion_tokens":9,',
+        b'"completion_tokens_details":{"reasoning_tokens":4}}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    backend = SuccessfulStreamingRouter(chunks)
+    client, _ = make_client(backend=backend)
+    async with client:
+        text = await read_stream(client, json=chat_payload())
+        snapshot = backend_metrics(backend)
+
+    assert text.endswith("data: [DONE]\n\n")
+    assert snapshot["prompt_tokens_total"] == 13
+    assert snapshot["completion_tokens_total"] == 9
+    assert snapshot["request_completion_tokens_total"] == 9
+    assert snapshot["request_duration_samples"] == 1
+    assert snapshot["request_gtps_samples"] == 1
+    assert snapshot["windows"]["ptok_60s"] == 13
+    assert snapshot["windows"]["tps_60s"] == pytest.approx(9 / 60, rel=1e-2)
+    assert snapshot["windows"]["tps_60s_rtok"] == pytest.approx(4 / 60, rel=1e-2)
+    assert snapshot["ttft_samples_total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_stream_usage_without_final_delimiter_is_recorded() -> None:
+    backend = SuccessfulStreamingRouter([
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}',
+    ])
+    client, _ = make_client(backend=backend)
+    async with client:
+        await read_stream(client, json=chat_payload())
+        snapshot = backend_metrics(backend)
+    assert snapshot["prompt_tokens_total"] == 5
+    assert snapshot["completion_tokens_total"] == 3
+    assert snapshot["request_completion_tokens_total"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage", [
+    None,
+    {"prompt_tokens": 6},
+])
+async def test_stream_without_completion_usage_is_not_a_zero_token_sample(
+    usage: dict[str, Any] | None,
+) -> None:
+    backend = SuccessfulStreamingRouter([
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ] if usage is None else [
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":6}}\n\n',
+        b"data: [DONE]\n\n",
+    ])
+    client, _ = make_client(backend=backend)
+    async with client:
+        await read_stream(client, json=chat_payload())
+        snapshot = backend_metrics(backend)
+    assert snapshot["prompt_tokens_total"] == (6 if usage else 0)
+    assert snapshot["completion_tokens_total"] == 0
+    assert snapshot["request_duration_samples"] == 0
+    assert snapshot["request_tps_samples"] == 0
+    assert snapshot["request_gtps_samples"] == 0
+    assert snapshot["request_completion_tokens_total"] == 0
+    assert snapshot["active_requests"] == 0
+    assert snapshot["active_streams"] == 0
+    assert snapshot["errors_total"] == 0
+    assert snapshot["ttft_samples_total"] == 1
+    assert snapshot["windows"]["ttft_ms_avg_60s"] is not None
+
+
+@pytest.mark.asyncio
+async def test_router_stream_error_usage_is_not_a_success_sample() -> None:
+    backend = SuccessfulStreamingRouter([
+        b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+        b'data: {"error":{"message":"upstream broke"},'
+        b'"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n',
+    ])
+    client, _ = make_client(backend=backend)
+    async with client:
+        await read_stream(client, json=chat_payload())
+        snapshot = backend_metrics(backend)
+    assert snapshot["errors_total"] == 1
+    assert snapshot["request_duration_samples"] == 0
+    assert snapshot["request_completion_tokens_total"] == 0
+    assert snapshot["ttft_samples_total"] == 0
+    assert "upstream broke" in (snapshot["last_error"] or "")
 
 
 @pytest.mark.asyncio

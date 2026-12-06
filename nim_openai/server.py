@@ -21,7 +21,12 @@ from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
-from .sse import SseTokenDetector, payload_has_token
+from .sse import (
+    SseTokenDetector,
+    complete_sse_events,
+    observe_sse_event,
+    payload_has_token,
+)
 
 
 log = logging.getLogger(__name__)
@@ -108,9 +113,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     monitor_probe = False
     request_counted = False
 
-    def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
-        usage = usage or {}
+    def _usage_tokens(usage: Any) -> tuple[int, int, int]:
+        if not isinstance(usage, dict):
+            return 0, 0, 0
         details = usage.get("completion_tokens_details") or {}
+        if not isinstance(details, dict):
+            details = {}
         return (
             int(usage.get("prompt_tokens") or 0),
             int(usage.get("completion_tokens") or 0),
@@ -132,18 +140,25 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 duration_s=time.perf_counter() - started,
             )
             return
-        # Streamed requests report tokens incrementally via record_tokens,
-        # so only non-stream (or untracked remainder) tokens go here.
-        ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
+        ptok, ctok, rtok = _usage_tokens(usage)
+        router_stream = is_stream and getattr(backend, "is_router", False)
+        completion_known = (
+            isinstance(usage, dict) and "completion_tokens" in usage
+        )
+        # A non-stream completion already includes its prompt tokens. Ordinary
+        # streams recorded prompt/reasoning deltas; router streams did not.
+        prompt_tokens = ptok if not is_stream or router_stream else 0
+        reasoning_tokens = rtok if not is_stream or router_stream else 0
         metrics.record_end(
             stream=is_stream,
             status=status,
             duration_s=time.perf_counter() - started,
             ttft_s=first_token_s if completed else None,
-            request_completion_tokens=_usage_tokens(usage)[1] if is_stream else None,
-            prompt_tokens=ptok,
-            completion_tokens=ctok,
-            reasoning_tokens=rtok,
+            request_completion_tokens=ctok if completion_known else None,
+            usage_known=completion_known,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=ctok if not is_stream or router_stream else 0,
+            reasoning_tokens=reasoning_tokens,
             error=error,
         )
 
@@ -190,14 +205,31 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     async def tracked_stream():
                         nonlocal first_token_s
                         error_text = None
+                        final_usage = None
                         completed = False
                         cancelled = False
                         detector = SseTokenDetector()
+                        sse_buffer = b""
+
+                        def _track_sse(event: bytes) -> None:
+                            nonlocal error_text, final_usage
+                            sse_error, usage = observe_sse_event(event)
+                            if sse_error and error_text is None:
+                                error_text = sse_error
+                            if usage is not None:
+                                final_usage = usage
+
                         try:
                             async for chunk in original_stream:
                                 if first_token_s is None and detector.observe(chunk):
                                     first_token_s = time.perf_counter() - started
+                                sse_buffer += chunk
+                                events, sse_buffer = complete_sse_events(sse_buffer)
+                                for event in events:
+                                    _track_sse(event)
                                 yield chunk
+                            if sse_buffer:
+                                _track_sse(sse_buffer)
                             if first_token_s is None and detector.finish():
                                 first_token_s = time.perf_counter() - started
                             completed = True
@@ -210,6 +242,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         finally:
                             _finish(
                                 "error" if error_text else "ok",
+                                usage=final_usage,
                                 error=error_text,
                                 completed=completed and not cancelled,
                             )
@@ -299,6 +332,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 await handle.close()
                 _finish(
                     "error" if error_text else "ok",
+                    usage=handle.usage,
                     error=error_text,
                     completed=completed and not cancelled,
                 )

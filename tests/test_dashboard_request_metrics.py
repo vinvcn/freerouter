@@ -5,10 +5,17 @@ from collections import deque
 import io
 import json
 import threading
+import time
 
 import pytest
 
 from scripts import nim_dashboard as dash
+from tests.test_dashboard import load_dashboard
+
+
+@pytest.fixture()
+def fresh_dash():
+    return load_dashboard()
 
 
 def sample(tokens: int = 100, ttft: float = 2, generation: float = 8) -> dict:
@@ -28,6 +35,71 @@ def history(*, rows=None, minutes=None, events=(), event_scopes=()):
 def clear_request_events() -> None:
     dash._request_metric_events.clear()
     dash._request_metric_event_scopes.clear()
+
+
+def test_wrapper_events_supersede_counter_and_router_playground_totals() -> None:
+    now = 1000.0
+    scopes = [
+        "playground|model|node-a",
+        "playground|model|node-b",
+        "playground",  # Router cache/legacy rollup: not a request-event source.
+    ]
+    events = [
+        {"scope": scopes[0], "end_ts": now - 5, **sample(100)},
+        {"scope": scopes[1], "end_ts": now - 5, **sample(20, 8, 2)},
+    ]
+    counters = {
+        # Counter polling runs beside raw-event polling; neither may double-add.
+        scope: deque([{"ts": now - 5, **sample(1000)}])
+        for scope in (*scopes[:2], "playground")
+    }
+    source = history(
+        rows=counters, events=events, event_scopes=set(scopes[:2]),
+    )
+    result = dash._request_window_totals(scopes, now, 300, source)
+    assert result["tokens"] == 120
+    assert result["ttft_samples"] == 2
+    for scope in scopes[:2]:
+        leaf = dash._request_window_totals([scope], now, 300, source)
+        assert leaf["tokens"] == (100 if scope.endswith("node-a") else 20)
+        assert leaf["ttft_samples"] == 1
+    overall = result
+    for kind in ("gtps", "tps", "ttft"):
+        buckets = dash._request_metric_buckets(scopes, now, 300, kind, source)
+        for field in ("tokens", "tps_samples", "ttft_samples"):
+            assert sum(bucket[field] for bucket in buckets) == pytest.approx(
+                overall[field]
+            ), (kind, field)
+
+
+def test_api_stats_playground_card_uses_wrapper_raw_events_once(fresh_dash) -> None:
+    dash = fresh_dash
+    name = "node-a"
+    model = "playground/moonshotai/kimi-k3.1-pro"
+    scope = f"playground|{model}|{name}"
+    ended = time.time() - 1
+    dash.state[name] = {
+        "config": {"name": name, "port": "8000", "model": model},
+        "metrics": {"ok": True, "windows": {}},
+        "health": {"ok": True}, "history": deque(), "up": True,
+        "error": None, "updated": ended, "last_success": ended,
+    }
+    dash._request_metric_events.append({
+        "scope": scope, "end_ts": ended, **sample(),
+    })
+    dash._request_metric_event_scopes.add(scope)
+    # Simulate the independently maintained cumulative/counter sources too.
+    dash._record_request_sample(scope, ended, {
+        **sample(1000), "ttft_ms_total": 2000, "ttft_samples_total": 1,
+    }, baseline=False)
+    dash._record_request_sample("playground", ended, {
+        **sample(1000), "ttft_ms_total": 2000, "ttft_samples_total": 1,
+    }, baseline=False)
+    stats = dash.api_stats(window=300)
+    provider = next(p for p in stats["providers"] if p["id"] == "playground")
+    assert provider["metrics"]["request_metrics"]["tokens"] == 100
+    assert provider["models"][0]["metrics"]["request_metrics"]["tokens"] == 100
+    assert provider["models"][0]["leaves"][0]["metrics"]["request_metrics"]["tokens"] == 100
 
 
 def test_raw_and_counter_events_share_the_half_open_window_boundary() -> None:
@@ -176,12 +248,17 @@ def test_mixed_bucket_aggregation_isolates_fallback_from_window_totals() -> None
     buckets = dash._request_metric_buckets(scopes, now, 300, "ttft", source)
     overall = dash._request_window_totals(scopes, now, 300, source)
     populated = [bucket for bucket in buckets if bucket["tokens"]]
-    assert [bucket["tokens"] for bucket in populated] == [60, 160, 120, 70]
-    assert [bucket["duration_s_total"] for bucket in populated] == [16, 30, 19, 16]
-    assert [bucket["generation_s_total"] for bucket in populated] == [10, 20, 13, 9]
-    assert [bucket["gtps_samples"] for bucket in populated] == [2, 3, 2, 1]
-    assert [bucket["tps_samples"] for bucket in populated] == [2, 3, 2, 1]
-    assert [bucket["ttft_samples"] for bucket in populated] == [2, 3, 2, 1]
+    assert [bucket["tokens"] for bucket in populated] == [
+        60, 20, 80, 60, 90, 30, 70,
+    ]
+    assert [bucket["duration_s_total"] for bucket in populated] == [
+        16, 6, 10, 14, 12, 7, 16,
+    ]
+    assert [bucket["generation_s_total"] for bucket in populated] == [
+        10, 4, 8, 8, 8, 5, 9,
+    ]
+    for field in ("gtps_samples", "tps_samples", "ttft_samples"):
+        assert [bucket[field] for bucket in populated] == [2, 1, 1, 1, 1, 1, 1]
     assert overall["tokens"] == 410
     for field in (
         "tokens", "generation_s_total", "duration_s_total",
@@ -191,23 +268,24 @@ def test_mixed_bucket_aggregation_isolates_fallback_from_window_totals() -> None
             overall[field]
         ), field
 
-    mixed, all_sources, exact_raw_api, counter_only = populated
-    for bucket in (mixed, all_sources, counter_only):
+    mixed, raw, api, counter, api_later, raw_later, counter_later = populated
+    for bucket in (mixed, counter, counter_later):
         # Counter-only TTFT cannot be mixed into an allegedly exact percentile.
         assert bucket["ttft_p30_ms"] is None
         assert bucket["ttft_p90_ms"] is None
         assert bucket["ttft_p90_available"] is False
     # Squared counters retain exact population sigma even when percentiles hide.
     assert mixed["ttft_stddev_ms"] == pytest.approx(2000)
-    assert all_sources["ttft_stddev_ms"] == pytest.approx(
-        1000 * (32 / 9) ** 0.5
-    )
-    assert counter_only["ttft_stddev_ms"] == 0
+    assert counter["ttft_stddev_ms"] == 0
+    assert counter_later["ttft_stddev_ms"] == 0
     # A bucket without counter-only TTFT retains its actual raw distribution.
-    assert exact_raw_api["ttft_stddev_ms"] == pytest.approx(1000)
-    assert exact_raw_api["ttft_p30_ms"] == pytest.approx(2600)
-    assert exact_raw_api["ttft_p90_ms"] == pytest.approx(3800)
-    assert exact_raw_api["ttft_p90_available"] is True
+    for bucket, expected_ms in (
+        (raw, 2000), (api, 2000), (api_later, 4000), (raw_later, 2000),
+    ):
+        assert bucket["ttft_stddev_ms"] is None  # one exact sample has no sigma
+        assert bucket["ttft_p30_ms"] == expected_ms
+        assert bucket["ttft_p90_ms"] == expected_ms
+        assert bucket["ttft_p90_available"] is True
 
 
 def test_request_series_scans_instrumented_events_once_per_metric() -> None:
