@@ -52,6 +52,7 @@ class UsageEventLog:
             end_ts - max(0.0, end_perf - started - first_token_s)
             if first_token_s is not None else None
         )
+        completion_tokens = usage.get("completion_tokens")
         event = {
             "provider": provider,
             "model": model,
@@ -62,7 +63,10 @@ class UsageEventLog:
             "stream": stream,
             "status": status,
             "prompt_tokens": max(0, int(usage.get("prompt_tokens") or 0)),
-            "completion_tokens": max(0, int(usage.get("completion_tokens") or 0)),
+            "completion_tokens": (
+                None if completion_tokens is None
+                else max(0, int(completion_tokens))
+            ),
             "cached_tokens": max(0, int(details.get("cached_tokens") or 0)),
         }
         with self._lock:

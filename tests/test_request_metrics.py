@@ -74,6 +74,22 @@ def test_non_stream_only_contributes_tps_and_failed_wrapper_does_not_count() -> 
     assert snap["ttft_samples_total"] == 0
 
 
+def test_stream_measured_zero_remains_a_real_zero_tps_sample() -> None:
+    m = Metrics()
+    m.record_end(
+        stream=True, status="ok", duration_s=2, ttft_s=0.5,
+        request_completion_tokens=0, usage_known=True,
+    )
+    snap = m.snapshot()
+    assert snap["request_tps_sum"] == 0
+    assert snap["request_tps_samples"] == 1
+    assert snap["request_gtps_sum"] == 0
+    assert snap["request_gtps_samples"] == 1
+    assert snap["request_duration_samples"] == 1
+    assert snap["request_completion_tokens_total"] == 0
+    assert len(m.request_metric_events()["events"]) == 1
+
+
 def test_stream_uses_final_tokens_without_double_counting_incremental_usage() -> None:
     m = Metrics()
     m.record_tokens(completion_delta=100)
@@ -347,6 +363,62 @@ def test_expiry_before_new_event_still_resets_caught_up_cursor() -> None:
     assert log.snapshot(2)["reset"] is False
 
 
+def test_non_success_and_zero_duration_never_become_zero_value_samples() -> None:
+    m = Metrics()
+    m.record_start(stream=True)
+    m.record_cancel(stream=True, duration_s=10)
+    m.record_end(
+        stream=True, status="error", duration_s=20,
+        completion_tokens=50, ttft_s=1,
+    )
+    m.record_end(stream=False, status="ok", duration_s=0, completion_tokens=0)
+    snap = m.snapshot()
+    assert snap["requests_total"] == 1
+    assert snap["errors_total"] == 1
+    assert snap["request_duration_samples"] == 0
+    assert snap["request_tps_samples"] == 0
+    assert snap["request_completion_tokens_total"] == 0
+    assert m.request_metric_events()["events"] == []
+
+
+def test_zero_duration_and_zero_value_api_usage_is_not_a_real_zero_rate() -> None:
+    now = 1000.0
+    scopes = ["nim|model|zero-duration", "nim|model|zero-tokens"]
+    events = (
+        {
+            "provider": "nim", "model": "model", "account": "zero-duration",
+            "status": "ok", "stream": True, "start_ts": now - 5,
+            "end_ts": now - 5, "first_token_ts": now - 5,
+            "completion_tokens": 0,
+        },
+        {
+            "provider": "nim", "model": "model", "account": "zero-tokens",
+            "status": "ok", "stream": True, "start_ts": now - 10,
+            "end_ts": now - 5, "first_token_ts": now - 8,
+            "completion_tokens": 0,
+        },
+        {
+            "provider": "nim", "model": "model", "account": "zero-tokens",
+            "status": "error", "stream": True, "start_ts": now - 10,
+            "end_ts": now - 5, "first_token_ts": now - 8,
+            "completion_tokens": 100,
+        },
+    )
+    result = dash._request_window_totals(
+        scopes, now, 300, history_with_api_usage(events),
+    )
+    assert result["tps_samples"] == 1  # only real-duration success
+    assert result["tps"] == 0  # a measured zero-token success is meaningful
+    assert result["gtps_samples"] == 1
+    assert result["gtps"] == 0
+    assert result["ttft_samples"] == 1
+    assert result["ttft_mean_ms"] == 2000
+
+
+def history_with_api_usage(events: tuple) -> tuple:
+    return ({}, {}, {}, (), (), {}, {}, events, True, {}, {}, (), set())
+
+
 def test_success_without_usage_does_not_create_zero_tps_sample() -> None:
     from nim_openai.nim_pool import NimKeyPool
 
@@ -359,11 +431,28 @@ def test_success_without_usage_does_not_create_zero_tps_sample() -> None:
     leaf = pool._leaf(model, 0)
     assert leaf.request_metrics["request_tps_samples"] == 0
     assert leaf.request_metrics["request_completion_tokens_total"] == 0
+    events = dash._request_window_totals(
+        [f"nim|{model}|account-1"], 10, 20,
+        history_with_api_usage((
+            {
+                "provider": "nim", "model": model, "account": "account-1",
+                "status": "ok", "stream": False, "start_ts": 1,
+                "end_ts": 5, "first_token_ts": None, "completion_tokens": None,
+            },
+        )),
+    )
+    assert events["tps_samples"] == 0
+    assert events["tps"] is None
+    assert events["tokens"] == 0
 
 
-def test_ttft_bucket_is_thirty_seconds_and_p90_never_averages_buckets() -> None:
-    assert dash.request_metric_bucket_s(300, "ttft") == 30
-    assert dash.request_metric_bucket_s(60, "ttft") == 30
+@pytest.mark.parametrize("kind", ["gtps", "tps", "ttft"])
+def test_all_request_cards_share_window_throughput_bucket_grid(kind: str) -> None:
+    for window in (1, 10, 60, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400, 172800):
+        assert dash.request_metric_bucket_s(window, kind) == dash.chart_bucket_s(window)
+
+
+def test_ttft_percentiles_never_average_buckets() -> None:
     # Exact overall P90 is calculated from [2, 8, 20], not from bucket P90s.
     values = [2000, 8000, 20000]
     assert percentile(values, 0.9) == pytest.approx(17600)
