@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "models": {
+    "playground/moonshotai/kimi-k3.1-pro": {
+      "enabled": false,
+      "lanes": 2
+    },
+    "playground/z-ai/glm-5-3-flash": {
+      "enabled": false,
+      "lanes": 2
+    },
+    "playground/stepfun-ai/step-5-preview": {
+      "enabled": false,
+      "lanes": 2
+    },
+    "playground/thinkingmachines/inkling-2-small": {
+      "enabled": false,
+      "lanes": 2
+    }
+  }
+}

@@ -1,0 +1,5915 @@
+{
+  "schema_version": 1,
+  "seed": 20261206,
+  "bootstrap_samples": 2000,
+  "groups": {
+    "benefit": [
+      {
+        "concurrency": 3,
+        "lanes": 1,
+        "request_count": 72,
+        "success_count": 62,
+        "error_count": 10,
+        "status_counts": {
+          "200": 62,
+          "503": 9,
+          "504": 1
+        },
+        "ttft_ms": {
+          "count": 62,
+          "p50": 33743.79767549908,
+          "p75": 52363.881827754085,
+          "p90": 75459.02286899945,
+          "p95": 97146.4624446533,
+          "p99": 113472.63035234931,
+          "iqr": 29307.29902300118,
+          "mean": 41746.034263597285,
+          "min": 6049.544845998753,
+          "max": 116570.29457200406
+        },
+        "total_ms": {
+          "count": 72,
+          "p50": 50987.83141699823,
+          "p75": 66090.56669700112,
+          "p90": 88266.4550131005,
+          "p95": 114249.44187149924,
+          "p99": 129685.23753631717,
+          "iqr": 29522.7167489993,
+          "mean": 55101.13489234704,
+          "min": 13465.756544996111,
+          "max": 133093.44237700134
+        },
+        "headers_ms": {
+          "count": 72,
+          "p50": 32135.148499499337,
+          "p75": 50223.25484175235,
+          "p90": 75000.43480020468,
+          "p95": 96198.82172724756,
+          "p99": 112964.6509267668,
+          "iqr": 30761.18700900406,
+          "mean": 39174.198477666425,
+          "min": 6049.3993279960705,
+          "max": 116570.11805300135
+        },
+        "completion_tokens": {
+          "count": 62,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 18600.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 62,
+            "sum": 18600.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 62,
+            "sum": 7564.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 62,
+            "sum": 26164.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 24,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 72,
+            "errors_total": 10,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 236,
+            "errors_total": 20,
+            "prompt_tokens_total": 18650475,
+            "completion_tokens_total": 202185
+          }
+        },
+        "external_inflight": {
+          "sample_count": 512,
+          "median": 6.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 1905.1094207789793,
+          "wall_clock_duration_s": 1905.109447002411,
+          "requests_per_s": 0.037793104802641704,
+          "successes_per_s": 0.03254406246894147,
+          "started_monotonic_min": 39151.85898655,
+          "ended_monotonic_max": 43683.013407419
+        },
+        "finish_reason_counts": {
+          "length": 62
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 18600.0,
+          "winner_usage_sample_count": 62,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 10,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 440,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 2,
+        "request_count": 36,
+        "success_count": 32,
+        "error_count": 4,
+        "status_counts": {
+          "200": 32,
+          "503": 4
+        },
+        "ttft_ms": {
+          "count": 32,
+          "p50": 19726.827632501227,
+          "p75": 32652.61343874954,
+          "p90": 49737.44268670126,
+          "p95": 53645.83889869973,
+          "p99": 73896.54094123699,
+          "iqr": 15716.38324200103,
+          "mean": 26899.468301155594,
+          "min": 6261.376413000107,
+          "max": 82256.80371599447
+        },
+        "total_ms": {
+          "count": 36,
+          "p50": 37624.82533600269,
+          "p75": 48044.2407790033,
+          "p90": 67423.41374450189,
+          "p95": 92569.68923750173,
+          "p99": 110257.0132126977,
+          "iqr": 18288.08335800386,
+          "mean": 43729.72761186126,
+          "min": 14088.428775001375,
+          "max": 111975.65029999532
+        },
+        "headers_ms": {
+          "count": 36,
+          "p50": 20039.84085800039,
+          "p75": 32652.52126525047,
+          "p90": 49007.96997799989,
+          "p95": 53048.52986650076,
+          "p99": 72817.72859704867,
+          "iqr": 15716.419624750415,
+          "mean": 26921.33212802724,
+          "min": 6261.222659995838,
+          "max": 82256.73310799903
+        },
+        "completion_tokens": {
+          "count": 32,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 9600.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 32,
+            "sum": 9600.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 32,
+            "sum": 3904.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 32,
+            "sum": 13504.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 83,
+          "winner_selected_total": 32,
+          "losers_cancelled_total": 32,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 83,
+        "winners": 32,
+        "cancellations": 32,
+        "attempts_per_client": 2.3055555555555554,
+        "cost_record_count": 12,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 18,
+            "wins_total": 8,
+            "cancelled_total": 7,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 22,
+            "wins_total": 9,
+            "cancelled_total": 8,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 20,
+            "wins_total": 9,
+            "cancelled_total": 8,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 7,
+            "wins_total": 3,
+            "cancelled_total": 1,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 2,
+            "wins_total": 0,
+            "cancelled_total": 0,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-jp01": {
+            "attempts_total": 10,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 4,
+            "wins_total": 2,
+            "cancelled_total": 1,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 36,
+            "errors_total": 4,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 104,
+            "errors_total": 9,
+            "prompt_tokens_total": 7397803,
+            "completion_tokens_total": 74782
+          }
+        },
+        "external_inflight": {
+          "sample_count": 207,
+          "median": 6.0,
+          "max": 8.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 702.6536790499886,
+          "wall_clock_duration_s": 702.6536772251129,
+          "requests_per_s": 0.051234343565486215,
+          "successes_per_s": 0.04554163872487664,
+          "started_monotonic_min": 39215.826560663,
+          "ended_monotonic_max": 43480.7724899
+        },
+        "finish_reason_counts": {
+          "length": 32
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 9600.0,
+          "winner_usage_sample_count": 32,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 8.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 4,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 171,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 3,
+        "request_count": 36,
+        "success_count": 33,
+        "error_count": 3,
+        "status_counts": {
+          "200": 33,
+          "503": 3
+        },
+        "ttft_ms": {
+          "count": 33,
+          "p50": 25626.761822000844,
+          "p75": 33926.34574999829,
+          "p90": 46704.516768999754,
+          "p95": 49391.2609852021,
+          "p99": 61973.41960839985,
+          "iqr": 17017.70058999682,
+          "mean": 26865.745939000397,
+          "min": 5609.36455999763,
+          "max": 67818.03113799833
+        },
+        "total_ms": {
+          "count": 36,
+          "p50": 37974.8632664996,
+          "p75": 46921.790323754976,
+          "p90": 66582.42817150312,
+          "p95": 80306.39113924553,
+          "p99": 94021.37217464732,
+          "iqr": 18006.203437254953,
+          "mean": 41912.84221061121,
+          "min": 18610.769078004523,
+          "max": 94854.44720799569
+        },
+        "headers_ms": {
+          "count": 36,
+          "p50": 24527.248033999058,
+          "p75": 33866.83195950354,
+          "p90": 45047.13042049843,
+          "p95": 49350.602889249785,
+          "p99": 61425.357986745046,
+          "iqr": 16934.914457751802,
+          "mean": 26459.69938761098,
+          "min": 5609.275866001553,
+          "max": 67817.87194499339
+        },
+        "completion_tokens": {
+          "count": 33,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 9900.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 33,
+            "sum": 9900.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 33,
+            "sum": 4026.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 33,
+            "sum": 13926.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 119,
+          "winner_selected_total": 33,
+          "losers_cancelled_total": 66,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 119,
+        "winners": 33,
+        "cancellations": 66,
+        "attempts_per_client": 3.3055555555555554,
+        "cost_record_count": 12,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 24,
+            "wins_total": 7,
+            "cancelled_total": 13,
+            "headers_errors_total": 4
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 22,
+            "wins_total": 7,
+            "cancelled_total": 10,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 18,
+            "wins_total": 4,
+            "cancelled_total": 11,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 8,
+            "wins_total": 3,
+            "cancelled_total": 2,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 13,
+            "wins_total": 4,
+            "cancelled_total": 6,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-jp01": {
+            "attempts_total": 15,
+            "wins_total": 1,
+            "cancelled_total": 13,
+            "headers_errors_total": 8
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 19,
+            "wins_total": 7,
+            "cancelled_total": 11,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 36,
+            "errors_total": 3,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 116,
+            "errors_total": 13,
+            "prompt_tokens_total": 6776353,
+            "completion_tokens_total": 56462
+          }
+        },
+        "external_inflight": {
+          "sample_count": 201,
+          "median": 7.0,
+          "max": 12.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 673.6378005239894,
+          "wall_clock_duration_s": 673.6377995014191,
+          "requests_per_s": 0.05344118155483167,
+          "successes_per_s": 0.0489877497585957,
+          "started_monotonic_min": 39282.336522523,
+          "ended_monotonic_max": 43522.464153337
+        },
+        "finish_reason_counts": {
+          "length": 33
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 9900.0,
+          "winner_usage_sample_count": 33,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 12.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 3,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 165,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 4,
+        "request_count": 36,
+        "success_count": 34,
+        "error_count": 2,
+        "status_counts": {
+          "200": 34,
+          "503": 2
+        },
+        "ttft_ms": {
+          "count": 34,
+          "p50": 19480.87753499931,
+          "p75": 31355.327579753066,
+          "p90": 46055.631559796886,
+          "p95": 55844.82900165276,
+          "p99": 62260.709109830874,
+          "iqr": 16202.228562005985,
+          "mean": 24610.79213191153,
+          "min": 7798.415821001981,
+          "max": 65333.753375001834
+        },
+        "total_ms": {
+          "count": 36,
+          "p50": 39322.629661000974,
+          "p75": 47218.99970749837,
+          "p90": 65002.70785150133,
+          "p95": 70366.66864999825,
+          "p99": 82054.9508173488,
+          "iqr": 18092.525425501663,
+          "mean": 40816.68592133267,
+          "min": 20852.875213000516,
+          "max": 83749.82490699767
+        },
+        "headers_ms": {
+          "count": 36,
+          "p50": 19902.53230199596,
+          "p75": 33461.693921000915,
+          "p90": 51599.15313050078,
+          "p95": 58349.49380125181,
+          "p99": 65727.53594635033,
+          "iqr": 17508.16983599907,
+          "mean": 26084.735398361874,
+          "min": 7798.344861002988,
+          "max": 65939.61109600059
+        },
+        "completion_tokens": {
+          "count": 34,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 10200.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 34,
+            "sum": 10200.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 34,
+            "sum": 4148.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 34,
+            "sum": 14348.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 166,
+          "winner_selected_total": 34,
+          "losers_cancelled_total": 102,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 166,
+        "winners": 34,
+        "cancellations": 102,
+        "attempts_per_client": 4.611111111111111,
+        "cost_record_count": 12,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 35,
+            "wins_total": 14,
+            "cancelled_total": 15,
+            "headers_errors_total": 6
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 34,
+            "wins_total": 3,
+            "cancelled_total": 23,
+            "headers_errors_total": 9
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 22,
+            "wins_total": 4,
+            "cancelled_total": 12,
+            "headers_errors_total": 6
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 15,
+            "wins_total": 4,
+            "cancelled_total": 8,
+            "headers_errors_total": 4
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 7,
+            "wins_total": 2,
+            "cancelled_total": 2,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-jp01": {
+            "attempts_total": 26,
+            "wins_total": 1,
+            "cancelled_total": 24,
+            "headers_errors_total": 12
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 27,
+            "wins_total": 6,
+            "cancelled_total": 18,
+            "headers_errors_total": 3
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 36,
+            "errors_total": 2,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 115,
+            "errors_total": 12,
+            "prompt_tokens_total": 8419586,
+            "completion_tokens_total": 157922
+          }
+        },
+        "external_inflight": {
+          "sample_count": 199,
+          "median": 6.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 666.6171645959912,
+          "wall_clock_duration_s": 666.6171636581421,
+          "requests_per_s": 0.05400400996547711,
+          "successes_per_s": 0.05100378718961727,
+          "started_monotonic_min": 39330.82424288,
+          "ended_monotonic_max": 43562.921797717
+        },
+        "finish_reason_counts": {
+          "length": 34
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 10200.0,
+          "winner_usage_sample_count": 34,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 2,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 163,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 5,
+        "request_count": 36,
+        "success_count": 33,
+        "error_count": 3,
+        "status_counts": {
+          "200": 33,
+          "503": 3
+        },
+        "ttft_ms": {
+          "count": 33,
+          "p50": 17253.968009004893,
+          "p75": 24296.432715003903,
+          "p90": 35639.00746599975,
+          "p95": 37408.30204320081,
+          "p99": 47851.02845480258,
+          "iqr": 9473.731312005839,
+          "mean": 20144.631917333754,
+          "min": 4599.790200001735,
+          "max": 51538.21861000324
+        },
+        "total_ms": {
+          "count": 36,
+          "p50": 34136.65156099887,
+          "p75": 43624.38676424608,
+          "p90": 51090.09570600392,
+          "p95": 62723.00219349927,
+          "p99": 66125.33918434929,
+          "iqr": 15727.933294496324,
+          "mean": 37199.526274167314,
+          "min": 16145.393816004798,
+          "max": 66496.86729899986
+        },
+        "headers_ms": {
+          "count": 36,
+          "p50": 18003.895775000274,
+          "p75": 26115.754399248544,
+          "p90": 35668.977678000374,
+          "p95": 42896.29837724715,
+          "p99": 60571.22359399725,
+          "iqr": 11247.347834994798,
+          "mean": 21568.117121944146,
+          "min": 4599.592094004038,
+          "max": 65435.18655099615
+        },
+        "completion_tokens": {
+          "count": 33,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 9900.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 33,
+            "sum": 9900.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 33,
+            "sum": 4026.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 33,
+            "sum": 13926.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 203,
+          "winner_selected_total": 33,
+          "losers_cancelled_total": 132,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 203,
+        "winners": 33,
+        "cancellations": 132,
+        "attempts_per_client": 5.638888888888889,
+        "cost_record_count": 12,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 35,
+            "wins_total": 2,
+            "cancelled_total": 27,
+            "headers_errors_total": 7
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 41,
+            "wins_total": 11,
+            "cancelled_total": 22,
+            "headers_errors_total": 8
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 31,
+            "wins_total": 5,
+            "cancelled_total": 21,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 16,
+            "wins_total": 4,
+            "cancelled_total": 7,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 16,
+            "wins_total": 3,
+            "cancelled_total": 8,
+            "headers_errors_total": 6
+          },
+          "kimi-k3.1-pro-jp01": {
+            "attempts_total": 32,
+            "wins_total": 3,
+            "cancelled_total": 26,
+            "headers_errors_total": 18
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 32,
+            "wins_total": 5,
+            "cancelled_total": 21,
+            "headers_errors_total": 6
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 36,
+            "errors_total": 3,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 100,
+            "errors_total": 10,
+            "prompt_tokens_total": 7037292,
+            "completion_tokens_total": 47726
+          }
+        },
+        "external_inflight": {
+          "sample_count": 177,
+          "median": 6.0,
+          "max": 10.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 553.5077829500078,
+          "wall_clock_duration_s": 553.5077819824219,
+          "requests_per_s": 0.06503973586086229,
+          "successes_per_s": 0.05961975787245709,
+          "started_monotonic_min": 39398.471337104,
+          "ended_monotonic_max": 43602.675518559
+        },
+        "finish_reason_counts": {
+          "length": 33
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 9900.0,
+          "winner_usage_sample_count": 33,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 10.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 3,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 141,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      }
+    ],
+    "stability": [
+      {
+        "concurrency": 1,
+        "lanes": 1,
+        "request_count": 8,
+        "success_count": 8,
+        "error_count": 0,
+        "status_counts": {
+          "200": 8
+        },
+        "ttft_ms": {
+          "count": 8,
+          "p50": 27384.471004497755,
+          "p75": 35577.47433700024,
+          "p90": 68402.44493469871,
+          "p95": 100452.02925635054,
+          "p99": 126091.69671367203,
+          "iqr": 16469.1950059987,
+          "mean": 39277.69531512513,
+          "min": 15960.34609599883,
+          "max": 132501.61357800243
+        },
+        "total_ms": {
+          "count": 8,
+          "p50": 47476.80009650139,
+          "p75": 61085.31882375064,
+          "p90": 91109.54296440394,
+          "p95": 119639.57880920457,
+          "p99": 142463.60748504513,
+          "iqr": 21474.89902200323,
+          "mean": 59572.642361626094,
+          "min": 30275.15778200177,
+          "max": 148169.61465400527
+        },
+        "headers_ms": {
+          "count": 8,
+          "p50": 27384.305633499025,
+          "p75": 35577.2978207533,
+          "p90": 68402.24182600285,
+          "p95": 100451.85478150411,
+          "p99": 126091.54514590515,
+          "iqr": 16469.234131998746,
+          "mean": 39277.51861587694,
+          "min": 15960.190145000524,
+          "max": 132501.46773700544
+        },
+        "completion_tokens": {
+          "count": 8,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 2400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 8,
+            "sum": 2400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 8,
+            "sum": 976.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 8,
+            "sum": 3376.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 8,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 8,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 95,
+            "errors_total": 4,
+            "prompt_tokens_total": 6928961,
+            "completion_tokens_total": 56226
+          }
+        },
+        "external_inflight": {
+          "sample_count": 124,
+          "median": 6.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 476.58113889300876,
+          "wall_clock_duration_s": 476.5811388492584,
+          "requests_per_s": 0.016786228717700007,
+          "successes_per_s": 0.016786228717700007,
+          "started_monotonic_min": 43683.142102583,
+          "ended_monotonic_max": 44160.622167436
+        },
+        "finish_reason_counts": {
+          "length": 8
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 2400.0,
+          "winner_usage_sample_count": 8,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 116,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 1,
+        "lanes": 2,
+        "request_count": 8,
+        "success_count": 8,
+        "error_count": 0,
+        "status_counts": {
+          "200": 8
+        },
+        "ttft_ms": {
+          "count": 8,
+          "p50": 26975.2457124996,
+          "p75": 38178.499751253185,
+          "p90": 57232.11256020004,
+          "p95": 63276.393433602054,
+          "p99": 68111.81813232368,
+          "iqr": 23442.470416004653,
+          "mean": 29934.804713750964,
+          "min": 6368.809992003662,
+          "max": 69320.67430700408
+        },
+        "total_ms": {
+          "count": 8,
+          "p50": 51260.816396003065,
+          "p75": 73470.05702574825,
+          "p90": 81526.94284570389,
+          "p95": 81812.27801435343,
+          "p99": 82040.54614927307,
+          "iqr": 38519.97114724509,
+          "mean": 52973.905804501555,
+          "min": 20182.854557999235,
+          "max": 82097.61318300298
+        },
+        "headers_ms": {
+          "count": 8,
+          "p50": 26975.14514299837,
+          "p75": 38178.42198475046,
+          "p90": 57232.03342989946,
+          "p95": 63276.31112845083,
+          "p99": 68111.73328729194,
+          "iqr": 23442.470677005986,
+          "mean": 29934.720280373767,
+          "min": 6368.731162001495,
+          "max": 69320.58882700221
+        },
+        "completion_tokens": {
+          "count": 8,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 2400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 8,
+            "sum": 2400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 8,
+            "sum": 976.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 8,
+            "sum": 3376.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 18,
+          "winner_selected_total": 8,
+          "losers_cancelled_total": 8,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 18,
+        "winners": 8,
+        "cancellations": 8,
+        "attempts_per_client": 2.25,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 8,
+            "wins_total": 3,
+            "cancelled_total": 4,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 7,
+            "wins_total": 4,
+            "cancelled_total": 2,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 3,
+            "wins_total": 1,
+            "cancelled_total": 2,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 8,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 57,
+            "errors_total": 10,
+            "prompt_tokens_total": 4762638,
+            "completion_tokens_total": 10736
+          }
+        },
+        "external_inflight": {
+          "sample_count": 113,
+          "median": 10.0,
+          "max": 13.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 423.79124643601244,
+          "wall_clock_duration_s": 423.79124641418457,
+          "requests_per_s": 0.018877218600615687,
+          "successes_per_s": 0.018877218600615687,
+          "started_monotonic_min": 50240.935935961,
+          "ended_monotonic_max": 50861.187799933
+        },
+        "finish_reason_counts": {
+          "length": 8
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 2400.0,
+          "winner_usage_sample_count": 8,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 13.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 105,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 1,
+        "lanes": 3,
+        "request_count": 8,
+        "success_count": 8,
+        "error_count": 0,
+        "status_counts": {
+          "200": 8
+        },
+        "ttft_ms": {
+          "count": 8,
+          "p50": 26195.017461501266,
+          "p75": 39712.103186500826,
+          "p90": 55765.99082380126,
+          "p95": 57897.15159190164,
+          "p99": 59602.08020638194,
+          "iqr": 21550.053653500072,
+          "mean": 30345.543693249965,
+          "min": 5500.264862996119,
+          "max": 60028.31236000202
+        },
+        "total_ms": {
+          "count": 8,
+          "p50": 47832.40430750084,
+          "p75": 54080.778542744156,
+          "p90": 69726.0086560993,
+          "p95": 70237.44616555232,
+          "p99": 70646.59617311474,
+          "iqr": 16649.273221746625,
+          "mean": 45704.69016199877,
+          "min": 13558.574616996339,
+          "max": 70748.88367500535
+        },
+        "headers_ms": {
+          "count": 8,
+          "p50": 26194.92446049844,
+          "p75": 39711.99055800207,
+          "p90": 55765.91945010441,
+          "p95": 57897.07629505283,
+          "p99": 59602.001771011564,
+          "iqr": 21550.110701004087,
+          "mean": 30345.43632875011,
+          "min": 5500.182702999155,
+          "max": 60028.23314000125
+        },
+        "completion_tokens": {
+          "count": 8,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 2400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 8,
+            "sum": 2400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 8,
+            "sum": 976.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 8,
+            "sum": 3376.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 29,
+          "winner_selected_total": 8,
+          "losers_cancelled_total": 16,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 29,
+        "winners": 8,
+        "cancellations": 16,
+        "attempts_per_client": 3.625,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 9,
+            "wins_total": 3,
+            "cancelled_total": 4,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 10,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 8,
+            "wins_total": 4,
+            "cancelled_total": 3,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 2,
+            "wins_total": 0,
+            "cancelled_total": 2,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 8,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 27,
+            "errors_total": 2,
+            "prompt_tokens_total": 3908941,
+            "completion_tokens_total": 6635
+          }
+        },
+        "external_inflight": {
+          "sample_count": 100,
+          "median": 6.0,
+          "max": 7.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 365.63752129599015,
+          "wall_clock_duration_s": 365.63752150535583,
+          "requests_per_s": 0.021879592585695974,
+          "successes_per_s": 0.021879592585695974,
+          "started_monotonic_min": 53896.657870435,
+          "ended_monotonic_max": 54265.141682035
+        },
+        "finish_reason_counts": {
+          "length": 8
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 2400.0,
+          "winner_usage_sample_count": 8,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 7.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 92,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 1,
+        "lanes": 4,
+        "request_count": 8,
+        "success_count": 8,
+        "error_count": 0,
+        "status_counts": {
+          "200": 8
+        },
+        "ttft_ms": {
+          "count": 8,
+          "p50": 18973.85754450079,
+          "p75": 44931.09689325138,
+          "p90": 48162.72430860263,
+          "p95": 50340.844974303036,
+          "p99": 52083.34150686336,
+          "iqr": 29739.856671747475,
+          "mean": 26748.31438012643,
+          "min": 3794.1569929971593,
+          "max": 52518.965640003444
+        },
+        "total_ms": {
+          "count": 8,
+          "p50": 38142.29582450207,
+          "p75": 57970.0447854957,
+          "p90": 62810.0634315997,
+          "p95": 65358.38860680087,
+          "p99": 67397.04874696181,
+          "iqr": 34243.61670199687,
+          "mean": 41248.67578237445,
+          "min": 21547.69605599722,
+          "max": 67906.71378200204
+        },
+        "headers_ms": {
+          "count": 8,
+          "p50": 18973.758069500036,
+          "p75": 44931.02345574698,
+          "p90": 48162.639046604454,
+          "p95": 50340.75045830468,
+          "p99": 52083.239587664866,
+          "iqr": 29740.03075424298,
+          "mean": 26748.191307626257,
+          "min": 3794.0720830010832,
+          "max": 52518.86187000491
+        },
+        "completion_tokens": {
+          "count": 8,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 2400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 8,
+            "sum": 2400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 8,
+            "sum": 976.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 8,
+            "sum": 3376.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 33,
+          "winner_selected_total": 8,
+          "losers_cancelled_total": 24,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 33,
+        "winners": 8,
+        "cancellations": 24,
+        "attempts_per_client": 4.125,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 8,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 8,
+            "wins_total": 2,
+            "cancelled_total": 6,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 8,
+            "wins_total": 2,
+            "cancelled_total": 5,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 8,
+            "wins_total": 3,
+            "cancelled_total": 5,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 1,
+            "wins_total": 0,
+            "cancelled_total": 1,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 8,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 15,
+            "errors_total": 2,
+            "prompt_tokens_total": 3108538,
+            "completion_tokens_total": 2716
+          }
+        },
+        "external_inflight": {
+          "sample_count": 94,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 329.9894062589956,
+          "wall_clock_duration_s": 329.9894061088562,
+          "requests_per_s": 0.024243202503661944,
+          "successes_per_s": 0.024243202503661944,
+          "started_monotonic_min": 56635.730959913,
+          "ended_monotonic_max": 56966.790667887
+        },
+        "finish_reason_counts": {
+          "length": 8
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 2400.0,
+          "winner_usage_sample_count": 8,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 86,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 1,
+        "lanes": 5,
+        "request_count": 8,
+        "success_count": 8,
+        "error_count": 0,
+        "status_counts": {
+          "200": 8
+        },
+        "ttft_ms": {
+          "count": 8,
+          "p50": 16276.74859650142,
+          "p75": 22930.028321497957,
+          "p90": 27779.646355297155,
+          "p95": 30739.322305650778,
+          "p99": 33107.06306593369,
+          "iqr": 10948.590637248344,
+          "mean": 17543.426442125565,
+          "min": 2881.932359006896,
+          "max": 33698.998256004415
+        },
+        "total_ms": {
+          "count": 8,
+          "p50": 32123.535782498948,
+          "p75": 35909.550288750324,
+          "p90": 43377.24948509931,
+          "p95": 44881.84539855101,
+          "p99": 46085.522129312376,
+          "iqr": 9306.15775449587,
+          "mean": 31343.029381500855,
+          "min": 14178.702391000115,
+          "max": 46386.44131200272
+        },
+        "headers_ms": {
+          "count": 8,
+          "p50": 16276.670182000089,
+          "p75": 22929.942219248915,
+          "p90": 27779.53797099617,
+          "p95": 30739.204803497698,
+          "p99": 33106.93826949893,
+          "iqr": 10948.603168997579,
+          "mean": 17543.330760249773,
+          "min": 2881.832940001914,
+          "max": 33698.87163599924
+        },
+        "completion_tokens": {
+          "count": 8,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 2400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 8,
+            "sum": 2400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 8,
+            "sum": 976.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 8,
+            "sum": 3376.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 40,
+          "winner_selected_total": 8,
+          "losers_cancelled_total": 32,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 40,
+        "winners": 8,
+        "cancellations": 32,
+        "attempts_per_client": 5.0,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 8,
+            "wins_total": 3,
+            "cancelled_total": 5,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 8,
+            "wins_total": 3,
+            "cancelled_total": 5,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 8,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 8,
+            "wins_total": 0,
+            "cancelled_total": 8,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 8,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 8,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 10,
+            "errors_total": 4,
+            "prompt_tokens_total": 775696,
+            "completion_tokens_total": 3277
+          }
+        },
+        "external_inflight": {
+          "sample_count": 78,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 250.74423505200684,
+          "wall_clock_duration_s": 250.74423503875732,
+          "requests_per_s": 0.03190502066115586,
+          "successes_per_s": 0.03190502066115586,
+          "started_monotonic_min": 58914.069533232,
+          "ended_monotonic_max": 59165.956890776
+        },
+        "finish_reason_counts": {
+          "length": 8
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 2400.0,
+          "winner_usage_sample_count": 8,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 70,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 1,
+        "request_count": 24,
+        "success_count": 22,
+        "error_count": 2,
+        "status_counts": {
+          "200": 22,
+          "503": 2
+        },
+        "ttft_ms": {
+          "count": 22,
+          "p50": 34646.02939350152,
+          "p75": 50481.38064849991,
+          "p90": 64598.67689809981,
+          "p95": 106657.93600965041,
+          "p99": 132608.46715583632,
+          "iqr": 32870.68909499612,
+          "mean": 38478.775444044666,
+          "min": 4358.5720760020195,
+          "max": 138925.20661199524
+        },
+        "total_ms": {
+          "count": 24,
+          "p50": 55084.84683400093,
+          "p75": 69251.23722249919,
+          "p90": 108453.19754520096,
+          "p95": 124489.40005005056,
+          "p99": 148681.66803526907,
+          "iqr": 40908.928167749764,
+          "mean": 59451.85904220792,
+          "min": 16703.072602998873,
+          "max": 155068.33125399862
+        },
+        "headers_ms": {
+          "count": 24,
+          "p50": 37495.33645050178,
+          "p75": 54672.40518475046,
+          "p90": 106595.43266920155,
+          "p95": 108802.72072444968,
+          "p99": 132006.71836594737,
+          "iqr": 35752.05477549753,
+          "mean": 44045.807963875326,
+          "min": 4358.420117001515,
+          "max": 138925.05128299672
+        },
+        "completion_tokens": {
+          "count": 22,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 6600.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 22,
+            "sum": 6600.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 22,
+            "sum": 2684.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 22,
+            "sum": 9284.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 8,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 24,
+            "errors_total": 2,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 139,
+            "errors_total": 13,
+            "prompt_tokens_total": 8750637,
+            "completion_tokens_total": 55091
+          }
+        },
+        "external_inflight": {
+          "sample_count": 185,
+          "median": 7.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 705.394039797,
+          "wall_clock_duration_s": 705.3940393924713,
+          "requests_per_s": 0.034023536698590165,
+          "successes_per_s": 0.03118824197370765,
+          "started_monotonic_min": 44160.753768093,
+          "ended_monotonic_max": 44882.121349988
+        },
+        "finish_reason_counts": {
+          "length": 22
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 6600.0,
+          "winner_usage_sample_count": 22,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 2,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 161,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 2,
+        "request_count": 24,
+        "success_count": 24,
+        "error_count": 0,
+        "status_counts": {
+          "200": 24
+        },
+        "ttft_ms": {
+          "count": 24,
+          "p50": 23664.924409000378,
+          "p75": 37368.91972799822,
+          "p90": 47688.40813959759,
+          "p95": 52521.44315670119,
+          "p99": 78275.58507941946,
+          "iqr": 20157.31164124918,
+          "mean": 29084.102780124038,
+          "min": 7108.9665639956365,
+          "max": 85790.65230899869
+        },
+        "total_ms": {
+          "count": 24,
+          "p50": 41730.47157199835,
+          "p75": 64941.76650375084,
+          "p90": 68735.02814039675,
+          "p95": 73342.03269520293,
+          "p99": 91975.03135636018,
+          "iqr": 29533.912029753992,
+          "mean": 48130.3411967486,
+          "min": 24224.872870996478,
+          "max": 97325.80516899907
+        },
+        "headers_ms": {
+          "count": 24,
+          "p50": 23664.807498997106,
+          "p75": 37368.83545300225,
+          "p90": 47688.29448459873,
+          "p95": 52521.317228199754,
+          "p99": 78275.49530061928,
+          "iqr": 20157.318389001375,
+          "mean": 29083.99656412439,
+          "min": 7108.810514000652,
+          "max": 85790.57323899906
+        },
+        "completion_tokens": {
+          "count": 24,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 7200.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 24,
+            "sum": 7200.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 24,
+            "sum": 2928.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 24,
+            "sum": 10128.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 50,
+          "winner_selected_total": 24,
+          "losers_cancelled_total": 24,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 50,
+        "winners": 24,
+        "cancellations": 24,
+        "attempts_per_client": 2.0833333333333335,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 14,
+            "wins_total": 7,
+            "cancelled_total": 6,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 14,
+            "wins_total": 6,
+            "cancelled_total": 7,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 13,
+            "wins_total": 6,
+            "cancelled_total": 7,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 9,
+            "wins_total": 5,
+            "cancelled_total": 4,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 24,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 50,
+            "errors_total": 9,
+            "prompt_tokens_total": 5870546,
+            "completion_tokens_total": 21275
+          }
+        },
+        "external_inflight": {
+          "sample_count": 142,
+          "median": 10.0,
+          "max": 12.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 492.8623251989993,
+          "wall_clock_duration_s": 492.8623249530792,
+          "requests_per_s": 0.048695140149553326,
+          "successes_per_s": 0.048695140149553326,
+          "started_monotonic_min": 50861.327199961,
+          "ended_monotonic_max": 51550.779993446
+        },
+        "finish_reason_counts": {
+          "length": 24
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 7200.0,
+          "winner_usage_sample_count": 24,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 12.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 118,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 3,
+        "request_count": 24,
+        "success_count": 24,
+        "error_count": 0,
+        "status_counts": {
+          "200": 24
+        },
+        "ttft_ms": {
+          "count": 24,
+          "p50": 23835.92156749728,
+          "p75": 37939.702891002526,
+          "p90": 62282.270935599794,
+          "p95": 67983.28366285423,
+          "p99": 70419.62347077279,
+          "iqr": 20584.829611500027,
+          "mean": 30760.184045084014,
+          "min": 4182.668155001011,
+          "max": 71084.59448000212
+        },
+        "total_ms": {
+          "count": 24,
+          "p50": 48450.273118498444,
+          "p75": 57982.82809349985,
+          "p90": 76515.40019329987,
+          "p95": 83073.13053839897,
+          "p99": 85632.3804725577,
+          "iqr": 23205.651370246414,
+          "mean": 48752.4807973335,
+          "min": 11445.960249999189,
+          "max": 86063.62392399751
+        },
+        "headers_ms": {
+          "count": 24,
+          "p50": 23835.794721999264,
+          "p75": 37939.546653251455,
+          "p90": 62282.1332678999,
+          "p95": 67983.19654770057,
+          "p99": 70419.4840526679,
+          "iqr": 20584.78636450309,
+          "mean": 30760.070274708898,
+          "min": 4182.498734000546,
+          "max": 71084.43653999711
+        },
+        "completion_tokens": {
+          "count": 24,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 7200.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 24,
+            "sum": 7200.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 24,
+            "sum": 2928.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 24,
+            "sum": 10128.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 82,
+          "winner_selected_total": 24,
+          "losers_cancelled_total": 48,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 82,
+        "winners": 24,
+        "cancellations": 48,
+        "attempts_per_client": 3.4166666666666665,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 18,
+            "wins_total": 6,
+            "cancelled_total": 11,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 15,
+            "wins_total": 3,
+            "cancelled_total": 10,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 14,
+            "wins_total": 5,
+            "cancelled_total": 6,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 10,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 15,
+            "wins_total": 7,
+            "cancelled_total": 6,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 10,
+            "wins_total": 2,
+            "cancelled_total": 8,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 24,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 39,
+            "errors_total": 5,
+            "prompt_tokens_total": 4580249,
+            "completion_tokens_total": 8231
+          }
+        },
+        "external_inflight": {
+          "sample_count": 147,
+          "median": 6.0,
+          "max": 7.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 524.8714995629998,
+          "wall_clock_duration_s": 524.8714985847473,
+          "requests_per_s": 0.045725477607342066,
+          "successes_per_s": 0.045725477607342066,
+          "started_monotonic_min": 54265.45798849,
+          "ended_monotonic_max": 54793.153389868
+        },
+        "finish_reason_counts": {
+          "length": 24
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 7200.0,
+          "winner_usage_sample_count": 24,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 7.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 123,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 4,
+        "request_count": 24,
+        "success_count": 24,
+        "error_count": 0,
+        "status_counts": {
+          "200": 24
+        },
+        "ttft_ms": {
+          "count": 24,
+          "p50": 18153.441181002563,
+          "p75": 34784.63720725449,
+          "p90": 53594.7171958025,
+          "p95": 58972.586514598515,
+          "p99": 74051.42460993853,
+          "iqr": 18227.101180504178,
+          "mean": 26237.334587458765,
+          "min": 4781.86017400003,
+          "max": 78492.0613639988
+        },
+        "total_ms": {
+          "count": 24,
+          "p50": 41731.425195001066,
+          "p75": 53637.15832325215,
+          "p90": 69295.76024739945,
+          "p95": 75277.61748929588,
+          "p99": 88793.43391021952,
+          "iqr": 20156.88607725133,
+          "mean": 45104.50987320868,
+          "min": 20360.19359200145,
+          "max": 92685.98286400083
+        },
+        "headers_ms": {
+          "count": 24,
+          "p50": 18153.289896003116,
+          "p75": 34784.5327897503,
+          "p90": 53594.63859679816,
+          "p95": 58972.507575097916,
+          "p99": 74051.30504563646,
+          "iqr": 18227.084733000083,
+          "mean": 26237.222297834098,
+          "min": 4781.773533999512,
+          "max": 78491.929703996
+        },
+        "completion_tokens": {
+          "count": 24,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 7200.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 24,
+            "sum": 7200.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 24,
+            "sum": 2928.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 24,
+            "sum": 10128.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 106,
+          "winner_selected_total": 24,
+          "losers_cancelled_total": 72,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 106,
+        "winners": 24,
+        "cancellations": 72,
+        "attempts_per_client": 4.416666666666667,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 25,
+            "wins_total": 6,
+            "cancelled_total": 17,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 19,
+            "wins_total": 4,
+            "cancelled_total": 13,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 18,
+            "wins_total": 2,
+            "cancelled_total": 13,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 17,
+            "wins_total": 6,
+            "cancelled_total": 9,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 18,
+            "wins_total": 3,
+            "cancelled_total": 14,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 9,
+            "wins_total": 3,
+            "cancelled_total": 6,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 24,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 17,
+            "errors_total": 3,
+            "prompt_tokens_total": 3350048,
+            "completion_tokens_total": 3430
+          }
+        },
+        "external_inflight": {
+          "sample_count": 136,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 464.323502121013,
+          "wall_clock_duration_s": 464.3235013484955,
+          "requests_per_s": 0.05168810083997227,
+          "successes_per_s": 0.05168810083997227,
+          "started_monotonic_min": 56966.942554871,
+          "ended_monotonic_max": 57432.371624631
+        },
+        "finish_reason_counts": {
+          "length": 24
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 7200.0,
+          "winner_usage_sample_count": 24,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 112,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 3,
+        "lanes": 5,
+        "request_count": 24,
+        "success_count": 24,
+        "error_count": 0,
+        "status_counts": {
+          "200": 24
+        },
+        "ttft_ms": {
+          "count": 24,
+          "p50": 19109.590668998862,
+          "p75": 30648.457049501303,
+          "p90": 33077.06275429664,
+          "p95": 33874.058999850604,
+          "p99": 37224.78668797761,
+          "iqr": 15057.920420003938,
+          "mean": 21405.379177790866,
+          "min": 7821.22755599994,
+          "max": 38201.83523799642
+        },
+        "total_ms": {
+          "count": 24,
+          "p50": 42609.416234496166,
+          "p75": 48695.95824649696,
+          "p90": 53389.64287519775,
+          "p95": 55834.75900109515,
+          "p99": 58252.21472582605,
+          "iqr": 16467.189998249523,
+          "mean": 40803.86827762322,
+          "min": 18460.633359994972,
+          "max": 58846.479704996455
+        },
+        "headers_ms": {
+          "count": 24,
+          "p50": 19109.497624496726,
+          "p75": 30648.373587251626,
+          "p90": 33076.90055799758,
+          "p95": 33873.957285504,
+          "p99": 37224.70114658121,
+          "iqr": 15057.924270251533,
+          "mean": 21405.27165729054,
+          "min": 7821.043926996936,
+          "max": 38201.74950799992
+        },
+        "completion_tokens": {
+          "count": 24,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 7200.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 24,
+            "sum": 7200.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 24,
+            "sum": 2928.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 24,
+            "sum": 10128.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 120,
+          "winner_selected_total": 24,
+          "losers_cancelled_total": 96,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 120,
+        "winners": 24,
+        "cancellations": 96,
+        "attempts_per_client": 5.0,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 16,
+            "wins_total": 4,
+            "cancelled_total": 12,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 16,
+            "wins_total": 2,
+            "cancelled_total": 14,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 16,
+            "wins_total": 3,
+            "cancelled_total": 13,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 16,
+            "wins_total": 4,
+            "cancelled_total": 12,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 16,
+            "wins_total": 5,
+            "cancelled_total": 11,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 8,
+            "wins_total": 2,
+            "cancelled_total": 6,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-ph01": {
+            "attempts_total": 8,
+            "wins_total": 0,
+            "cancelled_total": 8,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-thailand01": {
+            "attempts_total": 8,
+            "wins_total": 1,
+            "cancelled_total": 7,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 16,
+            "wins_total": 3,
+            "cancelled_total": 13,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 24,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 16,
+            "errors_total": 4,
+            "prompt_tokens_total": 1340293,
+            "completion_tokens_total": 3086
+          }
+        },
+        "external_inflight": {
+          "sample_count": 121,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 389.5617882599836,
+          "wall_clock_duration_s": 389.56178736686707,
+          "requests_per_s": 0.061607685156181216,
+          "successes_per_s": 0.061607685156181216,
+          "started_monotonic_min": 59166.130654104,
+          "ended_monotonic_max": 59558.277854247
+        },
+        "finish_reason_counts": {
+          "length": 24
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 7200.0,
+          "winner_usage_sample_count": 24,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 97,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 5,
+        "lanes": 1,
+        "request_count": 40,
+        "success_count": 40,
+        "error_count": 0,
+        "status_counts": {
+          "200": 40
+        },
+        "ttft_ms": {
+          "count": 40,
+          "p50": 36757.4012460027,
+          "p75": 58796.633436501,
+          "p90": 75523.79953940185,
+          "p95": 104757.99640394979,
+          "p99": 108141.27599802116,
+          "iqr": 33580.39710400408,
+          "mean": 43951.86095107492,
+          "min": 4815.136466000695,
+          "max": 109234.41580500366
+        },
+        "total_ms": {
+          "count": 40,
+          "p50": 58988.93784900065,
+          "p75": 83984.61163974935,
+          "p90": 114725.0570024975,
+          "p95": 121228.08071734651,
+          "p99": 162892.60477487324,
+          "iqr": 37261.87458225468,
+          "mean": 66919.11703939986,
+          "min": 18819.305528995756,
+          "max": 186520.28543600318
+        },
+        "headers_ms": {
+          "count": 40,
+          "p50": 36757.24369599993,
+          "p75": 58796.476928999255,
+          "p90": 75523.55696939926,
+          "p95": 104757.81016690197,
+          "p99": 108141.01643993105,
+          "iqr": 33580.396908751936,
+          "mean": 43951.678123175225,
+          "min": 4814.957376001985,
+          "max": 109234.09791500308
+        },
+        "completion_tokens": {
+          "count": 40,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 12000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 40,
+            "sum": 12000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 40,
+            "sum": 4880.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 40,
+            "sum": 16880.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 8,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 40,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 171,
+            "errors_total": 15,
+            "prompt_tokens_total": 12267594,
+            "completion_tokens_total": 79806
+          }
+        },
+        "external_inflight": {
+          "sample_count": 270,
+          "median": 9.0,
+          "max": 15.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 915.1854162720047,
+          "wall_clock_duration_s": 915.1854164600372,
+          "requests_per_s": 0.043706990177946076,
+          "successes_per_s": 0.043706990177946076,
+          "started_monotonic_min": 44882.257259533,
+          "ended_monotonic_max": 47768.226304415
+        },
+        "finish_reason_counts": {
+          "length": 40
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 12000.0,
+          "winner_usage_sample_count": 40,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 15.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 230,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 5,
+        "lanes": 2,
+        "request_count": 40,
+        "success_count": 40,
+        "error_count": 0,
+        "status_counts": {
+          "200": 40
+        },
+        "ttft_ms": {
+          "count": 40,
+          "p50": 29111.87378849354,
+          "p75": 37435.16990625176,
+          "p90": 66229.92787400437,
+          "p95": 77342.72098899927,
+          "p99": 88951.73504457329,
+          "iqr": 18608.457507998537,
+          "mean": 33147.757538975384,
+          "min": 6210.313462004706,
+          "max": 92652.05556600267
+        },
+        "total_ms": {
+          "count": 40,
+          "p50": 42961.996231999365,
+          "p75": 57658.898421746926,
+          "p90": 81394.23005370046,
+          "p95": 95186.37156625293,
+          "p99": 121677.83384859102,
+          "iqr": 23974.016615746223,
+          "mean": 50622.32978152497,
+          "min": 24487.884636997478,
+          "max": 124928.04097200133
+        },
+        "headers_ms": {
+          "count": 40,
+          "p50": 29111.76880849598,
+          "p75": 37435.08866125376,
+          "p90": 66229.80942700453,
+          "p95": 77342.63958599839,
+          "p99": 88951.62951707207,
+          "iqr": 18608.49138800222,
+          "mean": 33147.63950495071,
+          "min": 6210.175931999402,
+          "max": 92651.97704599996
+        },
+        "completion_tokens": {
+          "count": 40,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 12000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 40,
+            "sum": 12000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 40,
+            "sum": 4880.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 40,
+            "sum": 16880.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 89,
+          "winner_selected_total": 40,
+          "losers_cancelled_total": 40,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 89,
+        "winners": 40,
+        "cancellations": 40,
+        "attempts_per_client": 2.225,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 17,
+            "wins_total": 9,
+            "cancelled_total": 7,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 16,
+            "wins_total": 6,
+            "cancelled_total": 9,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 17,
+            "wins_total": 8,
+            "cancelled_total": 8,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 17,
+            "wins_total": 3,
+            "cancelled_total": 11,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 13,
+            "wins_total": 9,
+            "cancelled_total": 2,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 9,
+            "wins_total": 5,
+            "cancelled_total": 3,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 40,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 76,
+            "errors_total": 8,
+            "prompt_tokens_total": 9667888,
+            "completion_tokens_total": 18589
+          }
+        },
+        "external_inflight": {
+          "sample_count": 192,
+          "median": 9.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 664.1426443569871,
+          "wall_clock_duration_s": 664.142644405365,
+          "requests_per_s": 0.060228025319361014,
+          "successes_per_s": 0.060228025319361014,
+          "started_monotonic_min": 51550.925971435,
+          "ended_monotonic_max": 52231.16434342
+        },
+        "finish_reason_counts": {
+          "length": 40
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 12000.0,
+          "winner_usage_sample_count": 40,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 152,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 5,
+        "lanes": 3,
+        "request_count": 40,
+        "success_count": 40,
+        "error_count": 0,
+        "status_counts": {
+          "200": 40
+        },
+        "ttft_ms": {
+          "count": 40,
+          "p50": 20708.02527649721,
+          "p75": 34048.975150499246,
+          "p90": 46304.11212129912,
+          "p95": 53067.95248969902,
+          "p99": 64915.210217871194,
+          "iqr": 17483.55873525361,
+          "mean": 26071.497459499005,
+          "min": 2508.3625970000867,
+          "max": 71225.52541100595
+        },
+        "total_ms": {
+          "count": 40,
+          "p50": 41044.03126849866,
+          "p75": 46012.5057774967,
+          "p90": 63224.44735259633,
+          "p95": 68005.98792215096,
+          "p99": 80523.40660713277,
+          "iqr": 17556.0710394966,
+          "mean": 40768.74763112464,
+          "min": 14099.497436000092,
+          "max": 87270.41808600188
+        },
+        "headers_ms": {
+          "count": 40,
+          "p50": 20707.86954600044,
+          "p75": 34048.8924830006,
+          "p90": 46304.00172320297,
+          "p95": 53067.87096464941,
+          "p99": 64915.086706279166,
+          "iqr": 17483.551722751145,
+          "mean": 26071.378848199492,
+          "min": 2508.2800459931605,
+          "max": 71225.37463100161
+        },
+        "completion_tokens": {
+          "count": 40,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 12000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 40,
+            "sum": 12000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 40,
+            "sum": 4880.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 40,
+            "sum": 16880.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 125,
+          "winner_selected_total": 40,
+          "losers_cancelled_total": 80,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 125,
+        "winners": 40,
+        "cancellations": 80,
+        "attempts_per_client": 3.125,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 25,
+            "wins_total": 8,
+            "cancelled_total": 17,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 25,
+            "wins_total": 10,
+            "cancelled_total": 15,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 18,
+            "wins_total": 5,
+            "cancelled_total": 13,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 25,
+            "wins_total": 8,
+            "cancelled_total": 15,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 16,
+            "wins_total": 5,
+            "cancelled_total": 8,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 16,
+            "wins_total": 4,
+            "cancelled_total": 12,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 40,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 39,
+            "errors_total": 2,
+            "prompt_tokens_total": 4772777,
+            "completion_tokens_total": 18589
+          }
+        },
+        "external_inflight": {
+          "sample_count": 154,
+          "median": 6.0,
+          "max": 9.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 476.76178845899994,
+          "wall_clock_duration_s": 476.76178789138794,
+          "requests_per_s": 0.08389934128170987,
+          "successes_per_s": 0.08389934128170987,
+          "started_monotonic_min": 54793.724901555,
+          "ended_monotonic_max": 55273.088577692
+        },
+        "finish_reason_counts": {
+          "length": 40
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 12000.0,
+          "winner_usage_sample_count": 40,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 9.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 114,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 5,
+        "lanes": 4,
+        "request_count": 40,
+        "success_count": 40,
+        "error_count": 0,
+        "status_counts": {
+          "200": 40
+        },
+        "ttft_ms": {
+          "count": 40,
+          "p50": 15456.837868001458,
+          "p75": 23306.99657574951,
+          "p90": 34832.2306249007,
+          "p95": 41326.53646180223,
+          "p99": 53581.883574886946,
+          "iqr": 11971.789371249542,
+          "mean": 18504.402314924846,
+          "min": 4032.4909150003805,
+          "max": 59205.945907997375
+        },
+        "total_ms": {
+          "count": 40,
+          "p50": 28383.319136501086,
+          "p75": 42275.09625674793,
+          "p90": 60059.595946197805,
+          "p95": 61353.43356940137,
+          "p99": 66457.93185828858,
+          "iqr": 19257.69782399766,
+          "mean": 33429.62929197474,
+          "min": 12923.344295995776,
+          "max": 66642.62918500026
+        },
+        "headers_ms": {
+          "count": 40,
+          "p50": 15456.666229500115,
+          "p75": 23306.85236499994,
+          "p90": 34832.06672869856,
+          "p95": 41326.44522994741,
+          "p99": 53581.73052978722,
+          "iqr": 11971.745118496983,
+          "mean": 18504.27314692406,
+          "min": 4032.416745998489,
+          "max": 59205.79746099975
+        },
+        "completion_tokens": {
+          "count": 40,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 12000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 40,
+            "sum": 12000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 40,
+            "sum": 4880.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 40,
+            "sum": 16880.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 163,
+          "winner_selected_total": 40,
+          "losers_cancelled_total": 120,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 163,
+        "winners": 40,
+        "cancellations": 120,
+        "attempts_per_client": 4.075,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 33,
+            "wins_total": 9,
+            "cancelled_total": 23,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 25,
+            "wins_total": 6,
+            "cancelled_total": 18,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 32,
+            "wins_total": 8,
+            "cancelled_total": 24,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 24,
+            "wins_total": 5,
+            "cancelled_total": 18,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 24,
+            "wins_total": 8,
+            "cancelled_total": 16,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 25,
+            "wins_total": 4,
+            "cancelled_total": 21,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 40,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 18,
+            "errors_total": 3,
+            "prompt_tokens_total": 3531890,
+            "completion_tokens_total": 3039
+          }
+        },
+        "external_inflight": {
+          "sample_count": 143,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 414.38014854500216,
+          "wall_clock_duration_s": 414.3801488876343,
+          "requests_per_s": 0.09652972069354802,
+          "successes_per_s": 0.09652972069354802,
+          "started_monotonic_min": 57432.532859861,
+          "ended_monotonic_max": 57848.089234751
+        },
+        "finish_reason_counts": {
+          "length": 40
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 12000.0,
+          "winner_usage_sample_count": 40,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 103,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 5,
+        "lanes": 5,
+        "request_count": 40,
+        "success_count": 40,
+        "error_count": 0,
+        "status_counts": {
+          "200": 40
+        },
+        "ttft_ms": {
+          "count": 40,
+          "p50": 18312.26364650138,
+          "p75": 20294.20932749599,
+          "p90": 34227.73369569477,
+          "p95": 35882.297735199245,
+          "p99": 48811.06533507896,
+          "iqr": 3939.263699498042,
+          "mean": 20339.424585749475,
+          "min": 4638.200422996306,
+          "max": 56319.14086899633
+        },
+        "total_ms": {
+          "count": 40,
+          "p50": 30941.38527299947,
+          "p75": 37040.637721001985,
+          "p90": 55868.3320760967,
+          "p95": 59130.593520696486,
+          "p99": 67780.82867833815,
+          "iqr": 9285.331199749635,
+          "mean": 34857.298622974486,
+          "min": 12929.08088099648,
+          "max": 71651.2914019986
+        },
+        "headers_ms": {
+          "count": 40,
+          "p50": 18312.11807449654,
+          "p75": 20294.116418746853,
+          "p90": 34227.52215089495,
+          "p95": 35882.16947114488,
+          "p99": 48810.937060296485,
+          "iqr": 3939.302435996069,
+          "mean": 20339.312245074507,
+          "min": 4638.120921001246,
+          "max": 56319.060837995494
+        },
+        "completion_tokens": {
+          "count": 40,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 12000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 40,
+            "sum": 12000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 40,
+            "sum": 4880.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 40,
+            "sum": 16880.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 203,
+          "winner_selected_total": 40,
+          "losers_cancelled_total": 160,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 203,
+        "winners": 40,
+        "cancellations": 160,
+        "attempts_per_client": 5.075,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 32,
+            "wins_total": 8,
+            "cancelled_total": 23,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 25,
+            "wins_total": 5,
+            "cancelled_total": 20,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 25,
+            "wins_total": 7,
+            "cancelled_total": 18,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 25,
+            "wins_total": 4,
+            "cancelled_total": 20,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 24,
+            "wins_total": 3,
+            "cancelled_total": 21,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 24,
+            "wins_total": 4,
+            "cancelled_total": 20,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-ph01": {
+            "attempts_total": 16,
+            "wins_total": 3,
+            "cancelled_total": 12,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-thailand01": {
+            "attempts_total": 16,
+            "wins_total": 2,
+            "cancelled_total": 14,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 16,
+            "wins_total": 4,
+            "cancelled_total": 12,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 40,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 20,
+            "errors_total": 2,
+            "prompt_tokens_total": 2299165,
+            "completion_tokens_total": 4152
+          }
+        },
+        "external_inflight": {
+          "sample_count": 139,
+          "median": 3.0,
+          "max": 5.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 391.4980726730064,
+          "wall_clock_duration_s": 391.4980719089508,
+          "requests_per_s": 0.10217163963769874,
+          "successes_per_s": 0.10217163963769874,
+          "started_monotonic_min": 59558.44470365,
+          "ended_monotonic_max": 59951.159129906
+        },
+        "finish_reason_counts": {
+          "length": 40
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 12000.0,
+          "winner_usage_sample_count": 40,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 5.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 99,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 7,
+        "lanes": 1,
+        "request_count": 56,
+        "success_count": 53,
+        "error_count": 3,
+        "status_counts": {
+          "200": 53,
+          "503": 3
+        },
+        "ttft_ms": {
+          "count": 53,
+          "p50": 53770.532145994366,
+          "p75": 70769.7252930011,
+          "p90": 89693.78323700075,
+          "p95": 118131.92291660233,
+          "p99": 124665.4978818007,
+          "iqr": 39483.99710900412,
+          "mean": 54285.06134432054,
+          "min": 7312.16874600068,
+          "max": 125649.65662099712
+        },
+        "total_ms": {
+          "count": 56,
+          "p50": 76850.50150799725,
+          "p75": 94665.93886874762,
+          "p90": 126213.21390850062,
+          "p95": 138382.89833499765,
+          "p99": 186714.04928214935,
+          "iqr": 44053.014888999314,
+          "mean": 77245.80040282126,
+          "min": 17096.622778000892,
+          "max": 238874.47744099336
+        },
+        "headers_ms": {
+          "count": 56,
+          "p50": 54958.0296014974,
+          "p75": 74926.44092800037,
+          "p90": 103094.86633750203,
+          "p95": 117538.33511300218,
+          "p99": 124608.56803349926,
+          "iqr": 41913.374151254175,
+          "mean": 56947.915275232066,
+          "min": 7312.032585999987,
+          "max": 125649.49839100154
+        },
+        "completion_tokens": {
+          "count": 53,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 15900.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 53,
+            "sum": 15900.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 53,
+            "sum": 6466.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 53,
+            "sum": 22366.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 8,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 56,
+            "errors_total": 3,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 123,
+            "errors_total": 8,
+            "prompt_tokens_total": 14186862,
+            "completion_tokens_total": 71316
+          }
+        },
+        "external_inflight": {
+          "sample_count": 286,
+          "median": 10.0,
+          "max": 14.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 1056.0989314150065,
+          "wall_clock_duration_s": 1056.0989308357239,
+          "requests_per_s": 0.053025335348998795,
+          "successes_per_s": 0.05018469238387386,
+          "started_monotonic_min": 47768.370276757,
+          "ended_monotonic_max": 49277.480386238
+        },
+        "finish_reason_counts": {
+          "length": 53
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 15900.0,
+          "winner_usage_sample_count": 53,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 14.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 3,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 230,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 7,
+        "lanes": 2,
+        "request_count": 56,
+        "success_count": 56,
+        "error_count": 0,
+        "status_counts": {
+          "200": 56
+        },
+        "ttft_ms": {
+          "count": 56,
+          "p50": 25275.3077960042,
+          "p75": 39626.82036924889,
+          "p90": 54442.669700001716,
+          "p95": 74190.33418750223,
+          "p99": 85636.79016490173,
+          "iqr": 22599.882031503512,
+          "mean": 31079.5748074466,
+          "min": 5529.891180995037,
+          "max": 92265.68807900185
+        },
+        "total_ms": {
+          "count": 56,
+          "p50": 43130.631257998175,
+          "p75": 62450.160862248595,
+          "p90": 84841.98631649633,
+          "p95": 98669.06146625297,
+          "p99": 114120.93452300513,
+          "iqr": 32664.64714099675,
+          "mean": 49457.57187185726,
+          "min": 12459.909997996874,
+          "max": 127413.48714800552
+        },
+        "headers_ms": {
+          "count": 56,
+          "p50": 25275.17260100285,
+          "p75": 39626.66971424551,
+          "p90": 54442.54607500261,
+          "p95": 74190.24356999944,
+          "p99": 85636.71281239952,
+          "iqr": 22599.8562739951,
+          "mean": 31079.46420798232,
+          "min": 5529.776630995912,
+          "max": 92265.607618996
+        },
+        "completion_tokens": {
+          "count": 56,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 16800.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 56,
+            "sum": 16800.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 56,
+            "sum": 6832.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 56,
+            "sum": 23632.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 124,
+          "winner_selected_total": 56,
+          "losers_cancelled_total": 56,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 124,
+        "winners": 56,
+        "cancellations": 56,
+        "attempts_per_client": 2.2142857142857144,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 27,
+            "wins_total": 12,
+            "cancelled_total": 12,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 22,
+            "wins_total": 11,
+            "cancelled_total": 8,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 19,
+            "wins_total": 6,
+            "cancelled_total": 12,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 18,
+            "wins_total": 11,
+            "cancelled_total": 5,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 20,
+            "wins_total": 9,
+            "cancelled_total": 10,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 18,
+            "wins_total": 7,
+            "cancelled_total": 9,
+            "headers_errors_total": 2
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 56,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 75,
+            "errors_total": 9,
+            "prompt_tokens_total": 10714759,
+            "completion_tokens_total": 15117
+          }
+        },
+        "external_inflight": {
+          "sample_count": 223,
+          "median": 8.0,
+          "max": 10.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 738.4950018830204,
+          "wall_clock_duration_s": 738.4950008392334,
+          "requests_per_s": 0.07582989709776065,
+          "successes_per_s": 0.07582989709776065,
+          "started_monotonic_min": 52231.462920702,
+          "ended_monotonic_max": 52971.023516072
+        },
+        "finish_reason_counts": {
+          "length": 56
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 16800.0,
+          "winner_usage_sample_count": 56,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 10.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 167,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 7,
+        "lanes": 3,
+        "request_count": 56,
+        "success_count": 56,
+        "error_count": 0,
+        "status_counts": {
+          "200": 56
+        },
+        "ttft_ms": {
+          "count": 56,
+          "p50": 22333.98100100021,
+          "p75": 39638.33482524751,
+          "p90": 56652.78614649651,
+          "p95": 71973.73212525054,
+          "p99": 85811.65270625244,
+          "iqr": 21183.939250748153,
+          "mean": 31489.665596428757,
+          "min": 12107.057929002622,
+          "max": 87644.8244340063
+        },
+        "total_ms": {
+          "count": 56,
+          "p50": 42305.69297799593,
+          "p75": 60712.89122424423,
+          "p90": 81092.56041049957,
+          "p95": 86761.97878974926,
+          "p99": 94586.77662569936,
+          "iqr": 30177.6016292406,
+          "mean": 47239.13884117831,
+          "min": 23789.881982003863,
+          "max": 97182.96432200441
+        },
+        "headers_ms": {
+          "count": 56,
+          "p50": 22333.870021499024,
+          "p75": 39638.07346199974,
+          "p90": 56652.64124299938,
+          "p95": 71973.61206400274,
+          "p99": 85811.57472870473,
+          "iqr": 21183.820906750043,
+          "mean": 31489.55073471435,
+          "min": 12106.977349998488,
+          "max": 87644.74731500377
+        },
+        "completion_tokens": {
+          "count": 56,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 16800.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 56,
+            "sum": 16800.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 56,
+            "sum": 6832.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 56,
+            "sum": 23632.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 188,
+          "winner_selected_total": 56,
+          "losers_cancelled_total": 112,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 188,
+        "winners": 56,
+        "cancellations": 112,
+        "attempts_per_client": 3.357142857142857,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 38,
+            "wins_total": 9,
+            "cancelled_total": 26,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 35,
+            "wins_total": 8,
+            "cancelled_total": 24,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 28,
+            "wins_total": 9,
+            "cancelled_total": 16,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 28,
+            "wins_total": 9,
+            "cancelled_total": 12,
+            "headers_errors_total": 7
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 33,
+            "wins_total": 14,
+            "cancelled_total": 17,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 26,
+            "wins_total": 7,
+            "cancelled_total": 17,
+            "headers_errors_total": 2
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 56,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 28,
+            "errors_total": 5,
+            "prompt_tokens_total": 3851296,
+            "completion_tokens_total": 10368
+          }
+        },
+        "external_inflight": {
+          "sample_count": 205,
+          "median": 4.0,
+          "max": 5.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 651.2629852800019,
+          "wall_clock_duration_s": 651.2629845142365,
+          "requests_per_s": 0.08598676919420431,
+          "successes_per_s": 0.08598676919420431,
+          "started_monotonic_min": 55273.684648749,
+          "ended_monotonic_max": 55928.757902901
+        },
+        "finish_reason_counts": {
+          "length": 56
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 16800.0,
+          "winner_usage_sample_count": 56,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 5.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 149,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 7,
+        "lanes": 4,
+        "request_count": 56,
+        "success_count": 56,
+        "error_count": 0,
+        "status_counts": {
+          "200": 56
+        },
+        "ttft_ms": {
+          "count": 56,
+          "p50": 22557.381831000384,
+          "p75": 32045.53930725342,
+          "p90": 40754.905219997454,
+          "p95": 47559.91179124976,
+          "p99": 62032.40896235223,
+          "iqr": 15048.898768749496,
+          "mean": 25161.975405624748,
+          "min": 2735.5178740035626,
+          "max": 67082.57831900119
+        },
+        "total_ms": {
+          "count": 56,
+          "p50": 35772.781596999266,
+          "p75": 45094.46935174856,
+          "p90": 57164.69405149837,
+          "p95": 73084.14704875213,
+          "p99": 87791.02191715137,
+          "iqr": 15924.031982747692,
+          "mean": 38995.57611396371,
+          "min": 14178.679887998442,
+          "max": 89826.99255000625
+        },
+        "headers_ms": {
+          "count": 56,
+          "p50": 22557.268887001555,
+          "p75": 32045.39899649899,
+          "p90": 40754.824585997994,
+          "p95": 47559.819272501045,
+          "p99": 62032.29087395269,
+          "iqr": 15048.871179498747,
+          "mean": 25161.856977535535,
+          "min": 2735.4372539994074,
+          "max": 67082.50229900295
+        },
+        "completion_tokens": {
+          "count": 56,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 16800.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 56,
+            "sum": 16800.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 56,
+            "sum": 6832.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 56,
+            "sum": 23632.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 228,
+          "winner_selected_total": 56,
+          "losers_cancelled_total": 168,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 228,
+        "winners": 56,
+        "cancellations": 168,
+        "attempts_per_client": 4.071428571428571,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 41,
+            "wins_total": 13,
+            "cancelled_total": 27,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 39,
+            "wins_total": 5,
+            "cancelled_total": 34,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 41,
+            "wins_total": 11,
+            "cancelled_total": 29,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 35,
+            "wins_total": 8,
+            "cancelled_total": 27,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 40,
+            "wins_total": 8,
+            "cancelled_total": 31,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 32,
+            "wins_total": 11,
+            "cancelled_total": 20,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 56,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 19,
+            "errors_total": 2,
+            "prompt_tokens_total": 3929903,
+            "completion_tokens_total": 4821
+          }
+        },
+        "external_inflight": {
+          "sample_count": 178,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 509.6237969449867,
+          "wall_clock_duration_s": 509.62379574775696,
+          "requests_per_s": 0.10988497855810517,
+          "successes_per_s": 0.10988497855810517,
+          "started_monotonic_min": 57848.257101833,
+          "ended_monotonic_max": 58359.008940746
+        },
+        "finish_reason_counts": {
+          "length": 56
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 16800.0,
+          "winner_usage_sample_count": 56,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 122,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 7,
+        "lanes": 5,
+        "request_count": 56,
+        "success_count": 56,
+        "error_count": 0,
+        "status_counts": {
+          "200": 56
+        },
+        "ttft_ms": {
+          "count": 56,
+          "p50": 19316.294550000748,
+          "p75": 23729.338282248136,
+          "p90": 35023.089292000805,
+          "p95": 42681.94674700135,
+          "p99": 51895.0903560999,
+          "iqr": 9813.912763996996,
+          "mean": 21198.612564339524,
+          "min": 2941.8847500055563,
+          "max": 52060.3729009963
+        },
+        "total_ms": {
+          "count": 56,
+          "p50": 31406.838075497944,
+          "p75": 39310.24168800286,
+          "p90": 50830.21083150015,
+          "p95": 64134.693002495624,
+          "p99": 69318.80846120114,
+          "iqr": 15053.601905252435,
+          "mean": 33634.11622026823,
+          "min": 16984.983693000686,
+          "max": 74647.64377300162
+        },
+        "headers_ms": {
+          "count": 56,
+          "p50": 19316.19628950284,
+          "p75": 23729.19541374904,
+          "p90": 35022.960215999774,
+          "p95": 42681.77559624746,
+          "p99": 51894.92396210189,
+          "iqr": 9813.886841495332,
+          "mean": 21198.493555732577,
+          "min": 2941.7801090021385,
+          "max": 52060.2034600015
+        },
+        "completion_tokens": {
+          "count": 56,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 16800.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 56,
+            "sum": 16800.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 56,
+            "sum": 6832.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 56,
+            "sum": 23632.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 285,
+          "winner_selected_total": 56,
+          "losers_cancelled_total": 224,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 285,
+        "winners": 56,
+        "cancellations": 224,
+        "attempts_per_client": 5.089285714285714,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 32,
+            "wins_total": 8,
+            "cancelled_total": 23,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 40,
+            "wins_total": 11,
+            "cancelled_total": 29,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 32,
+            "wins_total": 4,
+            "cancelled_total": 26,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 33,
+            "wins_total": 9,
+            "cancelled_total": 23,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 34,
+            "wins_total": 6,
+            "cancelled_total": 27,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 32,
+            "wins_total": 5,
+            "cancelled_total": 27,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-ph01": {
+            "attempts_total": 33,
+            "wins_total": 4,
+            "cancelled_total": 29,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-thailand01": {
+            "attempts_total": 25,
+            "wins_total": 5,
+            "cancelled_total": 20,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 24,
+            "wins_total": 4,
+            "cancelled_total": 20,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 56,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 19,
+            "errors_total": 2,
+            "prompt_tokens_total": 3314975,
+            "completion_tokens_total": 3275
+          }
+        },
+        "external_inflight": {
+          "sample_count": 160,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 426.0356011870026,
+          "wall_clock_duration_s": 426.0356011390686,
+          "requests_per_s": 0.13144441413810287,
+          "successes_per_s": 0.13144441413810287,
+          "started_monotonic_min": 59951.320216989,
+          "ended_monotonic_max": 60378.580495308
+        },
+        "finish_reason_counts": {
+          "length": 56
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 16800.0,
+          "winner_usage_sample_count": 56,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 104,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 10,
+        "lanes": 1,
+        "request_count": 80,
+        "success_count": 71,
+        "error_count": 9,
+        "status_counts": {
+          "200": 71,
+          "503": 9
+        },
+        "ttft_ms": {
+          "count": 71,
+          "p50": 53273.3903499975,
+          "p75": 67579.84453850077,
+          "p90": 87249.73781799781,
+          "p95": 106746.46344649955,
+          "p99": 114139.10141340016,
+          "iqr": 33574.44736100297,
+          "mean": 52488.255167676136,
+          "min": 2100.993430998642,
+          "max": 124091.64260500256
+        },
+        "total_ms": {
+          "count": 80,
+          "p50": 70486.20996950558,
+          "p75": 92980.59096225006,
+          "p90": 111795.30390670267,
+          "p95": 126500.55492235224,
+          "p99": 134989.4010009335,
+          "iqr": 38824.867018254736,
+          "mean": 73318.34837889991,
+          "min": 8720.860134999384,
+          "max": 137229.6784450009
+        },
+        "headers_ms": {
+          "count": 80,
+          "p50": 56484.712118497555,
+          "p75": 78197.30309325132,
+          "p90": 105568.03865020411,
+          "p95": 109934.67450055321,
+          "p99": 128113.85813777366,
+          "iqr": 42746.39372925412,
+          "mean": 59019.17867124948,
+          "min": 2100.836111996614,
+          "max": 134393.6901430061
+        },
+        "completion_tokens": {
+          "count": 71,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 21300.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 71,
+            "sum": 21300.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 71,
+            "sum": 8662.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 71,
+            "sum": 29962.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 0,
+          "winner_selected_total": 0,
+          "losers_cancelled_total": 0,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 0,
+        "winners": 0,
+        "cancellations": 0,
+        "attempts_per_client": 0.0,
+        "cost_record_count": 8,
+        "nodes": {},
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 80,
+            "errors_total": 9,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 97,
+            "errors_total": 18,
+            "prompt_tokens_total": 11931019,
+            "completion_tokens_total": 23370
+          }
+        },
+        "external_inflight": {
+          "sample_count": 287,
+          "median": 8.0,
+          "max": 11.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 962.100110342988,
+          "wall_clock_duration_s": 962.1001088619232,
+          "requests_per_s": 0.08315143002268241,
+          "successes_per_s": 0.07379689414513065,
+          "started_monotonic_min": 49277.640007733,
+          "ended_monotonic_max": 50240.780664273
+        },
+        "finish_reason_counts": {
+          "length": 71
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 21300.0,
+          "winner_usage_sample_count": 71,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 11.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 9,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 207,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 10,
+        "lanes": 2,
+        "request_count": 80,
+        "success_count": 78,
+        "error_count": 2,
+        "status_counts": {
+          "200": 78,
+          "503": 2
+        },
+        "ttft_ms": {
+          "count": 78,
+          "p50": 35612.01439550132,
+          "p75": 49501.48355249985,
+          "p90": 67718.61162269925,
+          "p95": 82120.33102665187,
+          "p99": 89846.56377818977,
+          "iqr": 26821.117125251476,
+          "mean": 38847.1891615767,
+          "min": 9232.442963999347,
+          "max": 95316.12553200102
+        },
+        "total_ms": {
+          "count": 80,
+          "p50": 53065.44809049956,
+          "p75": 69261.80133300113,
+          "p90": 99176.54063570303,
+          "p95": 109466.36001010395,
+          "p99": 219435.60732853686,
+          "iqr": 28389.468160250544,
+          "mean": 61587.74281607494,
+          "min": 24225.90330800449,
+          "max": 220038.8887539957
+        },
+        "headers_ms": {
+          "count": 80,
+          "p50": 35919.117768498836,
+          "p75": 52742.37375899793,
+          "p90": 74057.58673910098,
+          "p95": 87325.34861969834,
+          "p99": 104453.30687611028,
+          "iqr": 29945.607238996672,
+          "mean": 40506.848637887015,
+          "min": 9232.3652030027,
+          "max": 106590.8993760022
+        },
+        "completion_tokens": {
+          "count": 78,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 23400.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 78,
+            "sum": 23400.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 78,
+            "sum": 9516.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 78,
+            "sum": 32916.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 187,
+          "winner_selected_total": 78,
+          "losers_cancelled_total": 78,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 187,
+        "winners": 78,
+        "cancellations": 78,
+        "attempts_per_client": 2.3375,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 33,
+            "wins_total": 19,
+            "cancelled_total": 10,
+            "headers_errors_total": 4
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 39,
+            "wins_total": 13,
+            "cancelled_total": 19,
+            "headers_errors_total": 7
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 34,
+            "wins_total": 16,
+            "cancelled_total": 11,
+            "headers_errors_total": 7
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 34,
+            "wins_total": 12,
+            "cancelled_total": 16,
+            "headers_errors_total": 6
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 27,
+            "wins_total": 11,
+            "cancelled_total": 10,
+            "headers_errors_total": 6
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 20,
+            "wins_total": 7,
+            "cancelled_total": 12,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 80,
+            "errors_total": 2,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 81,
+            "errors_total": 17,
+            "prompt_tokens_total": 8730109,
+            "completion_tokens_total": 13393
+          }
+        },
+        "external_inflight": {
+          "sample_count": 283,
+          "median": 7.0,
+          "max": 8.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 923.4739779860029,
+          "wall_clock_duration_s": 923.4739775657654,
+          "requests_per_s": 0.08662940365084393,
+          "successes_per_s": 0.08446366855957282,
+          "started_monotonic_min": 52971.179765073,
+          "ended_monotonic_max": 53896.235207327
+        },
+        "finish_reason_counts": {
+          "length": 78
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 23400.0,
+          "winner_usage_sample_count": 78,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 8.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 2,
+          "non_200": true,
+          "queue": {
+            "snapshot_count": 203,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 10,
+        "lanes": 3,
+        "request_count": 80,
+        "success_count": 80,
+        "error_count": 0,
+        "status_counts": {
+          "200": 80
+        },
+        "ttft_ms": {
+          "count": 80,
+          "p50": 21142.497518500022,
+          "p75": 36175.851206004154,
+          "p90": 50217.958899698,
+          "p95": 62689.60510619871,
+          "p99": 69085.78406196996,
+          "iqr": 19221.187861756334,
+          "mean": 27303.999530324836,
+          "min": 2884.5871619996615,
+          "max": 71456.95638799953
+        },
+        "total_ms": {
+          "count": 80,
+          "p50": 36616.54127250222,
+          "p75": 55213.282479753616,
+          "p90": 64458.356626403205,
+          "p95": 81814.4335446479,
+          "p99": 108251.0715318606,
+          "iqr": 27754.858615002377,
+          "mean": 43381.04299070037,
+          "min": 11941.52043399663,
+          "max": 179361.4270620019
+        },
+        "headers_ms": {
+          "count": 80,
+          "p50": 21142.39660399835,
+          "p75": 36175.69067675322,
+          "p90": 50217.833904697196,
+          "p95": 62689.53799869849,
+          "p99": 69085.70498687286,
+          "iqr": 19221.183229255985,
+          "mean": 27303.880084124463,
+          "min": 2884.3888830015203,
+          "max": 71456.871538001
+        },
+        "completion_tokens": {
+          "count": 80,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 24000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 80,
+            "sum": 24000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 80,
+            "sum": 9760.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 80,
+            "sum": 33760.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 252,
+          "winner_selected_total": 80,
+          "losers_cancelled_total": 160,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 252,
+        "winners": 80,
+        "cancellations": 160,
+        "attempts_per_client": 3.15,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 42,
+            "wins_total": 12,
+            "cancelled_total": 29,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 37,
+            "wins_total": 8,
+            "cancelled_total": 28,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 37,
+            "wins_total": 12,
+            "cancelled_total": 24,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 43,
+            "wins_total": 12,
+            "cancelled_total": 29,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 36,
+            "wins_total": 13,
+            "cancelled_total": 18,
+            "headers_errors_total": 5
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 22,
+            "wins_total": 6,
+            "cancelled_total": 15,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 35,
+            "wins_total": 17,
+            "cancelled_total": 17,
+            "headers_errors_total": 1
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 80,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 29,
+            "errors_total": 3,
+            "prompt_tokens_total": 5514977,
+            "completion_tokens_total": 6722
+          }
+        },
+        "external_inflight": {
+          "sample_count": 240,
+          "median": 3.0,
+          "max": 3.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 703.1326754990005,
+          "wall_clock_duration_s": 703.1326749324799,
+          "requests_per_s": 0.11377653576293471,
+          "successes_per_s": 0.11377653576293471,
+          "started_monotonic_min": 55929.098967306,
+          "ended_monotonic_max": 56635.568854249
+        },
+        "finish_reason_counts": {
+          "length": 80
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 24000.0,
+          "winner_usage_sample_count": 80,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 3.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 160,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 10,
+        "lanes": 4,
+        "request_count": 80,
+        "success_count": 80,
+        "error_count": 0,
+        "status_counts": {
+          "200": 80
+        },
+        "ttft_ms": {
+          "count": 80,
+          "p50": 21130.057491500338,
+          "p75": 31990.513384500446,
+          "p90": 38401.57913610456,
+          "p95": 54939.107572649285,
+          "p99": 70354.92681037009,
+          "iqr": 15901.343858498876,
+          "mean": 25740.51622788811,
+          "min": 8910.380093002459,
+          "max": 70772.82803900016
+        },
+        "total_ms": {
+          "count": 80,
+          "p50": 38312.336147999304,
+          "p75": 49539.382826751535,
+          "p90": 65635.07810200026,
+          "p95": 75700.80546520076,
+          "p99": 88929.66917166428,
+          "iqr": 20574.812760001805,
+          "mean": 41508.95531946326,
+          "min": 19261.040306999348,
+          "max": 89174.8599279963
+        },
+        "headers_ms": {
+          "count": 80,
+          "p50": 21129.929387498123,
+          "p75": 31990.409597998223,
+          "p90": 38401.50674100224,
+          "p95": 54939.02501414885,
+          "p99": 70354.80985107373,
+          "iqr": 15901.367047001258,
+          "mean": 25740.400578125264,
+          "min": 8910.275403002743,
+          "max": 70772.70363000571
+        },
+        "completion_tokens": {
+          "count": 80,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 24000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 80,
+            "sum": 24000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 80,
+            "sum": 9760.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 80,
+            "sum": 33760.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 333,
+          "winner_selected_total": 80,
+          "losers_cancelled_total": 240,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 0
+        },
+        "attempts": 333,
+        "winners": 80,
+        "cancellations": 240,
+        "attempts_per_client": 4.1625,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 41,
+            "wins_total": 7,
+            "cancelled_total": 32,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 43,
+            "wins_total": 12,
+            "cancelled_total": 28,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 41,
+            "wins_total": 6,
+            "cancelled_total": 32,
+            "headers_errors_total": 3
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 36,
+            "wins_total": 8,
+            "cancelled_total": 28,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 34,
+            "wins_total": 9,
+            "cancelled_total": 23,
+            "headers_errors_total": 2
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 33,
+            "wins_total": 7,
+            "cancelled_total": 25,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-ph01": {
+            "attempts_total": 40,
+            "wins_total": 13,
+            "cancelled_total": 26,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-thailand01": {
+            "attempts_total": 32,
+            "wins_total": 10,
+            "cancelled_total": 21,
+            "headers_errors_total": 1
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 33,
+            "wins_total": 8,
+            "cancelled_total": 25,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 80,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 24,
+            "errors_total": 2,
+            "prompt_tokens_total": 4477974,
+            "completion_tokens_total": 4430
+          }
+        },
+        "external_inflight": {
+          "sample_count": 211,
+          "median": 3.0,
+          "max": 4.0
+        },
+        "queue_wait_delta": 0,
+        "queue_snapshot_max": 0.0,
+        "throughput": {
+          "wall_duration_s": 553.3634137660047,
+          "wall_clock_duration_s": 553.3634133338928,
+          "requests_per_s": 0.1445704540810658,
+          "successes_per_s": 0.1445704540810658,
+          "started_monotonic_min": 58359.181098117,
+          "ended_monotonic_max": 58913.902509524
+        },
+        "finish_reason_counts": {
+          "length": 80
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 24000.0,
+          "winner_usage_sample_count": 80,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 4.0,
+          "external_inflight_saturated": false,
+          "queue_growth": false,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 131,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 0.0,
+            "wrapper_queue_wait_delta": 0.0
+          }
+        }
+      },
+      {
+        "concurrency": 10,
+        "lanes": 5,
+        "request_count": 80,
+        "success_count": 80,
+        "error_count": 0,
+        "status_counts": {
+          "200": 80
+        },
+        "ttft_ms": {
+          "count": 80,
+          "p50": 22228.413397500844,
+          "p75": 35481.94309125029,
+          "p90": 42525.03978340101,
+          "p95": 44841.94478039753,
+          "p99": 61788.76534926974,
+          "iqr": 18453.295485500348,
+          "mean": 26237.07920222478,
+          "min": 6693.106682992948,
+          "max": 79551.38706599973
+        },
+        "total_ms": {
+          "count": 80,
+          "p50": 37468.44980649621,
+          "p75": 50571.8368950038,
+          "p90": 59096.74154649765,
+          "p95": 68584.93180594742,
+          "p99": 78169.61897376833,
+          "iqr": 21601.29406350461,
+          "mean": 40488.02882747514,
+          "min": 15465.8770659953,
+          "max": 102513.54705500125
+        },
+        "headers_ms": {
+          "count": 80,
+          "p50": 22228.34307750236,
+          "p75": 35481.823202999294,
+          "p90": 42524.948298300296,
+          "p95": 44841.76323189567,
+          "p99": 61788.637742569335,
+          "iqr": 18453.37166825084,
+          "mean": 26236.95239058725,
+          "min": 6692.926402000012,
+          "max": 79551.2955860031
+        },
+        "completion_tokens": {
+          "count": 80,
+          "p50": 300.0,
+          "p75": 300.0,
+          "p90": 300.0,
+          "p95": 300.0,
+          "p99": 300.0,
+          "iqr": 0.0,
+          "mean": 300.0,
+          "min": 300.0,
+          "max": 300.0
+        },
+        "completion_tokens_total": 24000.0,
+        "usage": {
+          "completion_tokens": {
+            "count": 80,
+            "sum": 24000.0,
+            "mean": 300.0
+          },
+          "prompt_tokens": {
+            "count": 80,
+            "sum": 9760.0,
+            "mean": 122.0
+          },
+          "total_tokens": {
+            "count": 80,
+            "sum": 33760.0,
+            "mean": 422.0
+          }
+        },
+        "counters": {
+          "attempts_total": 400,
+          "winner_selected_total": 80,
+          "losers_cancelled_total": 320,
+          "headers_errors_total": 0,
+          "routes_total": 0,
+          "queue_waits_total": 8
+        },
+        "attempts": 400,
+        "winners": 80,
+        "cancellations": 320,
+        "attempts_per_client": 5.0,
+        "cost_record_count": 8,
+        "nodes": {
+          "kimi-k3.1-pro-hk01": {
+            "attempts_total": 46,
+            "wins_total": 8,
+            "cancelled_total": 38,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk02": {
+            "attempts_total": 50,
+            "wins_total": 6,
+            "cancelled_total": 44,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk03": {
+            "attempts_total": 47,
+            "wins_total": 11,
+            "cancelled_total": 36,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk04": {
+            "attempts_total": 45,
+            "wins_total": 6,
+            "cancelled_total": 39,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-hk05": {
+            "attempts_total": 48,
+            "wins_total": 9,
+            "cancelled_total": 39,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-malaysia01": {
+            "attempts_total": 41,
+            "wins_total": 9,
+            "cancelled_total": 32,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-ph01": {
+            "attempts_total": 41,
+            "wins_total": 12,
+            "cancelled_total": 29,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-thailand01": {
+            "attempts_total": 40,
+            "wins_total": 10,
+            "cancelled_total": 30,
+            "headers_errors_total": 0
+          },
+          "kimi-k3.1-pro-vietnam01": {
+            "attempts_total": 42,
+            "wins_total": 9,
+            "cancelled_total": 33,
+            "headers_errors_total": 0
+          }
+        },
+        "observed_aggregate_deltas": {
+          "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+          "wrapper": {
+            "requests_total": 80,
+            "errors_total": 0,
+            "prompt_tokens_total": 0,
+            "completion_tokens_total": 0
+          },
+          "production": {
+            "requests_total": 19,
+            "errors_total": 2,
+            "prompt_tokens_total": 2712762,
+            "completion_tokens_total": 3240
+          }
+        },
+        "external_inflight": {
+          "sample_count": 209,
+          "median": 3.0,
+          "max": 5.0
+        },
+        "queue_wait_delta": 8,
+        "queue_snapshot_max": 1.0,
+        "throughput": {
+          "wall_duration_s": 553.8993645299925,
+          "wall_clock_duration_s": 553.8993639945984,
+          "requests_per_s": 0.1444305682998634,
+          "successes_per_s": 0.1444305682998634,
+          "started_monotonic_min": 60378.756351817,
+          "ended_monotonic_max": 60934.171603739
+        },
+        "finish_reason_counts": {
+          "length": 80
+        },
+        "token_accounting": {
+          "status": "winner_observed_loser_unavailable",
+          "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+          "winner_completion_tokens": 24000.0,
+          "winner_usage_sample_count": 80,
+          "loser_completion_tokens": null,
+          "wrapper_completion_tokens_observed_upper_context": 0,
+          "cancelling_does_not_imply_zero_upstream_tokens": true
+        },
+        "saturation": {
+          "external_inflight_threshold": 45,
+          "max_external_inflight": 5.0,
+          "external_inflight_saturated": false,
+          "queue_growth": true,
+          "non_200_count": 0,
+          "non_200": false,
+          "queue": {
+            "snapshot_count": 129,
+            "router_queued_start": 0.0,
+            "router_queued_end": 0.0,
+            "router_queued_max": 1.0,
+            "wrapper_queue_wait_delta": 8.0
+          }
+        }
+      }
+    ]
+  },
+  "benefit_contrasts": [
+    {
+      "concurrency": 3,
+      "lanes": 2,
+      "baseline_lanes": 1,
+      "ratio_interpretation": "enabled / disabled; values below 1 favor racing",
+      "pair_count": 12,
+      "cell_aggregation": "median raw value per (concurrency, block, rep, lanes), then log ratio",
+      "missing_pair_count": 0,
+      "incomplete_timing_pair_count": 0,
+      "ttft": {
+        "pair_count": 11,
+        "geometric_mean_ratio": 0.6187469504377556,
+        "ci95_low": 0.45745406497812835,
+        "ci95_high": 0.8325512984958134,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -17808.404065497598,
+        "win_fraction": 0.7272727272727273
+      },
+      "total": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.8698290544180256,
+        "ci95_low": 0.6626942543634184,
+        "ci95_high": 1.1859332673850524,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -13861.97866574912,
+        "win_fraction": 0.6666666666666666
+      }
+    },
+    {
+      "concurrency": 3,
+      "lanes": 3,
+      "baseline_lanes": 1,
+      "ratio_interpretation": "enabled / disabled; values below 1 favor racing",
+      "pair_count": 12,
+      "cell_aggregation": "median raw value per (concurrency, block, rep, lanes), then log ratio",
+      "missing_pair_count": 0,
+      "incomplete_timing_pair_count": 0,
+      "ttft": {
+        "pair_count": 11,
+        "geometric_mean_ratio": 0.689441127106701,
+        "ci95_low": 0.5549672154353615,
+        "ci95_high": 0.8587268116694564,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -12381.023259498761,
+        "win_fraction": 0.8181818181818182
+      },
+      "total": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.8226716858006798,
+        "ci95_low": 0.7052853359753163,
+        "ci95_high": 0.9666048239026384,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -9781.529747497189,
+        "win_fraction": 0.75
+      }
+    },
+    {
+      "concurrency": 3,
+      "lanes": 4,
+      "baseline_lanes": 1,
+      "ratio_interpretation": "enabled / disabled; values below 1 favor racing",
+      "pair_count": 12,
+      "cell_aggregation": "median raw value per (concurrency, block, rep, lanes), then log ratio",
+      "missing_pair_count": 0,
+      "incomplete_timing_pair_count": 0,
+      "ttft": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.6453707785884418,
+        "ci95_low": 0.4795294331119708,
+        "ci95_high": 0.9248361456349656,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -11817.795009499605,
+        "win_fraction": 0.9166666666666666
+      },
+      "total": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.8188161717202134,
+        "ci95_low": 0.6572006776281871,
+        "ci95_high": 1.0626286631922923,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -9604.862564501673,
+        "win_fraction": 0.8333333333333334
+      }
+    },
+    {
+      "concurrency": 3,
+      "lanes": 5,
+      "baseline_lanes": 1,
+      "ratio_interpretation": "enabled / disabled; values below 1 favor racing",
+      "pair_count": 12,
+      "cell_aggregation": "median raw value per (concurrency, block, rep, lanes), then log ratio",
+      "missing_pair_count": 0,
+      "incomplete_timing_pair_count": 0,
+      "ttft": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.5095289157400814,
+        "ci95_low": 0.3965512691584648,
+        "ci95_high": 0.6442113886131133,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -15935.822421752164,
+        "win_fraction": 1.0
+      },
+      "total": {
+        "pair_count": 12,
+        "geometric_mean_ratio": 0.7382318522674013,
+        "ci95_low": 0.5930614944330783,
+        "ci95_high": 0.9558369144873737,
+        "bootstrap_samples": 2000,
+        "median_paired_delta_ms": -15267.131790747953,
+        "win_fraction": 0.8333333333333334
+      }
+    }
+  ],
+  "stability_error_taxonomy": {
+    "server_error": 16
+  },
+  "overall": {
+    "benefit": {
+      "request_count": 216,
+      "success_count": 194,
+      "error_count": 22,
+      "status_counts": {
+        "200": 194,
+        "503": 21,
+        "504": 1
+      },
+      "ttft_ms": {
+        "count": 194,
+        "p50": 24070.580120001978,
+        "p75": 35669.53856025066,
+        "p90": 55397.19741330264,
+        "p95": 71917.29444774862,
+        "p99": 111206.45689395256,
+        "iqr": 18791.04121124874,
+        "mean": 30088.3840810517,
+        "min": 4599.790200001735,
+        "max": 116570.29457200406
+      },
+      "total_ms": {
+        "count": 216,
+        "p50": 40955.75105749958,
+        "p75": 53777.43583799929,
+        "p90": 74904.20392799933,
+        "p95": 89392.99947875043,
+        "p99": 117340.27467530139,
+        "iqr": 23763.195804252973,
+        "mean": 45643.50863377776,
+        "min": 13465.756544996111,
+        "max": 133093.44237700134
+      },
+      "headers_ms": {
+        "count": 216,
+        "p50": 23636.23868549621,
+        "p75": 35668.50270550094,
+        "p90": 55596.66976350127,
+        "p95": 68790.66614824842,
+        "p99": 109093.24210405131,
+        "iqr": 18770.63575250395,
+        "mean": 29897.046831879514,
+        "min": 4599.592094004038,
+        "max": 116570.11805300135
+      },
+      "completion_tokens": {
+        "count": 194,
+        "p50": 300.0,
+        "p75": 300.0,
+        "p90": 300.0,
+        "p95": 300.0,
+        "p99": 300.0,
+        "iqr": 0.0,
+        "mean": 300.0,
+        "min": 300.0,
+        "max": 300.0
+      },
+      "completion_tokens_total": 58200.0,
+      "usage": {
+        "completion_tokens": {
+          "count": 194,
+          "sum": 58200.0,
+          "mean": 300.0
+        },
+        "prompt_tokens": {
+          "count": 194,
+          "sum": 23668.0,
+          "mean": 122.0
+        },
+        "total_tokens": {
+          "count": 194,
+          "sum": 81868.0,
+          "mean": 422.0
+        }
+      },
+      "counters": {
+        "attempts_total": 571,
+        "winner_selected_total": 132,
+        "losers_cancelled_total": 332,
+        "headers_errors_total": 0,
+        "routes_total": 0,
+        "queue_waits_total": 0
+      },
+      "attempts": 571,
+      "winners": 132,
+      "cancellations": 332,
+      "attempts_per_client": 2.6435185185185186,
+      "cost_record_count": 72,
+      "nodes": {
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 112,
+          "wins_total": 31,
+          "cancelled_total": 62,
+          "headers_errors_total": 20
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 119,
+          "wins_total": 30,
+          "cancelled_total": 63,
+          "headers_errors_total": 27
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 91,
+          "wins_total": 22,
+          "cancelled_total": 52,
+          "headers_errors_total": 17
+        },
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 46,
+          "wins_total": 14,
+          "cancelled_total": 18,
+          "headers_errors_total": 15
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 38,
+          "wins_total": 9,
+          "cancelled_total": 16,
+          "headers_errors_total": 14
+        },
+        "kimi-k3.1-pro-jp01": {
+          "attempts_total": 83,
+          "wins_total": 6,
+          "cancelled_total": 70,
+          "headers_errors_total": 43
+        },
+        "kimi-k3.1-pro-vietnam01": {
+          "attempts_total": 82,
+          "wins_total": 20,
+          "cancelled_total": 51,
+          "headers_errors_total": 11
+        }
+      },
+      "observed_aggregate_deltas": {
+        "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+        "wrapper": {
+          "requests_total": 216,
+          "errors_total": 22,
+          "prompt_tokens_total": 0,
+          "completion_tokens_total": 0
+        },
+        "production": {
+          "requests_total": 671,
+          "errors_total": 64,
+          "prompt_tokens_total": 48281509,
+          "completion_tokens_total": 539077
+        }
+      },
+      "external_inflight": {
+        "sample_count": 1296,
+        "median": 6.0,
+        "max": 12.0
+      },
+      "queue_wait_delta": 0,
+      "queue_snapshot_max": 0.0,
+      "throughput": {
+        "wall_duration_s": 4501.525847898956,
+        "wall_clock_duration_s": 4501.525869369507,
+        "requests_per_s": 0.04798372980593145,
+        "successes_per_s": 0.043096498066438435,
+        "started_monotonic_min": 39151.85898655,
+        "ended_monotonic_max": 43683.013407419
+      },
+      "finish_reason_counts": {
+        "length": 194
+      },
+      "token_accounting": {
+        "status": "winner_observed_loser_unavailable",
+        "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+        "winner_completion_tokens": 58200.0,
+        "winner_usage_sample_count": 194,
+        "loser_completion_tokens": null,
+        "wrapper_completion_tokens_observed_upper_context": 0,
+        "cancelling_does_not_imply_zero_upstream_tokens": true
+      },
+      "saturation": {
+        "external_inflight_threshold": 45,
+        "max_external_inflight": 12.0,
+        "external_inflight_saturated": false,
+        "queue_growth": false,
+        "non_200_count": 22,
+        "non_200": true,
+        "queue": {
+          "snapshot_count": 1080,
+          "router_queued_start": 0.0,
+          "router_queued_end": 0.0,
+          "router_queued_max": 0.0,
+          "wrapper_queue_wait_delta": 0.0
+        }
+      }
+    },
+    "stability": {
+      "request_count": 1040,
+      "success_count": 1024,
+      "error_count": 16,
+      "status_counts": {
+        "200": 1024,
+        "503": 16
+      },
+      "ttft_ms": {
+        "count": 1024,
+        "p50": 24184.412324495497,
+        "p75": 39431.76605975532,
+        "p90": 61926.66440920366,
+        "p95": 74492.4624559516,
+        "p99": 108650.43849077991,
+        "iqr": 22260.760455254058,
+        "mean": 31576.240403155225,
+        "min": 2100.993430998642,
+        "max": 138925.20661199524
+      },
+      "total_ms": {
+        "count": 1040,
+        "p50": 42344.29808350251,
+        "p75": 60605.556803498985,
+        "p90": 84021.7920572999,
+        "p95": 101594.89645715254,
+        "p99": 138529.1512322784,
+        "iqr": 30179.249921498922,
+        "mean": 49380.03338742399,
+        "min": 8720.860134999384,
+        "max": 238874.47744099336
+      },
+      "headers_ms": {
+        "count": 1040,
+        "p50": 24596.988541496103,
+        "p75": 40078.05076400291,
+        "p90": 66411.17062719713,
+        "p95": 83221.29644850534,
+        "p99": 109624.17409833326,
+        "iqr": 22804.114050752105,
+        "mean": 32751.779090662378,
+        "min": 2100.836111996614,
+        "max": 138925.05128299672
+      },
+      "completion_tokens": {
+        "count": 1024,
+        "p50": 300.0,
+        "p75": 300.0,
+        "p90": 300.0,
+        "p95": 300.0,
+        "p99": 300.0,
+        "iqr": 0.0,
+        "mean": 300.0,
+        "min": 300.0,
+        "max": 300.0
+      },
+      "completion_tokens_total": 307200.0,
+      "usage": {
+        "completion_tokens": {
+          "count": 1024,
+          "sum": 307200.0,
+          "mean": 300.0
+        },
+        "prompt_tokens": {
+          "count": 1024,
+          "sum": 124928.0,
+          "mean": 122.0
+        },
+        "total_tokens": {
+          "count": 1024,
+          "sum": 432128.0,
+          "mean": 422.0
+        }
+      },
+      "counters": {
+        "attempts_total": 3055,
+        "winner_selected_total": 830,
+        "losers_cancelled_total": 2078,
+        "headers_errors_total": 0,
+        "routes_total": 0,
+        "queue_waits_total": 8
+      },
+      "attempts": 3055,
+      "winners": 830,
+      "cancellations": 2078,
+      "attempts_per_client": 2.9375,
+      "cost_record_count": 200,
+      "nodes": {
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 513,
+          "wins_total": 155,
+          "cancelled_total": 333,
+          "headers_errors_total": 25
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 493,
+          "wins_total": 126,
+          "cancelled_total": 340,
+          "headers_errors_total": 27
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 459,
+          "wins_total": 127,
+          "cancelled_total": 305,
+          "headers_errors_total": 27
+        },
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 433,
+          "wins_total": 114,
+          "cancelled_total": 290,
+          "headers_errors_total": 29
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 407,
+          "wins_total": 120,
+          "cancelled_total": 261,
+          "headers_errors_total": 26
+        },
+        "kimi-k3.1-pro-malaysia01": {
+          "attempts_total": 160,
+          "wins_total": 33,
+          "cancelled_total": 125,
+          "headers_errors_total": 2
+        },
+        "kimi-k3.1-pro-ph01": {
+          "attempts_total": 138,
+          "wins_total": 32,
+          "cancelled_total": 104,
+          "headers_errors_total": 2
+        },
+        "kimi-k3.1-pro-thailand01": {
+          "attempts_total": 121,
+          "wins_total": 28,
+          "cancelled_total": 92,
+          "headers_errors_total": 1
+        },
+        "kimi-k3.1-pro-vietnam01": {
+          "attempts_total": 331,
+          "wins_total": 95,
+          "cancelled_total": 228,
+          "headers_errors_total": 10
+        }
+      },
+      "observed_aggregate_deltas": {
+        "attribution": "upper/context; includes unrelated shared production traffic and is not exact lane usage",
+        "wrapper": {
+          "requests_total": 1040,
+          "errors_total": 16,
+          "prompt_tokens_total": 0,
+          "completion_tokens_total": 0
+        },
+        "production": {
+          "requests_total": 1303,
+          "errors_total": 154,
+          "prompt_tokens_total": 145280497,
+          "completion_tokens_total": 450930
+        }
+      },
+      "external_inflight": {
+        "sample_count": 4420,
+        "median": 6.0,
+        "max": 15.0
+      },
+      "queue_wait_delta": 8,
+      "queue_snapshot_max": 1.0,
+      "throughput": {
+        "wall_duration_s": 14363.210632016016,
+        "wall_clock_duration_s": 14363.210620880127,
+        "requests_per_s": 0.07240720940774965,
+        "successes_per_s": 0.07129325233993812,
+        "started_monotonic_min": 43683.142102583,
+        "ended_monotonic_max": 60934.171603739
+      },
+      "finish_reason_counts": {
+        "length": 1024
+      },
+      "token_accounting": {
+        "status": "winner_observed_loser_unavailable",
+        "reason": "Returned-stream usage is exact winner usage; aggregate wrapper deltas include shared traffic and do not identify cancelled-loser usage.",
+        "winner_completion_tokens": 307200.0,
+        "winner_usage_sample_count": 1024,
+        "loser_completion_tokens": null,
+        "wrapper_completion_tokens_observed_upper_context": 0,
+        "cancelling_does_not_imply_zero_upstream_tokens": true
+      },
+      "saturation": {
+        "external_inflight_threshold": 45,
+        "max_external_inflight": 15.0,
+        "external_inflight_saturated": false,
+        "queue_growth": true,
+        "non_200_count": 16,
+        "non_200": true,
+        "queue": {
+          "snapshot_count": 3380,
+          "router_queued_start": 0.0,
+          "router_queued_end": 0.0,
+          "router_queued_max": 1.0,
+          "wrapper_queue_wait_delta": 8.0
+        }
+      },
+      "error_taxonomy": {
+        "server_error": 16
+      }
+    }
+  },
+  "limitations": [
+    "Requests share production wrappers and upstream capacity; measurements include interference outside the race implementation.",
+    "Ramp cells run sequentially, so time-varying load, caches, and upstream health can confound lane comparisons.",
+    "Paired lane contrasts are observational estimates, not randomized causal effects; missing pairs use complete pairs only.",
+    "Race counters come from cell or phase cost records; concurrent requests do not have attributable per-request counter deltas.",
+    "Wrapper token deltas include unrelated production traffic and are observed aggregate upper/context values, not exact lane-token attribution.",
+    "Returned-stream usage measures winner tokens; cancelled-loser token usage is not separately observed and remains null.",
+    "Bootstrap intervals quantify resampling variability across observed request blocks, not upstream model or workload variability."
+  ],
+  "export": {
+    "completed_cells": 272,
+    "request_records": 1256,
+    "cost_records": 272,
+    "snapshots": 4460,
+    "checkpoint_updated_at": "2026-12-06T18:49:48.875383+00:00",
+    "committed_attempts": {}
+  }
+}
