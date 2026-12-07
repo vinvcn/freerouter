@@ -465,7 +465,17 @@ scripts/nim-stack.sh status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 restart
 scripts/nim-stack.sh list   # one line per instance: port, proxy, unit states, health
+scripts/nim-stack.sh maintenance on      # reject new Router business traffic
+scripts/nim-stack.sh maintenance status  # persistent fence state only
+scripts/nim-stack.sh maintenance off     # explicitly resume business traffic
 ```
+
+The maintenance command controls the single unified Router, not `--instance`.
+Enabling the fence leaves in-flight requests running; poll `GET /metrics` until
+`active_requests=0`, then restart Router/wrappers. It does not stop Chrome or
+alter model lifecycle. A fence survives Router restart, so `off` is always an
+explicit recovery step. The default control URL is `http://127.0.0.1:8011`; a
+non-default local deployment may set `NIM_ROUTER_URL` to another loopback URL.
 
 `restart` restarts only the wrapper by default; set `NIM_RESTART_CHROME=1`
 to restart Chrome too. Chrome launcher logs: `journalctl --user -u
@@ -600,7 +610,28 @@ The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 
 Router control is an internal endpoint, not part of the OpenAI API:
 `POST 127.0.0.1:8011/control/lifecycle` accepts the controller's model/node
-state and is loopback-only.
+state and is loopback-only. `GET/POST /control/maintenance` requires a direct
+loopback peer and loopback Host (ProxyHeaders are disabled), rejects cross-site
+browser requests and DNS-rebinding Hosts, and accepts POST only as
+`application/json` with exactly `{"enabled": true}` or `{"enabled": false}`.
+
+While enabled, new business chat requests return HTTP 503 with error code
+`router_maintenance` and `Retry-After: 5`, without entering request/error/TPS
+metrics, routing queues or usage events. Existing streams finish normally;
+health, metrics, background monitor probes and Lifecycle control remain
+available. Router monitor probes call wrappers directly; a per-node probe key
+never bypasses the Router HTTP fence or hides business traffic from metrics.
+State is atomically persisted with mode 0600 at
+`~/.local/share/nim-openai/router-maintenance.json` (override with
+`NIM_ROUTER_MAINTENANCE_STATE` / `--router-maintenance-state`). Every
+transition is appended to a durable JSON-lines journal before its atomic
+snapshot commit; startup replays the last complete intent, while corrupt or
+incomplete evidence fails closed. A process lock prevents a second Router
+from sharing the state file. An unreadable, missing-after-use or unwritable
+state returns `degraded: true` and rejects further transitions until storage
+is repaired and the Router restarted. Do not delete state/journal files to
+force traffic open. A total storage failure that leaves no durable trace
+cannot be reconstructed after restart; degraded status is a stop signal.
 
 Tests:
 
@@ -929,7 +960,9 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   reads `NIM_API_KEYS` from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`).
   OpenCode Go credentials remain dashboard-owned. The repository includes a
   blank template at `config/router.env.example`; keep the real file mode `0600`
-  outside git. Wrappers keep their own Clash listener.
+  outside git. Wrappers keep their own Clash listener. The maintenance state
+  lives under `~/.local/share/nim-openai/`, never inside a versioned release;
+  it is loaded synchronously before the new Router process accepts traffic.
 
 Verified live on 2026-11-10: `/v1/models` lists all four instances;
 non-stream default model → PH01 (`好的`, 114 tokens); stream via
