@@ -2,7 +2,22 @@ from __future__ import annotations
 
 import json
 
-from nim_openai.sse import parse_sse_lines
+from nim_openai.sse import observe_sse_event, parse_sse_lines
+
+
+def test_observe_complete_event_surfaces_malformed_json() -> None:
+    error, usage = observe_sse_event(b'data: {"choices": [broken}\n\n')
+    assert error is not None
+    assert "malformed" in error
+    assert usage is None
+
+
+def test_observe_complete_event_preserves_valid_usage() -> None:
+    error, usage = observe_sse_event(
+        b'data: {"choices":[],"usage":{"completion_tokens":3}}\n\n'
+    )
+    assert error is None
+    assert usage == {"completion_tokens": 3}
 
 
 def test_parse_captured_tool_call_stream() -> None:

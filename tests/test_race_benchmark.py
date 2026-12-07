@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from scripts.race_benchmark import JsonlStore, export_committed, stream_request
+from scripts.race_benchmark import MODEL, Benchmark, JsonlStore, export_committed, stream_request
 from scripts.race_benchmark_analysis import analyze
 from scripts.race_benchmark_render import _progress_section, _scan_requests
 
@@ -17,14 +17,43 @@ CELL = {
     "experiment": "benefit", "concurrency": 3, "lanes": 2,
     "block": 1, "rep": 1, "cell_id": "benefit-c3-b01-p1-n2",
 }
+CELL_FIELDS = ("experiment", "concurrency", "lanes", "block", "rep")
+
+
+def request_records(cell: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {"record_type": "request", **cell, "sequence": sequence}
+        for sequence in range(cell["concurrency"])
+    ]
+
+
+def cost_record(cell: dict[str, Any]) -> dict[str, Any]:
+    return {"record_type": "cost", **cell}
+
+
+def test_recovery_rejects_partial_requests_with_matching_cost(tmp_path: Path) -> None:
+    cell = {**CELL, "attempt_id": "a1"}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(cell)[:-1])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(cell)])
+    with pytest.raises(RuntimeError, match="request sequence"):
+        JsonlStore(tmp_path, {})
+
+
+def test_recovery_rejects_reversed_attempts_with_one_cost(tmp_path: Path) -> None:
+    old = {**CELL, "attempt_id": "old"}
+    new = {**CELL, "attempt_id": "new"}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(old) + request_records(new))
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(old)])
+    with pytest.raises(RuntimeError, match="ambiguous recoverable attempts"):
+        JsonlStore(tmp_path, {})
 
 
 def test_checkpoint_recovers_cost_and_rejects_changed_config(tmp_path: Path) -> None:
     config = {"max_tokens": 300, "stability_reps": 8}
     store = JsonlStore(tmp_path, config)
-    request = {"record_type": "request", "cell_id": "finished", "attempt_id": "a1"}
-    asyncio.run(store.append_requests([request]))
-    asyncio.run(store.append_cost({"record_type": "cost", "cell_id": "finished", "attempt_id": "a1"}))
+    cell = {**CELL, "cell_id": "finished", "attempt_id": "a1"}
+    asyncio.run(store.append_requests(request_records(cell)))
+    asyncio.run(store.append_cost(cost_record(cell)))
     # Simulate a crash between the durable cost append and checkpoint rename.
     JsonlStore._write_json(tmp_path / "checkpoint.json", {
         "schema_version": 1, "completed_cells": [], "resumed_cells": [],
@@ -37,17 +66,93 @@ def test_checkpoint_recovers_cost_and_rejects_changed_config(tmp_path: Path) -> 
 
 def test_export_excludes_partial_cells_and_empty_race_model(tmp_path: Path) -> None:
     store = JsonlStore(tmp_path, {"max_tokens": 300})
+    complete = {**CELL, "cell_id": "complete"}
     asyncio.run(store.append_requests([
-        {"record_type": "request", "cell_id": "complete"},
+        *request_records(complete),
         {"record_type": "request", "cell_id": "partial"},
     ]))
-    asyncio.run(store.append_cost({"record_type": "cost", "cell_id": "complete"}))
-    asyncio.run(store.commit({"cell_id": "complete"}, resumed=False))
+    asyncio.run(store.append_cost(cost_record(complete)))
+    asyncio.run(store.commit(complete, resumed=False))
     assert store.resumed_cells == []
     export_committed(tmp_path)
     records = json.loads((tmp_path / "committed-records.json").read_text())
     assert {record["cell_id"] for record in records} == {"complete"}
-    assert len(records) == 2
+    assert len(records) == 4
+
+
+def test_export_independently_rejects_incomplete_cardinality(tmp_path: Path) -> None:
+    cell = {**CELL, "cell_id": "cell", "attempt_id": "a1"}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(cell)[:-1])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(cell)])
+    JsonlStore._write_json(tmp_path / "checkpoint.json", {
+        "completed_cells": ["cell"], "committed_attempts": {"cell": "a1"},
+    })
+    with pytest.raises(RuntimeError, match="request sequence"):
+        export_committed(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("sequences", "match"),
+    [
+        ([0, 0, 2], "request sequence"),
+        ([0, 1, 3], "request sequence"),
+        ([0, 1], "request sequence"),
+        ([0, 1, 2, 3], "request sequence"),
+    ],
+)
+def test_recovery_rejects_invalid_request_sequences(
+    tmp_path: Path, sequences: list[int], match: str,
+) -> None:
+    cell = {**CELL, "attempt_id": "a1"}
+    requests = request_records(cell)
+    for record, sequence in zip(requests, sequences):
+        record["sequence"] = sequence
+    if len(sequences) > len(requests):
+        requests.append({**requests[-1], "sequence": sequences[-1]})
+    JsonlStore._append(tmp_path / "requests.jsonl", requests[:len(sequences)])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(cell)])
+    with pytest.raises(RuntimeError, match=match):
+        JsonlStore(tmp_path, {})
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("experiment", "stability", "configuration differs"),
+        ("lanes", 4, "configuration differs"),
+        ("block", 2, "configuration differs"),
+        ("rep", 2, "configuration differs"),
+        ("concurrency", 4, "configuration differs"),
+        ("concurrency", 0, "positive integer"),
+        ("concurrency", 2.5, "positive integer"),
+    ],
+)
+def test_recovery_rejects_inconsistent_request_cost_config(
+    tmp_path: Path, field: str, value: Any, match: str,
+) -> None:
+    cell = {**CELL, "attempt_id": "a1"}
+    requests = request_records(cell)
+    if field == "concurrency" and (isinstance(value, float) or value <= 0):
+        cost = {**cost_record(cell), field: value}
+        requests = [{**record, field: value} for record in requests]
+    else:
+        requests[0][field] = value
+        cost = cost_record(cell)
+    JsonlStore._append(tmp_path / "requests.jsonl", requests)
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost])
+    with pytest.raises(RuntimeError, match=match):
+        JsonlStore(tmp_path, {})
+
+
+def test_commit_rejects_requests_from_other_attempt_before_marking_cell(tmp_path: Path) -> None:
+    store = JsonlStore(tmp_path, {})
+    cell = {**CELL, "cell_id": "cell", "attempt_id": "new"}
+    asyncio.run(store.append_requests(request_records(cell)))
+    asyncio.run(store.append_cost({**cost_record(cell), "attempt_id": "old"}))
+    with pytest.raises(RuntimeError, match="exactly one matching cost"):
+        asyncio.run(store.commit(cell, resumed=False))
+    assert store.completed == set()
+    assert not (tmp_path / "committed-records.json").exists()
 
 
 def test_commit_rejects_duplicate_cost_without_marking_cell(tmp_path: Path) -> None:
@@ -68,21 +173,19 @@ def test_bare_cost_is_not_recovered_without_requests(tmp_path: Path) -> None:
 
 def test_export_keeps_only_committed_attempt(tmp_path: Path) -> None:
     store = JsonlStore(tmp_path, {})
-    for attempt in ("old", "new"):
-        for name in ("requests.jsonl", "costs.jsonl", "snapshots.jsonl"):
-            JsonlStore._append(tmp_path / name, [{
-                "record_type": "cost" if name == "costs.jsonl" else "request",
-                "cell_id": "cell", "attempt_id": attempt,
-            }])
-    asyncio.run(store.append_cost({
-        "record_type": "cost", "cell_id": "cell", "attempt_id": "old",
-    }))
-    asyncio.run(store.commit({"cell_id": "cell", "attempt_id": "new"}, resumed=True))
+    old = {**CELL, "cell_id": "cell", "attempt_id": "old"}
+    new = {**old, "attempt_id": "new"}
+    for cell in (old, new):
+        JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(cell)])
+        JsonlStore._append(tmp_path / "snapshots.jsonl", [{"record_type": "snapshot", **cell}])
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(new))
+    asyncio.run(store.append_cost(cost_record(old)))
+    asyncio.run(store.commit(new, resumed=True))
     export_committed(tmp_path)
     records = json.loads((tmp_path / "committed-records.json").read_text())
     snapshots = json.loads((tmp_path / "committed-snapshots.json").read_text())
     assert [(r["record_type"], r["attempt_id"]) for r in records] == [
-        ("request", "new"), ("cost", "new"),
+        *(("request", "new") for _ in range(3)), ("cost", "new"),
     ]
     assert [r["attempt_id"] for r in snapshots] == ["new"]
     assert store.resumed_cells == ["cell"]
@@ -90,24 +193,23 @@ def test_export_keeps_only_committed_attempt(tmp_path: Path) -> None:
 
 def test_recovery_matches_new_attempt_and_preserves_legacy(tmp_path: Path) -> None:
     JsonlStore(tmp_path, {})
-    for name in ("requests.jsonl", "costs.jsonl", "snapshots.jsonl"):
-        JsonlStore._append(tmp_path / name, [{
-            "record_type": "cost" if name == "costs.jsonl" else "request",
-            "cell_id": "new", "attempt_id": "a1",
-        }])
+    new_cell = {**CELL, "cell_id": "new", "attempt_id": "a1"}
+    legacy_cell = {**CELL, "cell_id": "legacy"}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(new_cell))
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(new_cell)])
+    JsonlStore._append(tmp_path / "snapshots.jsonl", [{"record_type": "snapshot", **new_cell}])
     JsonlStore._append(tmp_path / "requests.jsonl", [
-        {"record_type": "request", "cell_id": "new", "attempt_id": "old"},
-        {"record_type": "request", "cell_id": "legacy"},
+        {"record_type": "request", **CELL, "cell_id": "new", "attempt_id": "old", "sequence": 0},
+        *request_records(legacy_cell),
     ])
-    JsonlStore._append(tmp_path / "costs.jsonl", [{"record_type": "cost", "cell_id": "legacy"}])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(legacy_cell)])
     JsonlStore._write_json(tmp_path / "checkpoint.json", {"completed_cells": [], "resumed_cells": []})
     recovered = JsonlStore(tmp_path, {})
     assert recovered.committed_attempts == {"new": "a1", "legacy": "legacy"}
     export_committed(tmp_path)
     records = json.loads((tmp_path / "committed-records.json").read_text())
     assert [r for r in records if r["cell_id"] == "new"] == [
-        {"record_type": "request", "cell_id": "new", "attempt_id": "a1"},
-        {"record_type": "cost", "cell_id": "new", "attempt_id": "a1"},
+        *request_records(new_cell), cost_record(new_cell),
     ]
 
 
@@ -121,6 +223,31 @@ def test_corrupt_jsonl_tail_is_quarantined_before_append(tmp_path: Path) -> None
     assert len(store.corrupt_tail_files) == 1
 
 
+def test_enabled_race_settings_use_strict_admission() -> None:
+    benchmark = object.__new__(Benchmark)
+    posts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+        settings = posts[-1] if posts else {}
+        return httpx.Response(200, json={"models": {MODEL: {
+            key: settings[key] for key in ("enabled", "lanes", "admission")
+        }}}) if posts else httpx.Response(200, json={"models": {}})
+
+    async def run() -> dict[str, Any]:
+        async with httpx.AsyncClient(
+            base_url="http://isolated.test", transport=httpx.MockTransport(handler)
+        ) as client:
+            return await benchmark.settings(client, 2)
+
+    assert asyncio.run(run()) == {"enabled": True, "lanes": 2, "admission": "strict"}
+    assert posts == [{
+        "action": "set_model", "model": MODEL,
+        "enabled": True, "lanes": 2, "admission": "strict",
+    }]
+
+
 def test_analysis_rejects_sse_protocol_errors() -> None:
     record = {
         "record_type": "request", "experiment": "stability", "cell_id": "cell",
@@ -131,6 +258,52 @@ def test_analysis_rejects_sse_protocol_errors() -> None:
     assert result["overall"]["stability"]["success_count"] == 0
     assert result["overall"]["stability"]["error_count"] == 1
     assert result["stability_error_taxonomy"] == {"sse_protocol": 1}
+
+
+def test_latency_and_paired_contrasts_exclude_protocol_failures() -> None:
+    records = []
+    for lanes in (1, 2):
+        records.extend([
+            {
+                "record_type": "request", "experiment": "benefit", "cell_id": f"ok-{lanes}",
+                "concurrency": 1, "lanes": lanes, "block": 1, "rep": 1,
+                "status": 200, "done": True, "ttft_ms": 100, "total_ms": 200,
+                "started_monotonic": 0.0, "ended_monotonic": 0.2,
+                "wall_started_ts": 1000.0, "sse_errors": [], "error": None,
+            },
+            {
+                "record_type": "request", "experiment": "benefit", "cell_id": f"fast-{lanes}",
+                "concurrency": 1, "lanes": lanes, "block": 1, "rep": 1,
+                "status": 503, "done": False, "ttft_ms": None, "total_ms": 1,
+                "started_monotonic": 0.0, "ended_monotonic": 0.001,
+                "wall_started_ts": 1000.0, "sse_errors": [], "error": None,
+            },
+            {
+                "record_type": "request", "experiment": "benefit", "cell_id": f"partial-{lanes}",
+                "concurrency": 1, "lanes": lanes, "block": 1, "rep": 1,
+                "status": 200, "done": False, "ttft_ms": 2, "total_ms": 3,
+                "started_monotonic": 0.0, "ended_monotonic": 0.003,
+                "wall_started_ts": 1000.0, "sse_errors": [], "error": None,
+            },
+        ])
+    result = analyze(records, [], bootstrap_samples=0)
+    for lanes in (1, 2):
+        group = next(group for group in result["groups"]["benefit"] if group["lanes"] == lanes)
+        assert group["success_count"] == 1
+        assert group["error_count"] == 2
+        assert group["ttft_ms"]["count"] == 1
+        assert group["ttft_ms"]["p50"] == 100
+        assert group["total_ms"]["count"] == 1
+        assert group["total_ms"]["p50"] == 200
+        assert group["throughput"]["wall_duration_s"] == pytest.approx(0.204)
+        assert group["throughput"]["requests_per_s"] == pytest.approx(3 / 0.204)
+    contrast = result["benefit_contrasts"][0]
+    assert contrast["ttft"]["pair_count"] == 1
+    assert contrast["total"]["pair_count"] == 1
+    assert contrast["ttft"]["median_paired_delta_ms"] == 0
+    assert contrast["total"]["median_paired_delta_ms"] == 0
+    assert result["analysis_metadata"]["latency_distributions"] == "protocol_successful_requests_only"
+    assert result["analysis_metadata"]["paired_ratios"] == "protocol_successful_requests_only"
 
 
 def test_report_filters_attempts_and_stale_analysis(tmp_path: Path) -> None:
@@ -200,3 +373,33 @@ def test_stream_request_detects_split_token_usage_and_done(final_delimiter: bool
     assert record["finish_reasons"] == ["length"]
     assert record["usage"]["completion_tokens"] == 300
     assert record["error"] is None, record
+
+
+def test_stream_request_malformed_json_is_not_analysis_success() -> None:
+    payload = (
+        b'data: {"choices":[{"delta":{"content":"token"}}]}\n\n'
+        b'data: {"choices":[broken}\n\n'
+        b'data: [DONE]\n\n'
+    )
+
+    class Fragments(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield payload
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=Fragments())
+
+    async def run() -> dict[str, Any]:
+        async with httpx.AsyncClient(
+            base_url="http://isolated.test", transport=httpx.MockTransport(handler)
+        ) as client:
+            return await stream_request(client, CELL, 0, 300, FakeReader())  # pyright: ignore[reportArgumentType]
+
+    record = asyncio.run(run())
+    assert record["done"] is True
+    assert record["ttft_ms"] is not None
+    assert any("malformed" in error for error in record["sse_errors"])
+    result = analyze([{**record, "experiment": "stability"}], [])
+    assert result["overall"]["stability"]["success_count"] == 0
+    assert result["overall"]["stability"]["error_count"] == 1
+    assert result["stability_error_taxonomy"] == {"sse_protocol": 1}

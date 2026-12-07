@@ -29,13 +29,19 @@ def _validate_lanes(value: Any) -> int:
     return value
 
 
+def _validate_admission(value: Any) -> str:
+    if value not in {"degraded", "strict"}:
+        raise _error("admission must be degraded or strict")
+    return value
+
+
 class PlaygroundRaceSettings:
     """Mutable per-model race configuration with atomic persistence."""
 
     def __init__(self, path: str) -> None:
         self.path = Path(path).expanduser() if path else None
         self.models = {
-            model.public_id: {"enabled": False, "lanes": 2}
+            model.public_id: {"enabled": False, "lanes": 2, "admission": "degraded"}
             for model in PLAYGROUND_MODELS
         }
         self._load()
@@ -53,15 +59,20 @@ class PlaygroundRaceSettings:
             for model, entry in raw_models.items():
                 if model_by_public_id(model) is None:
                     raise ValueError(f"unknown Playground model: {model}")
-                if not isinstance(entry, dict) or set(entry) != {"enabled", "lanes"}:
+                if (
+                    not isinstance(entry, dict)
+                    or not {"enabled", "lanes"} <= set(entry) <= {"enabled", "lanes", "admission"}
+                ):
                     raise ValueError(f"settings for {model} must contain enabled and lanes")
                 if not isinstance(entry["enabled"], bool):
                     raise ValueError(f"enabled for {model} must be a boolean")
                 lanes = entry["lanes"]
                 if isinstance(lanes, bool) or not isinstance(lanes, int) or not 2 <= lanes <= 5:
                     raise ValueError(f"lanes for {model} must be an integer from 2 through 5")
+                if entry.get("admission", "degraded") not in {"degraded", "strict"}:
+                    raise ValueError(f"admission for {model} must be degraded or strict")
             for model, entry in raw_models.items():
-                self.models[model] = dict(entry)
+                self.models[model] = {**entry, "admission": entry.get("admission", "degraded")}
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
                 f"cannot load Playground race settings from {self.path}; "
@@ -75,11 +86,11 @@ class PlaygroundRaceSettings:
             "models": copy.deepcopy(self.models),
         }
 
-    def lanes_for(self, model: str) -> int:
+    def admission_for(self, model: str) -> tuple[int, str]:
         entry = self.models.get(model)
         if entry is None or not entry["enabled"]:
-            return 1
-        return entry["lanes"]
+            return 1, entry["admission"] if entry is not None else "degraded"
+        return entry["lanes"], entry["admission"]
 
     def state_snapshot(self) -> dict[str, Any]:
         return {"models": copy.deepcopy(self.models)}
@@ -88,15 +99,25 @@ class PlaygroundRaceSettings:
         self.models = copy.deepcopy(state["models"])
 
     def update(self, payload: dict[str, Any]) -> None:
-        if not isinstance(payload, dict) or set(payload) != {"action", "model", "enabled", "lanes"}:
-            raise _error("settings payload must contain exactly action, model, enabled and lanes")
+        required = {"action", "model", "enabled", "lanes"}
+        if (
+            not isinstance(payload, dict)
+            or not required <= set(payload) <= required | {"admission"}
+        ):
+            raise _error(
+                "settings payload must contain action, model, enabled and lanes; "
+                "admission is optional"
+            )
         if payload["action"] != "set_model":
             raise _error("action must be set_model")
         model = _validate_model(payload["model"])
         if not isinstance(payload["enabled"], bool):
             raise _error("enabled must be a boolean")
         lanes = _validate_lanes(payload["lanes"])
-        self.models[model] = {"enabled": payload["enabled"], "lanes": lanes}
+        admission = _validate_admission(payload.get("admission", "degraded"))
+        self.models[model] = {
+            "enabled": payload["enabled"], "lanes": lanes, "admission": admission,
+        }
         self.save()
 
     def save(self) -> None:

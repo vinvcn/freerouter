@@ -193,12 +193,12 @@ def _group_metrics(
     successes = [record for record in records if _successful(record)]
     ttft = [
         value
-        for record in records
+        for record in successes
         if (value := _positive(record.get("ttft_ms"))) is not None
     ]
     totals = [
         value
-        for record in records
+        for record in successes
         if (value := _number(record.get("total_ms"))) is not None and value >= 0.0
     ]
     completion_tokens = _usage_values(records, "completion_tokens")
@@ -309,19 +309,6 @@ def _matching_snapshots(
     ]
 
 
-def _paired_sample(
-    disabled: Mapping[str, Any], enabled: Mapping[str, Any]
-) -> dict[str, float] | None:
-    sample: dict[str, float] = {}
-    for field, output in (("ttft_ms", "ttft"), ("total_ms", "total")):
-        baseline = _positive(disabled.get(field))
-        treatment = _positive(enabled.get(field))
-        if baseline is not None and treatment is not None:
-            sample[f"{output}_log_ratio"] = math.log(treatment) - math.log(baseline)
-            sample[f"{output}_delta_ms"] = treatment - baseline
-    return sample or None
-
-
 def _bootstrap_ratio_interval(
     pairs: Sequence[Mapping[str, float]], metric: str, samples: int, rng: random.Random
 ) -> dict[str, float | int | None]:
@@ -363,6 +350,8 @@ def _paired_contrast(
     def cell_medians(records: Sequence[Mapping[str, Any]], field: str) -> dict[tuple[int, int], float]:
         cells: dict[tuple[int, int], list[float]] = defaultdict(list)
         for record in records:
+            if not _successful(record):
+                continue
             value = _positive(record.get(field))
             if value is not None:
                 key = (_integer(record.get("block")), _integer(record.get("rep")))
@@ -589,6 +578,11 @@ def analyze(
 
     return {
         "schema_version": 1,
+        "analysis_metadata": {
+            "latency_distributions": "protocol_successful_requests_only",
+            "paired_ratios": "protocol_successful_requests_only",
+            "reliability_and_throughput": "all_complete_cell_requests",
+        },
         "seed": seed,
         "bootstrap_samples": bootstrap_samples,
         "groups": groups,

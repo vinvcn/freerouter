@@ -1676,15 +1676,17 @@ class RouterBackend:
             return await self.opencode_go.forward(
                 body, go_target, started=started, session=session,
             )
-        race_lanes = (
-            self.playground_race_settings.lanes_for(model)
-            if "@" not in model else 1
+        race_lanes, race_admission = (
+            self.playground_race_settings.admission_for(model)
+            if "@" not in model else (1, "degraded")
         )
         if race_lanes > 1:
             self._playground_race_metrics["requests_total"] += 1
             self._race_model_metrics(model)["requests_total"] += 1
             try:
-                selected = await self._select_race_lanes(body, race_lanes)
+                selected = await self._select_race_lanes(
+                    body, race_lanes, admission=race_admission,
+                )
                 return await race_playground(self, body, selected, started=started)
             except BaseException:
                 # Selection failures have no reservations; the race engine
@@ -1836,9 +1838,9 @@ class RouterBackend:
             raise AssertionError("non-streaming requests use the aggregation path")
 
     async def _select_race_lanes(
-        self, body: dict[str, Any], count: int,
+        self, body: dict[str, Any], count: int, *, admission: str,
     ) -> list[tuple[str, dict[str, str]]]:
-        """Reserve all lanes at the FIFO head, without partial admission."""
+        """Reserve all effective lanes at the FIFO head, without partial admission."""
         await self.refresh()
         model = str(body.get("model") or "")
         self._assert_model_available(model)
@@ -1882,12 +1884,19 @@ class RouterBackend:
                 async with self._route_lock:
                     now = time.monotonic()
                     candidates = [name for name in registered if name in healthy]
-                    if len(candidates) < count:
+                    if not candidates:
+                        raise OpenAIError(
+                            "No healthy local instances are available for "
+                            f"`{model}`.", status_code=503,
+                            error_type="server_error", code="no_healthy_instances",
+                        )
+                    if len(candidates) < count and admission == "strict":
                         raise OpenAIError(
                             f"At least {count} healthy local instances are required "
                             f"to race `{model}`.", status_code=503,
                             error_type="server_error", code="race_nodes_unavailable",
                         )
+                    target = count if admission == "strict" else min(count, len(candidates))
                     queue = self._waiters.get(model)
                     if queue and (queued_at is None or queue[0] is not waiter):
                         self._wake_waiter(model)
@@ -1898,7 +1907,7 @@ class RouterBackend:
                         )
                         selected: list[str] = []
                         classifications: list[tuple[bool, bool]] = []
-                        for _ in range(count):
+                        for _ in range(target):
                             sticky_before = self._sticky_routes
                             overflow_before = self._overflow_routes
                             chosen = self._choose_free(
@@ -1911,7 +1920,7 @@ class RouterBackend:
                                 self._sticky_routes > sticky_before,
                                 self._overflow_routes > overflow_before,
                             ))
-                        if len(selected) == count:
+                        if len(selected) == target:
                             if waiter is not None:
                                 assert queue is not None
                                 queue.remove(waiter)
@@ -1920,7 +1929,7 @@ class RouterBackend:
                                 self._wake_waiter(model)
                             log.info(
                                 "playground race route model=%s instances=%s lanes=%d",
-                                model, selected, count,
+                                model, selected, target,
                             )
                             return [
                                 (name, self.instances[name], *classification)

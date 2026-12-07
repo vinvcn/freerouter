@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -14,6 +15,8 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
 from .sse import SseTokenDetector
+
+log = logging.getLogger(__name__)
 
 
 class _BytesStream:
@@ -32,6 +35,7 @@ class _BytesStream:
 class RaceRouter(Protocol):
     cfg: Any
     instances: dict[str, dict[str, str]]
+    _route_lock: asyncio.Lock
 
     def _get_client(self) -> httpx.AsyncClient: ...
     def _release(self, name: str) -> None: ...
@@ -123,6 +127,12 @@ class Lane:
         await self.close_http()
         self.release()
         self.task = None
+
+    async def close_after_success(self) -> None:
+        try:
+            await self.close_http()
+        except Exception:
+            log.exception("Playground race winner close failed model=%s node=%s", self.model, self.name)
 
 
 class PlaygroundRace:
@@ -382,12 +392,7 @@ class PlaygroundRace:
             lane.task = asyncio.create_task(self._collect_winner(lane))
             await cancellation
             return await self._await_aggregate(lane)
-        # Teardown tasks run concurrently with the first response-body flush.
-        for loser in self.lanes:
-            if loser is not lane:
-                asyncio.create_task(
-                    loser.cancel(), name=f"playground-race-loser-{lane.index}"
-                )
+        # Loser cleanup is gathered by _deliver_winner so every exception is observed.
         return StreamingResponse(
             self._deliver_winner(lane), media_type="text/event-stream"
         )
@@ -417,7 +422,10 @@ class PlaygroundRace:
             lane.error = exc
         finally:
             lane.prefix.clear()
-            await lane.close_http()
+            if lane.aggregate_result is not None:
+                await lane.close_after_success()
+            else:
+                await lane.close_http()
 
     async def _await_aggregate(self, lane: Lane) -> JSONResponse:
         assert lane.task is not None
@@ -476,7 +484,8 @@ class PlaygroundRace:
                 error_text = f"{type(exc).__name__}: {exc}"
                 raise
             finally:
-                await asyncio.shield(lane.close_http())
+                close = lane.close_after_success if completed and not client_cancelled and error_text is None else lane.close_http
+                await asyncio.shield(close())
                 if error_text is not None:
                     self.router._note_route_result(
                         lane.name, False, error=error_text, stage="stream"
@@ -553,10 +562,16 @@ class PlaygroundRace:
         )
 
     async def _cancel_lanes(self, *, exclude: Lane | None = None) -> None:
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(lane.cancel() for lane in self.lanes if lane is not exclude),
             return_exceptions=True,
         )
+        for lane, result in zip((lane for lane in self.lanes if lane is not exclude), results):
+            if isinstance(result, Exception):
+                log.error(
+                    "Playground race loser cleanup failed model=%s node=%s: %s",
+                    self.model, lane.name, result,
+                )
 
 
 async def race_playground(

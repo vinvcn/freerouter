@@ -380,6 +380,7 @@ def _benefit_section(analysis: Mapping[str, Any]) -> list[str]:
         lines.append("配对对比：—（当前分析没有可用对比）。")
     lines.extend([
         "",
+        "TTFT 与 total 仅纳入协议成功流；失败仍完整保留在可靠性、错误和成本统计中。"
         "每个单元的原始时间先取中位数，再组成相同 `(concurrency, block, rep)` 的配对；"
         "不同指标的可用对数可不同。区间仅描述已观测 block 的重采样不确定性，"
         "不代表检验具有充分 power，也不覆盖上游模型或工作负载变化。",
@@ -414,7 +415,8 @@ def _stability_section(analysis: Mapping[str, Any]) -> list[str]:
     lines = [
         "## 4. 稳定性分布",
         "",
-        "TTFT 与 total 单位均为 ms；吞吐为成功请求数 / 分析所得活动墙钟秒数。"
+        "TTFT 与 total 单位均为 ms，仅纳入协议成功流；失败保留在成功率和错误分类中。"
+        "吞吐为成功请求数 / 分析所得活动墙钟秒数。"
         "尝试/请求来自成本计数器，不是额外推算的 lane 数。",
         "",
     ]

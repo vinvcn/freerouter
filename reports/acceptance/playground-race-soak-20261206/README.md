@@ -18,7 +18,7 @@ Status: **COMPLETE_WITH_ERRORS**. All 272 planned cells and 1,256 requests are c
 
 At fixed client concurrency 3, each block runs `disabled → N=2 → N=3 → N=4 → N=5 → disabled`, for 12 blocks. The two disabled cells are retained as repeated baselines; they have distinct cell IDs. There are 72 waves and 216 client requests.
 
-For each lane count, the disabled baseline and treatment cells in the same `(concurrency, block, rep)` are paired. Within a concurrent cell, raw request timings are reduced to their median before calculating a log ratio. The reported ratio is `enabled / disabled`: less than 1 favors racing. The 95% interval is a deterministic 2,000-resample bootstrap over complete paired cells, seed `20261206`.
+For each lane count, the disabled baseline and treatment cells in the same `(concurrency, block, rep)` are paired. Only protocol-successful streams contribute TTFT/total latency values; failures remain in reliability, error, and cost statistics. Within a concurrent cell, raw successful-request timings are reduced to their median before calculating a log ratio. The reported ratio is `enabled / disabled`: less than 1 favors racing. The 95% interval is a deterministic 2,000-resample bootstrap over complete paired cells, seed `20261206`.
 
 ### Continuous stability ramp
 
@@ -38,7 +38,7 @@ Every cell has eight waves. This is 200 waves and 1,040 client requests. The com
 
 Before each wave, unrelated production inflight must be at most 10 and production queue length must be zero. Otherwise the harness waits and records `safety_gate_wait`; the guard timeout is 3,600 seconds. It does not silently lower concurrency, lane count, or sample count.
 
-Every wave stores all request timings and protocol outcomes, cumulative-counter deltas, per-node attempts/wins/cancellations, and periodic shared-capacity snapshots. `checkpoint.json` atomically identifies committed cells. Costs are durable before the checkpoint. Only committed cells enter `committed-records.json`, `committed-snapshots.json`, and `analysis.json`; partial attempts remain in raw JSONL for diagnosis and are not silently mixed into statistics.
+Every wave stores all request timings and protocol outcomes, cumulative-counter deltas, per-node attempts/wins/cancellations, and periodic shared-capacity snapshots. `checkpoint.json` atomically identifies committed cells. Costs are durable before the checkpoint. Recovery, commit, and export require an exact `(cell_id, attempt_id)` match, one cost, consistent cell configuration, and request sequences exactly `0..concurrency-1`; ambiguous or partial attempts are rejected, not guessed. Only committed cells enter `committed-records.json`, `committed-snapshots.json`, and `analysis.json`; partial attempts remain in raw JSONL for diagnosis and are not silently mixed into statistics. Enabled benchmark cells explicitly use `admission=strict`, preserving the original all-N experiment.
 
 ## Interpretation limits
 
@@ -70,8 +70,8 @@ The same benchmark command resumes committed cells. Use a new output directory f
 ## Results
 
 - 72/72 benefit cells and 200/200 stability cells committed; 1,256/1,256 planned request records and 272/272 cost records present.
-- Benefit TTFT geometric-mean enabled/disabled ratios (95% bootstrap CI): N=2 `0.619 [0.457, 0.833]` (11 pairs), N=3 `0.689 [0.555, 0.859]` (11), N=4 `0.645 [0.480, 0.925]` (12), N=5 `0.510 [0.397, 0.644]` (12).
-- Total-duration ratios: N=2 `0.870 [0.663, 1.186]`, N=3 `0.823 [0.705, 0.967]`, N=4 `0.819 [0.657, 1.063]`, N=5 `0.738 [0.593, 0.956]`. N=2/N=4 total-duration CIs cross 1.
+- Corrected successful-stream TTFT geometric-mean enabled/disabled ratios (95% bootstrap CI): N=2 `0.619 [0.457, 0.833]` (11 pairs), N=3 `0.689 [0.550, 0.855]` (11), N=4 `0.645 [0.479, 0.918]` (12), N=5 `0.510 [0.392, 0.644]` (12).
+- Corrected successful-stream total-duration ratios: N=2 `0.762 [0.614, 0.944]` (11 pairs), N=3 `0.717 [0.621, 0.831]` (11), N=4 `0.736 [0.597, 0.934]` (12), N=5 `0.661 [0.550, 0.784]` (12). All observed intervals are below 1, but the shared-upstream observational limits still apply.
 - Stability: 1,024/1,040 successful streams (98.46%); 16 upstream-capacity 503s. Benefit: 194/216 successful (89.81%), 21 upstream-capacity 503s and one upstream timeout 504.
 - Stability cost: 3,055 attempts, 830 winners, 2,078 cancellations, 8 queue waits. Node-level header errors are retained separately (149 total); attempts can exceed `clients × N` during failover.
 - Winner usage only: 307,200 completion tokens across 1,024 stability successes; cancelled-loser tokens are unavailable and remain null.
@@ -80,8 +80,9 @@ The same benchmark command resumes committed cells. Use a new output directory f
 
 ## Verification and recovery
 
-- `./scripts/check.sh`: **877 passed**, Ruff and systemd checks passed after the final harness edits.
-- Focused recovery/statistics tests: **11 passed**. They cover same-attempt recovery, corrupt-tail quarantine, duplicate costs, committed-attempt filtering, stale-analysis rejection, split SSE, usage, and protocol failures.
+- Final post-review gate: `./scripts/check.sh` **903 passed in 99.54s**, with Ruff and systemd checks, after integration. Historical pre-review full gate: **877 passed**.
+- Post-review focused tests: race **39 passed**, benchmark/SSE **35 passed**. They cover degraded/strict admission, close-after-success, exact-attempt recovery, complete sequences, ambiguous attempts, corrupt-tail quarantine, duplicate costs, committed-attempt filtering, stale-analysis rejection, split/malformed SSE, usage, and successful-stream latency filtering.
+- Review correction: earlier total-latency ratios included failed or incomplete streams. The corrected tables use protocol-successful streams for TTFT/total only; all 38 failures remain in reliability and cost analysis. Raw JSONL evidence was not rewritten.
 - Final artifact audit: 272 unique cells, 1,256 requests, 272 costs, no duplicate cell costs, no incomplete HTTP-200 records, and no uncommitted request/cost records.
 - The original run was interrupted by SIGTERM after 72 benefit + 17 stability cells. It resumed from the durable checkpoint and completed without reducing the matrix. Historical `resumed_cells` entries are not reliable recovery evidence; the final checkpoint has no new-format attempts because the run used the legacy collector format.
 - No production deployment or PR merge was performed.

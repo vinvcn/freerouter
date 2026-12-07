@@ -678,14 +678,16 @@ GET /control/playground-race/settings
   "version": 1,
   "persistent": true,
   "models": {
-    "playground/moonshotai/kimi-k3.1-pro": {"enabled": false, "lanes": 2}
+    "playground/moonshotai/kimi-k3.1-pro": {
+      "enabled": false, "lanes": 2, "admission": "degraded"
+    }
   }
 }
 ```
 
 The actual `models` object contains every supported public Playground model.
-Update exactly one model by sending all four fields (extra or missing fields
-are rejected):
+Update exactly one model with the required fields. `admission` is optional and
+defaults to `degraded`; other extra or missing fields are rejected:
 
 ```http
 POST /control/playground-race/settings
@@ -697,13 +699,16 @@ Content-Type: application/json
   "action": "set_model",
   "model": "playground/moonshotai/kimi-k3.1-pro",
   "enabled": true,
-  "lanes": 2
+  "lanes": 2,
+  "admission": "degraded"
 }
 ```
 
 The model must be a canonical public id: no `@node` suffix and no upstream-only
 `moonshotai/kimi-k3.1-pro` id. `enabled` must be a JSON boolean; `lanes` must
-be a JSON integer from 2 through 5 (booleans are not integers here). Successful
+be a JSON integer from 2 through 5 (booleans are not integers here). `admission`
+must be `degraded` or `strict`. Existing saved entries and POST payloads without
+`admission` retain the `degraded` default. Successful
 GET and POST responses return the full settings snapshot with
 `cache-control: no-store`. A failed validation or persistence write retains
 the previous active configuration.
@@ -718,15 +723,18 @@ There is no Dashboard racing UI or race-history view.
 
 ##### Admission, winners, and cleanup
 
-- A race requires at least N healthy, selectable Playground nodes for that
-  public model. If fewer are available, the request fails with HTTP 503 code
-  `race_nodes_unavailable`; it does not silently become single-lane.
+- In `degraded` admission (the default), H healthy nodes admit `min(N, H)`
+  lanes, including one lane when H=1; actual attempts reflect that target.
+  `strict` admission requires at least N healthy, selectable Playground nodes
+  and preserves the HTTP 503 `race_nodes_unavailable` response otherwise.
+  With no healthy nodes, either mode returns the normal `no_healthy_instances`
+  error.
 - Lane selection follows the existing least-loaded/active/sticky ordering and
   may select the same node more than once. Repeated selections remain bounded
   by that wrapper's `max_concurrency`. Every selection observes reservations
   made by preceding lanes.
-- The router reserves all N inflight slots atomically before starting any
-  upstream lane. If fewer than N slots are free, the whole request uses the
+- The router reserves the effective target's inflight slots atomically before
+  starting any upstream lane. If fewer target slots are free, the whole request uses the
   existing per-model FIFO, queue limit, and timeout. Releasing only some slots
   never starts a partial race.
 - The winner is the first lane with a nonempty `delta.content`, a nonempty

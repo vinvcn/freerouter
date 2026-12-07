@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -168,24 +168,74 @@ class JsonlStore:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(temporary, path)
 
+    @staticmethod
+    def _validate_attempt(
+        requests: Sequence[Mapping[str, Any]], costs: Sequence[Mapping[str, Any]],
+    ) -> None:
+        if len(costs) != 1:
+            raise RuntimeError("committed attempt must have exactly one matching cost")
+        if not requests:
+            raise RuntimeError("committed attempt has no request records")
+        fields = ("experiment", "concurrency", "lanes", "block", "rep")
+        expected = tuple(costs[0].get(field) for field in fields)
+        if any(tuple(record.get(field) for field in fields) != expected for record in requests):
+            raise RuntimeError("committed attempt request/cost configuration differs")
+        concurrency = costs[0].get("concurrency")
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency <= 0:
+            raise RuntimeError("committed attempt concurrency must be a positive integer")
+        raw_sequences = [record.get("sequence") for record in requests]
+        if (
+            len(raw_sequences) != concurrency
+            or any(isinstance(value, bool) or not isinstance(value, int) for value in raw_sequences)
+        ):
+            raise RuntimeError(
+                f"committed attempt request sequence must be exactly 0..{concurrency - 1}"
+            )
+        sequences = [value for value in raw_sequences if isinstance(value, int) and not isinstance(value, bool)]
+        if sorted(sequences) != list(range(concurrency)):
+            raise RuntimeError(
+                f"committed attempt request sequence must be exactly 0..{concurrency - 1}"
+            )
+
     def _write_checkpoint(self) -> None:
-        # Match cost to the same durable attempt. Only genuinely old logs use
-        # the legacy attempt boundary; a bare cost never implies completion.
-        request_attempts = {
-            (str(record.get("cell_id")), str(record.get("attempt_id") or "legacy"))
-            for record in self._read_jsonl(self.records_path)
-            if record.get("record_type") == "request" and record.get("cell_id") is not None
-        }
-        recovered = {
-            (str(record["cell_id"]), str(record.get("attempt_id") or "legacy"))
-            for record in self._read_jsonl(self.costs_path)
-            if record.get("record_type") == "cost" and record.get("cell_id") is not None
-        } & request_attempts
-        self.completed.update(cell_id for cell_id, _ in recovered)
-        self.committed_attempts.update({
-            cell_id: attempt_id for cell_id, attempt_id in recovered
-            if cell_id not in self.committed_attempts
-        })
+        # A cost is recoverable only with its exact attempt's complete request set.
+        requests_by_attempt: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for record in self._read_jsonl(self.records_path):
+            if record.get("record_type") == "request" and record.get("cell_id") is not None:
+                key = (str(record["cell_id"]), str(record.get("attempt_id") or "legacy"))
+                requests_by_attempt.setdefault(key, []).append(record)
+        costs_by_attempt: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for record in self._read_jsonl(self.costs_path):
+            if record.get("record_type") == "cost" and record.get("cell_id") is not None:
+                key = (str(record["cell_id"]), str(record.get("attempt_id") or "legacy"))
+                costs_by_attempt.setdefault(key, []).append(record)
+        complete_request_attempts: Counter[str] = Counter()
+        for (cell_id, _), requests in requests_by_attempt.items():
+            try:
+                self._validate_attempt(requests, requests[:1])
+            except RuntimeError:
+                continue
+            complete_request_attempts[cell_id] += 1
+        recovered: dict[str, str] = {}
+        for key, costs in costs_by_attempt.items():
+            requests = requests_by_attempt.get(key, [])
+            if not requests:
+                continue
+            cell_id, attempt_id = key
+            if cell_id in self.completed and self.committed_attempts.get(cell_id, "legacy") != attempt_id:
+                continue
+            if complete_request_attempts[cell_id] > 1:
+                raise RuntimeError(f"ambiguous recoverable attempts for cell: {cell_id}")
+            self._validate_attempt(requests, costs)
+            recovered[cell_id] = attempt_id
+        self.completed.update(recovered)
+        self.committed_attempts.update(recovered)
+        for cell_id in self.completed:
+            attempt_id = self.committed_attempts.get(cell_id, "legacy")
+            key = (cell_id, attempt_id)
+            self._validate_attempt(
+                requests_by_attempt.get(key, []), costs_by_attempt.get(key, [])
+            )
         self._write_json(self.checkpoint_path, {
             "schema_version": 1,
             "config_hash": self.config_hash(self.config),
@@ -236,6 +286,19 @@ class JsonlStore:
             if cell_id not in self.cost_cells:
                 raise RuntimeError(f"cost must be durable before cell commit: {cell_id}")
             attempt_id = str(cell.get("attempt_id") or "legacy")
+            requests = [
+                record for record in self._read_jsonl(self.records_path)
+                if record.get("record_type") == "request"
+                and str(record.get("cell_id")) == cell_id
+                and str(record.get("attempt_id") or "legacy") == attempt_id
+            ]
+            costs = [
+                record for record in self._read_jsonl(self.costs_path)
+                if record.get("record_type") == "cost"
+                and str(record.get("cell_id")) == cell_id
+                and str(record.get("attempt_id") or "legacy") == attempt_id
+            ]
+            self._validate_attempt(requests, costs)
             if resumed:
                 self.resumed_cells.append(cell_id)
             self.completed.add(cell_id)
@@ -495,7 +558,10 @@ class Benchmark:
             raise asyncio.CancelledError()
 
     async def settings(self, client: httpx.AsyncClient, lanes: int) -> dict[str, Any]:
-        desired = {"enabled": lanes > 1, "lanes": max(2, lanes)}
+        desired = {
+            "enabled": lanes > 1, "lanes": max(2, lanes),
+            "admission": "strict" if lanes > 1 else "degraded",
+        }
         response = await client.get("/control/playground-race/settings")
         response.raise_for_status()
         before = response.json()
@@ -638,7 +704,6 @@ def export_committed(root: Path) -> dict[str, Any]:
     }
     records = []
     seen_cost_cells: set[str] = set()
-    request_counts: Counter[str] = Counter()
     for name in ("requests.jsonl", "costs.jsonl"):
         for record in JsonlStore._read_jsonl(root / name):
             cell_id = str(record.get("cell_id"))
@@ -648,14 +713,18 @@ def export_committed(root: Path) -> dict[str, Any]:
                 if cell_id in seen_cost_cells:
                     raise RuntimeError(f"duplicate committed cost record: {cell_id}")
                 seen_cost_cells.add(str(cell_id))
-            elif record.get("record_type") == "request":
-                request_counts[cell_id] += 1
             records.append(record)
     for cell_id in completed:
-        if request_counts.get(cell_id, 0) == 0:
-            raise RuntimeError(f"committed cell has no request records: {cell_id}")
-        if cell_id not in seen_cost_cells:
-            raise RuntimeError(f"committed cell has no cost record: {cell_id}")
+        attempt_id = committed_attempts.get(cell_id, "legacy")
+        selected = [
+            record for record in records
+            if str(record.get("cell_id")) == cell_id
+            and str(record.get("attempt_id") or "legacy") == attempt_id
+        ]
+        JsonlStore._validate_attempt(
+            [record for record in selected if record.get("record_type") == "request"],
+            [record for record in selected if record.get("record_type") == "cost"],
+        )
     snapshots = [
         record for record in JsonlStore._read_jsonl(root / "snapshots.jsonl")
         if str(record.get("cell_id")) in completed
