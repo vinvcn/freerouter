@@ -765,6 +765,27 @@ async def test_complete_winner_survives_close_failure(tmp_path, monkeypatch, str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("split", [len(USAGE) // 2, len(USAGE) - 1])
+async def test_streaming_winner_records_usage_split_across_transport_chunks(tmp_path, monkeypatch, split) -> None:
+    transport = LaneTransport()
+    transport.add(LanePlan("winner", [content("winner"), USAGE[:split], USAGE[split:], DONE]))
+    transport.add(LanePlan("loser", [content("loser"), USAGE, DONE]))
+    for plan in transport.plans:
+        plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request()
+        assert response.status_code == 200
+        assert response.content == content("winner") + USAGE + DONE
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 11
+        assert routing["completion_tokens_total"] == 2
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_completion_survives_sibling_failure(tmp_path, monkeypatch) -> None:
     transport = LaneTransport()
     empty = transport.add(LanePlan("empty", [ROLE, USAGE, DONE]))

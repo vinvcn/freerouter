@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
-from .sse import SseTokenDetector
+from .sse import SseTokenDetector, complete_sse_events
 
 log = logging.getLogger(__name__)
 
@@ -458,23 +458,34 @@ class PlaygroundRace:
         error_text: str | None = None
         completed = False
         client_cancelled = False
+        observed = b""
+
+        def observe(chunk: bytes, *, final: bool = False) -> None:
+            nonlocal observed, error_text
+            events, observed = complete_sse_events(observed + chunk)
+            if final and observed:
+                events.append(observed)
+                observed = b""
+            for event in events:
+                sse_error = self.router._observe_sse(event)
+                if sse_error and error_text is None:
+                    error_text = sse_error
+
         try:
             try:
                 for chunk in lane.prefix:
-                    sse_error = self.router._observe_sse(chunk)
-                    if sse_error and error_text is None:
-                        error_text = sse_error
+                    observe(chunk)
                     yield chunk
                 lane.prefix.clear()
                 lane.stream_started = True
                 if lane.exhausted or lane.byte_stream is None:
+                    observe(b"", final=True)
                     completed = True
                     return
                 async for chunk in lane.byte_stream:
-                    sse_error = self.router._observe_sse(chunk)
-                    if sse_error and error_text is None:
-                        error_text = sse_error
+                    observe(chunk)
                     yield chunk
+                observe(b"", final=True)
                 completed = True
             except (GeneratorExit, asyncio.CancelledError):
                 client_cancelled = True
