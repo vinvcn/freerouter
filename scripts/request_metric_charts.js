@@ -320,7 +320,7 @@
   }
 
   function formula(kind, m) {
-    const single = kind === "gtps" ? "GTPS = tokens ÷ max(1s, 书写时间（不含 TTFT）)"
+    const single = kind === "gtps" ? "GTPS = tokens ÷ max(1s, 书写时间（不含 TTFT）)；因 1 秒下限，GTPS 可能低于 TPS"
       : kind === "tps" ? "TPS = tokens ÷ 每条总耗时（含 TTFT，不含请求间空闲）"
       : "TTFT = 收到请求 → 首个有效 token";
     const bucket = kind === "ttft" ? "柱 = 平均；区间 = 平均 ± σ；青色虚线圆点 = P30；黄色菱形 = P90；n < 2 不画 σ 区间"

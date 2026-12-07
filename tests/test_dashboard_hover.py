@@ -619,6 +619,11 @@ for (const [windowS, bucketS] of windows) {
     };
     const html = window.requestMetricCell(kind, metrics, [], "测试");
     assert(html.includes(`${bucketS} 秒桶`), `${kind} ${windowS}s label`);
+    if (kind === "gtps") {
+      assert(html.includes("max(1s, 书写时间（不含 TTFT）)"));
+      assert(html.includes("因 1 秒下限，GTPS 可能低于 TPS"));
+      assert(html.includes("总书写时间（每条至少 1s）"));
+    }
     window.drawRequestMetricCell(element, kind, rows);
     const state = canvas._drawState;
     assert.equal(state.bucketS, bucketS);
