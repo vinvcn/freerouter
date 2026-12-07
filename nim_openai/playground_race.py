@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
-from .sse import SseTokenDetector, complete_sse_events
+from .sse import SseTokenDetector, complete_sse_events, observe_sse_event
 
 log = logging.getLogger(__name__)
 
@@ -467,7 +467,9 @@ class PlaygroundRace:
                 events.append(observed)
                 observed = b""
             for event in events:
-                sse_error = self.router._observe_sse(event)
+                sse_error, usage = observe_sse_event(event)
+                if usage is not None:
+                    self.router._record_usage({"usage": usage})
                 if sse_error and error_text is None:
                     error_text = sse_error
 

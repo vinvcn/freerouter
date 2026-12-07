@@ -786,6 +786,32 @@ async def test_streaming_winner_records_usage_split_across_transport_chunks(tmp_
 
 
 @pytest.mark.asyncio
+async def test_streaming_winner_records_multiline_sse_usage_and_error(tmp_path, monkeypatch) -> None:
+    usage = b'data: {"usage":\ndata: {"prompt_tokens":11,"completion_tokens":2}}\n\n'
+    failure = b'data: {"error":\ndata: {"message":"terminal broken"}}\n\n'
+    transport = LaneTransport()
+    transport.add(LanePlan("winner", [content("winner"), usage, failure, DONE]))
+    transport.add(LanePlan("loser", [content("loser")]))
+    for plan in transport.plans:
+        plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request()
+        assert response.status_code == 200
+        assert response.content == content("winner") + usage + failure + DONE
+        metrics = await app.metrics()
+        assert metrics["routing"]["prompt_tokens_total"] == 11
+        assert metrics["routing"]["completion_tokens_total"] == 2
+        winner_name = app.backend._affinity[(KIMI, session_key({
+            "model": KIMI, "messages": [{"role": "user", "content": "one"}],
+        }))][0]
+        assert "terminal broken" in app.backend._failure_state[winner_name]["detail"]
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_completion_survives_sibling_failure(tmp_path, monkeypatch) -> None:
     transport = LaneTransport()
     empty = transport.add(LanePlan("empty", [ROLE, USAGE, DONE]))
