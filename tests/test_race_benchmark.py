@@ -39,11 +39,26 @@ def test_recovery_rejects_partial_requests_with_matching_cost(tmp_path: Path) ->
         JsonlStore(tmp_path, {})
 
 
-def test_recovery_rejects_reversed_attempts_with_one_cost(tmp_path: Path) -> None:
+def test_recovery_uses_only_attempt_with_cost_after_crash(tmp_path: Path) -> None:
     old = {**CELL, "attempt_id": "old"}
     new = {**CELL, "attempt_id": "new"}
     JsonlStore._append(tmp_path / "requests.jsonl", request_records(old) + request_records(new))
-    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(old)])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(new)])
+    JsonlStore._write_json(tmp_path / "checkpoint.json", {"completed_cells": [], "resumed_cells": []})
+    recovered = JsonlStore(tmp_path, {})
+    assert recovered.committed_attempts == {CELL["cell_id"]: "new"}
+    export_committed(tmp_path)
+    records = json.loads((tmp_path / "committed-records.json").read_text())
+    assert [r for r in records if r["cell_id"] == CELL["cell_id"]] == [
+        *request_records(new), cost_record(new),
+    ]
+
+
+def test_recovery_rejects_multiple_recoverable_attempts(tmp_path: Path) -> None:
+    old = {**CELL, "attempt_id": "old"}
+    new = {**CELL, "attempt_id": "new"}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(old) + request_records(new))
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(old), cost_record(new)])
     with pytest.raises(RuntimeError, match="ambiguous recoverable attempts"):
         JsonlStore(tmp_path, {})
 

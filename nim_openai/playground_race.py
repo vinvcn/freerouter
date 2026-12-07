@@ -44,7 +44,6 @@ class RaceRouter(Protocol):
     def _observe_sse(self, chunk: bytes) -> str | None: ...
     def _record_usage(self, payload: Any) -> None: ...
     def _race_record_attempt(self, model: str, name: str) -> None: ...
-    def _race_record_cancelled(self, model: str, lane: "Lane") -> None: ...
     def _race_rollback_attempt(self, lane: "Lane") -> None: ...
     def _race_select_replacement(
         self, body: dict[str, Any], exclude: set[str]
@@ -294,10 +293,24 @@ class PlaygroundRace:
                             return
                         continue
                 return
+            observed = b""
+
+            def observe(chunk: bytes) -> str | None:
+                nonlocal observed
+                events, observed = complete_sse_events(observed + chunk)
+                error: str | None = None
+                for event in events:
+                    sse_error, _ = observe_sse_event(event)
+                    if sse_error is not None:
+                        error = sse_error
+                return error
+
             try:
                 lane.byte_stream = lane.upstream.aiter_bytes()
+                error_text: str | None = None
                 async for chunk in lane.byte_stream:
                     lane.prefix.append(chunk)
+                    error_text = observe(chunk) or error_text
                     if lane.detector.observe(chunk):
                         lane.token = True
                         lane.token_at = time.monotonic()
@@ -306,8 +319,28 @@ class PlaygroundRace:
                     lane.token = True
                     lane.token_at = time.monotonic()
                     return
-                lane.empty_at = time.monotonic()
-                lane.exhausted = True
+                if observed:
+                    final_error, _ = observe_sse_event(observed)
+                    error_text = final_error or error_text
+                if error_text is not None:
+                    lane.active_error = True
+                    lane.failed = True
+                    lane.error = OpenAIError(
+                        error_text,
+                        status_code=502,
+                        error_type="upstream_error",
+                        code="upstream_error",
+                    )
+                    if lane.route_counted:
+                        async with self.router._route_lock:
+                            self.router._drop_affinity(self.model, lane.name)
+                            self.router._race_rollback_attempt(lane)
+                    self.router._note_route_result(
+                        lane.name, False, error=error_text, stage="stream"
+                    )
+                else:
+                    lane.empty_at = time.monotonic()
+                    lane.exhausted = True
                 await lane.close_http()
                 # A normal empty response never wins while another lane lives.
                 return
@@ -379,7 +412,8 @@ class PlaygroundRace:
         elapsed_ms = (time.perf_counter() - self.started) * 1000
         for loser in self.lanes:
             if loser is not lane:
-                self.router._race_record_cancelled(self.model, loser)
+                if not loser.failed:
+                    self.router._race_record_cancelled(self.model, loser)
                 if loser.route_counted:
                     self.router._race_rollback_attempt(loser)
         self.router._race_commit(self.model, self.lanes, lane)

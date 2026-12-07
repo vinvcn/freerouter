@@ -689,6 +689,44 @@ async def test_genuine_lane_failure_lets_sibling_win_without_double_usage(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [
+    event(error={"message": "terminal broken", "code": "broken_lane"}) + USAGE + DONE,
+    b"data: {not-json}\n\n" + DONE,
+], ids=["sse-error", "malformed-sse"])
+async def test_complete_no_token_failure_is_not_a_cancelled_loser(
+    tmp_path, monkeypatch, terminal,
+) -> None:
+    transport = LaneTransport()
+    failed = transport.add(LanePlan("failed", [terminal]))
+    winner = transport.add(LanePlan("winner", [content("winner"), USAGE, DONE]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        task = asyncio.create_task(app.request())
+        await eventually(lambda: len(transport.calls) == 2)
+        failed.release.set()
+        await eventually(failed.finished.is_set)
+        assert not task.done()
+        winner.release.set()
+        response = await asyncio.wait_for(task, 1)
+        assert response.status_code == 200
+        assert response.content == content("winner") + USAGE + DONE
+        assert b"broken" not in response.content
+        race = app.backend.routing_metrics()["playground_race"]
+        assert race["losers_cancelled_total"] == 0
+        assert race["models"][KIMI]["nodes"][NAMES[0]]["cancelled_total"] == 0
+        failure = app.backend._failure_state[NAMES[0]]
+        assert failure["consecutive"] == 1
+        assert "broken" in failure["detail"] or "malformed complete SSE JSON" in failure["detail"]
+        assert app.backend._routes_total == 1
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 11
+        assert routing["completion_tokens_total"] == 2
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_all_fail_prefers_capacity_over_last_real_error(tmp_path, monkeypatch) -> None:
     transport = LaneTransport()
     transport.add(LanePlan("bad", status=500, error={"error": {"message": "last real error", "code": "bad_lane"}}))

@@ -209,13 +209,10 @@ class JsonlStore:
             if record.get("record_type") == "cost" and record.get("cell_id") is not None:
                 key = (str(record["cell_id"]), str(record.get("attempt_id") or "legacy"))
                 costs_by_attempt.setdefault(key, []).append(record)
-        complete_request_attempts: Counter[str] = Counter()
-        for (cell_id, _), requests in requests_by_attempt.items():
-            try:
-                self._validate_attempt(requests, requests[:1])
-            except RuntimeError:
-                continue
-            complete_request_attempts[cell_id] += 1
+        recoverable_attempts: Counter[str] = Counter()
+        for key, costs in costs_by_attempt.items():
+            if costs and requests_by_attempt.get(key):
+                recoverable_attempts[key[0]] += 1
         recovered: dict[str, str] = {}
         for key, costs in costs_by_attempt.items():
             requests = requests_by_attempt.get(key, [])
@@ -224,7 +221,7 @@ class JsonlStore:
             cell_id, attempt_id = key
             if cell_id in self.completed and self.committed_attempts.get(cell_id, "legacy") != attempt_id:
                 continue
-            if complete_request_attempts[cell_id] > 1:
+            if recoverable_attempts[cell_id] > 1:
                 raise RuntimeError(f"ambiguous recoverable attempts for cell: {cell_id}")
             self._validate_attempt(requests, costs)
             recovered[cell_id] = attempt_id
