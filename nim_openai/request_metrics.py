@@ -169,8 +169,10 @@ def request_metric_sample(
     """Convert one successful completed request into additive counters.
 
     Non-streaming requests contribute only TPS/duration. Streaming GTPS and
-    TTFT require a measured first token and a positive generation interval.
-    Failed, cancelled and monitor-probe requests must not reach this function.
+    TTFT require a measured first token. Generation time uses a one-second
+    minimum resolution so an upstream-buffered burst cannot fabricate a huge
+    rate; TPS and TTFT keep their real measured values. Failed, cancelled and
+    monitor-probe requests must not reach this function.
     """
     result = empty_request_metrics()
     tokens = max(0, int(completion_tokens))
@@ -183,12 +185,14 @@ def request_metric_sample(
     result["request_duration_samples"] = 1
     if stream and ttft_s is not None:
         ttft = max(0.0, float(ttft_s))
-        generation = duration - ttft
-        if generation > 0:
-            result["request_generation_s_total"] = generation
-            result["request_gtps_sum"] = tokens / generation
-            result["request_gtps_samples"] = 1
-            result["request_gtps_completion_tokens_total"] = tokens
+        # Declared resolution: sub-second post-TTFT delivery is a buffered
+        # burst, not a sustained rate. Clamp the stored denominator itself so
+        # bucket sums and per-sample means stay consistent with this policy.
+        generation = max(1.0, duration - ttft)
+        result["request_generation_s_total"] = generation
+        result["request_gtps_sum"] = tokens / generation
+        result["request_gtps_samples"] = 1
+        result["request_gtps_completion_tokens_total"] = tokens
         result["request_ttft_ms_squares_total"] = (ttft * 1000) ** 2
         result["ttft_ms_total"] = ttft * 1000
         result["ttft_samples_total"] = 1
