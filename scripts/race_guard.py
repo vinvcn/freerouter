@@ -78,7 +78,25 @@ def model_settings(settings: Mapping[str, Any], model: str = MODEL) -> dict[str,
         raise GuardError("target model lanes setting must be an integer from 2 through 5")
     if admission not in {"degraded", "strict"} or scope not in {"canary", "all"}:
         raise GuardError("target model has invalid admission or scope")
-    return {"enabled": enabled, "lanes": lanes, "admission": admission, "scope": scope}
+    disabled_by_guard = current.get("disabled_by_guard", False)
+    guard_disabled_reason = current.get("guard_disabled_reason")
+    guard_disabled_at = current.get("guard_disabled_at")
+    if not isinstance(disabled_by_guard, bool):
+        raise GuardError("disabled_by_guard must be boolean")
+    if guard_disabled_reason is not None and not isinstance(guard_disabled_reason, str):
+        raise GuardError("guard_disabled_reason must be a string or null")
+    if (
+        guard_disabled_at is not None
+        and (isinstance(guard_disabled_at, bool) or not isinstance(guard_disabled_at, (int, float))
+             or not math.isfinite(guard_disabled_at))
+    ):
+        raise GuardError("guard_disabled_at must be a Unix timestamp or null")
+    return {
+        "enabled": enabled, "lanes": lanes, "admission": admission, "scope": scope,
+        "disabled_by_guard": disabled_by_guard,
+        "guard_disabled_reason": guard_disabled_reason,
+        "guard_disabled_at": guard_disabled_at,
+    }
 
 
 def adapt_telemetry(metrics: Mapping[str, Any], model: str = MODEL) -> dict[str, Any]:
@@ -93,8 +111,16 @@ def adapt_telemetry(metrics: Mapping[str, Any], model: str = MODEL) -> dict[str,
     if not isinstance(models, Mapping):
         raise GuardError("metrics missing routing.playground_race.models")
     raw = models.get(model)
+    model_absent = raw is None
     if raw is None:
-        raw = {}
+        # Core materializes a model lazily. A fresh/restarted Router therefore
+        # has zero history, not an observation failure.
+        raw = {
+            "requests_total": 0, "attempts_total": 0,
+            "active_races": 0, "active_lanes": 0,
+            "accepted_total": 0, "completed_total": 0, "errors_total": 0,
+            "cleanup_failures_total": 0, "queue_timeouts_total": 0,
+        }
     if not isinstance(raw, Mapping):
         raise GuardError("target model race metrics must be an object")
     error_counts = raw.get("error_counts")
@@ -118,6 +144,8 @@ def adapt_telemetry(metrics: Mapping[str, Any], model: str = MODEL) -> dict[str,
         "error_counts": dict(error_counts),
     }
     gaps = [f"{field}:unavailable" for field in OPTIONAL_MODEL_FIELDS if counters[field] is None]
+    if model_absent:
+        gaps.append("target_model_counters:not_initialized_zero_baseline")
     if counters["internal_errors_total"] is None:
         gaps.append("error_counts.internal_error:unavailable")
     if any(counters[field] is None for field in ("accepted_total", "completed_total", "errors_total")):
@@ -145,7 +173,11 @@ def evaluate_guard(
     """Evaluate one window; the first/reset/changed window is a baseline only."""
     counters = current["counters"]
     previous_counters = previous.get("counters") if previous else None
-    settings_changed = bool(previous and previous.get("settings") is not None and previous.get("settings") != dict(settings))
+    routing_keys = ("enabled", "lanes", "admission", "scope")
+    previous_settings = (previous or {}).get("settings") or {}
+    settings_changed = any(
+        key in previous_settings and previous_settings[key] != settings[key] for key in routing_keys
+    )
     reset_fields: list[str] = []
     deltas: dict[str, float | int] = {}
     if isinstance(previous_counters, Mapping) and not settings_changed:
@@ -196,9 +228,13 @@ def evaluate_guard(
                     "threshold": lanes + 0.4, "samples": requests,
                 })
 
-        samples = deltas.get("accepted_total")
+        # Terminal outcomes and errors are emitted in the same core event.
+        # accepted_total includes in-flight races and would dilute the rate.
+        samples = deltas.get("completed_total")
         errors = deltas.get("errors_total")
-        if samples is not None and errors is not None and errors <= samples:
+        if samples is not None and errors is not None:
+            if errors > samples:
+                raise GuardError("per-model errors exceed completed terminal outcomes")
             rate = errors / samples if samples else 0.0
             if samples >= 10 and rate > 0.20:
                 triggers.append({
@@ -230,8 +266,11 @@ def settings_match(raw: Mapping[str, Any], expected: Mapping[str, Any], model: s
         return False
 
 
-def disable_racing(client: httpx.Client, observed_settings: Mapping[str, Any], model: str = MODEL) -> dict[str, Any]:
-    """Disable new races while preserving every routing setting; never enables."""
+def disable_racing(
+    client: httpx.Client, observed_settings: Mapping[str, Any], model: str = MODEL,
+    *, reason: str = "guard_threshold",
+) -> dict[str, Any]:
+    """Persist a guard disable while preserving routing settings; never enables."""
     expected = model_settings(observed_settings, model)
     if not expected["enabled"]:
         return {"action": "already_disabled", "settings": expected}
@@ -240,17 +279,26 @@ def disable_racing(client: httpx.Client, observed_settings: Mapping[str, Any], m
     latest = response.json()
     if not settings_match(latest, expected, model):
         raise SettingsConflict("target settings changed before guard disable; refusing to overwrite")
-    desired = {**expected, "enabled": False}
-    response = client.post(SETTINGS_PATH, json={"action": "set_model", "model": model, **desired})
+    reason = reason.strip()
+    if not reason or len(reason) > 500:
+        raise GuardError("guard disable reason must contain 1..500 characters")
+    response = client.post(SETTINGS_PATH, json={"action": "guard_disable", "model": model, "reason": reason})
     response.raise_for_status()
-    if not settings_match(response.json(), desired, model):
+    after = response.json()
+    disabled = model_settings(after, model)
+    routing = {key: disabled[key] for key in ("enabled", "lanes", "admission", "scope")}
+    expected_routing = {**{key: expected[key] for key in ("lanes", "admission", "scope")}, "enabled": False}
+    if (
+        routing != expected_routing or not disabled["disabled_by_guard"]
+        or disabled["guard_disabled_reason"] != reason or disabled["guard_disabled_at"] is None
+    ):
         raise GuardError("guard disable POST readback mismatch")
     response = client.get(SETTINGS_PATH)
     response.raise_for_status()
     verified = response.json()
-    if not settings_match(verified, desired, model):
+    if model_settings(verified, model) != disabled:
         raise GuardError("guard disable GET verification mismatch")
-    return {"action": "disabled", "settings": desired, "verified": True}
+    return {"action": "disabled", "settings": disabled, "verified": True}
 
 
 class SnapshotStore:
@@ -323,7 +371,8 @@ def run_once(
     # therefore prevents the write path, rather than producing undocumented action.
     record["action"] = {"action": "disable_pending"}
     store.append(record)
-    action = disable_racing(client, raw_settings, model)
+    reason = ";".join(trigger["rule"] for trigger in triggers)[:500]
+    action = disable_racing(client, raw_settings, model, reason=reason)
     completed = {**record, "settings": action["settings"], "action": action, "completed_at": utc_timestamp(time.time())}
     store.append(completed)
     return completed

@@ -76,6 +76,37 @@ def snapshot(
     }
 
 
+def test_absent_model_after_restart_is_explicit_zero_baseline() -> None:
+    raw = metrics()
+    raw["routing"]["playground_race"]["models"] = {}
+    result = adapt_telemetry(raw)
+    assert result["counters"]["completed_total"] == 0
+    assert result["counters"]["errors_total"] == 0
+    assert result["counters"]["active_races"] == 0
+    assert "target_model_counters:not_initialized_zero_baseline" in result["telemetry_gaps"]
+    assert "error_counts.internal_error:unavailable" in result["telemetry_gaps"]
+    evaluation = evaluate_guard(result, settings()["models"][MODEL], previous=None, now=10)
+    assert evaluation["triggers"] == []
+
+
+def test_disabled_absent_model_has_no_error_rate_sample() -> None:
+    raw = metrics()
+    raw["routing"]["playground_race"]["models"] = {}
+    result = adapt_telemetry(raw)
+    config = settings(enabled=False)["models"][MODEL]
+    evaluation = evaluate_guard(result, config, previous=result, now=10)
+    assert evaluation["deltas"]["completed_total"] == 0
+    assert evaluation["deltas"]["errors_total"] == 0
+    assert evaluation["triggers"] == []
+
+
+@pytest.mark.parametrize("value", ["bad", -1, True, float("nan")])
+def test_absent_model_handling_does_not_relax_malformed_counters(value: Any) -> None:
+    raw = metrics(model={"completed_total": value})
+    with pytest.raises(GuardError, match="completed_total"):
+        adapt_telemetry(raw)
+
+
 def test_adapter_reports_unavailable_model_signals_not_global_attribution() -> None:
     raw = metrics()
     raw["routing"]["playground_race"]["models"][MODEL] = {
@@ -158,23 +189,38 @@ def test_legacy_requests_counter_fallback_is_explicit_in_adapter() -> None:
     assert evaluation["deltas"]["attempts_total"] == 0
 
 
-def test_error_rate_threshold_preserves_denominator() -> None:
+def test_error_rate_uses_completed_not_inflight_accepted_denominator() -> None:
     result = evaluate_guard(
-        current(model={"accepted_total": 10, "errors_total": 3}),
+        current(model={"accepted_total": 11, "completed_total": 10, "errors_total": 3}),
         settings()["models"][MODEL], previous=current(), now=10,
     )
     assert [trigger["rule"] for trigger in result["triggers"]] == ["error_rate"]
+    assert result["triggers"][0]["samples"] == 10
+    assert result["triggers"][0]["error_rate"] == pytest.approx(0.3)
     exactly_twenty = evaluate_guard(
-        current(model={"accepted_total": 10, "errors_total": 2}),
+        current(model={"accepted_total": 11, "completed_total": 10, "errors_total": 2}),
         settings()["models"][MODEL], previous=current(), now=10,
     )
     assert exactly_twenty["triggers"] == []
 
 
+def test_completed_denominator_counts_terminal_window_exactly_once() -> None:
+    before = current(model={"accepted_total": 100, "completed_total": 90, "errors_total": 10})
+    after = current(model={"accepted_total": 111, "completed_total": 100, "errors_total": 12})
+    result = evaluate_guard(after, settings()["models"][MODEL], previous=before, now=10)
+    assert result["deltas"]["accepted_total"] == 11
+    assert result["deltas"]["completed_total"] == 10
+    assert result["deltas"]["errors_total"] == 2
+    assert result["triggers"] == []
+    same = evaluate_guard(after, settings()["models"][MODEL], previous=after, now=11)
+    assert same["deltas"]["completed_total"] == 0
+    assert same["triggers"] == []
+
+
 def test_wilson_lower_bound_on_larger_window() -> None:
     assert wilson_lower_bound(20, 200) > 0.05
     result = evaluate_guard(
-        current(model={"accepted_total": 200, "errors_total": 20}),
+        current(model={"accepted_total": 210, "completed_total": 200, "errors_total": 20}),
         settings()["models"][MODEL], previous=current(), now=10,
     )
     assert [trigger["rule"] for trigger in result["triggers"]] == ["error_rate_wilson"]
@@ -190,6 +236,18 @@ def test_counter_reset_starts_new_baseline_without_trigger() -> None:
     assert result["counter_reset"] is True
     assert result["triggers"] == []
     assert result["deltas"] == {}
+
+
+def test_counter_reset_does_not_fabricate_terminal_denominator() -> None:
+    result = evaluate_guard(
+        current(model={"accepted_total": 1, "completed_total": 1, "errors_total": 1}),
+        settings()["models"][MODEL],
+        previous=current(model={"accepted_total": 100, "completed_total": 100, "errors_total": 50}),
+        now=10,
+    )
+    assert result["counter_reset"] is True
+    assert result["deltas"] == {}
+    assert result["triggers"] == []
 
 
 def test_settings_change_starts_new_window() -> None:
@@ -223,18 +281,19 @@ class FakeClient:
 
 def test_disable_preserves_lanes_admission_scope_and_verifies() -> None:
     before = settings()
-    disabled = settings(enabled=False)
+    disabled = settings(
+        enabled=False, disabled_by_guard=True,
+        guard_disabled_reason="cleanup_failure", guard_disabled_at=123.5,
+    )
     client = FakeClient([
         httpx.Response(200, json=before),
         httpx.Response(200, json=disabled),
         httpx.Response(200, json=disabled),
     ])
-    result = disable_racing(client, before)  # pyright: ignore[reportArgumentType]
+    result = disable_racing(client, before, reason="cleanup_failure")  # pyright: ignore[reportArgumentType]
     assert result["verified"] is True
-    assert client.posts == [{
-        "action": "set_model", "model": MODEL, "enabled": False,
-        "lanes": 3, "admission": "degraded", "scope": "canary",
-    }]
+    assert client.posts == [{"action": "guard_disable", "model": MODEL, "reason": "cleanup_failure"}]
+    assert result["settings"]["guard_disabled_at"] == 123.5
 
 
 def test_disable_refuses_settings_conflict() -> None:
@@ -262,7 +321,10 @@ def test_never_auto_reenables_disabled_settings() -> None:
 
 def test_apply_records_cause_before_disable_and_reads_back(tmp_path: Path) -> None:
     before = settings()
-    disabled = settings(enabled=False)
+    disabled = settings(
+        enabled=False, disabled_by_guard=True,
+        guard_disabled_reason="cleanup_failure", guard_disabled_at=11.0,
+    )
     client = FakeClient([
         httpx.Response(200, json=before),
         httpx.Response(200, json=metrics(model={"cleanup_failures_total": 1})),
