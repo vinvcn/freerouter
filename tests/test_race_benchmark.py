@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -238,28 +239,31 @@ def test_corrupt_jsonl_tail_is_quarantined_before_append(tmp_path: Path) -> None
     assert len(store.corrupt_tail_files) == 1
 
 
-def test_enabled_race_settings_use_strict_admission() -> None:
+@pytest.mark.parametrize(("lanes", "enabled"), [(1, False), (2, True), (3, True), (4, True), (5, True)])
+def test_canary_race_settings_preserve_degraded_for_all_matrix_lanes(lanes: int, enabled: bool) -> None:
     benchmark = object.__new__(Benchmark)
+    benchmark.args = argparse.Namespace(scope="canary")
     posts: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
             posts.append(json.loads(request.content))
-        settings = posts[-1] if posts else {}
-        return httpx.Response(200, json={"models": {MODEL: {
-            key: settings[key] for key in ("enabled", "lanes", "admission")
-        }}}) if posts else httpx.Response(200, json={"models": {}})
+        current = posts[-1] if posts else {}
+        desired = {key: current[key] for key in ("enabled", "lanes", "admission", "scope")} if posts else None
+        return httpx.Response(200, json={"models": {MODEL: desired} if desired else {}})
 
     async def run() -> dict[str, Any]:
         async with httpx.AsyncClient(
             base_url="http://isolated.test", transport=httpx.MockTransport(handler)
         ) as client:
-            return await benchmark.settings(client, 2)
+            return await benchmark.settings(client, lanes)
 
-    assert asyncio.run(run()) == {"enabled": True, "lanes": 2, "admission": "strict"}
+    assert asyncio.run(run()) == {
+        "enabled": enabled, "lanes": max(2, lanes), "admission": "degraded", "scope": "canary",
+    }
     assert posts == [{
-        "action": "set_model", "model": MODEL,
-        "enabled": True, "lanes": 2, "admission": "strict",
+        "action": "set_model", "model": MODEL, "enabled": enabled,
+        "lanes": max(2, lanes), "admission": "degraded", "scope": "canary",
     }]
 
 
@@ -370,7 +374,7 @@ def test_stream_request_detects_split_token_usage_and_done(final_delimiter: bool
                 yield fragment
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content))
+        captured.append({"body": json.loads(request.content), "headers": dict(request.headers)})
         return httpx.Response(200, stream=Fragments())
 
     async def run() -> dict[str, Any]:
@@ -380,14 +384,64 @@ def test_stream_request_detects_split_token_usage_and_done(final_delimiter: bool
             return await stream_request(client, CELL, 0, 300, FakeReader())  # pyright: ignore[reportArgumentType]
 
     record = asyncio.run(run())
-    assert captured[0]["max_tokens"] == 300
-    assert captured[0]["stream_options"] == {"include_usage": True}
+    assert captured[0]["body"]["max_tokens"] == 300
+    assert captured[0]["body"]["stream_options"] == {"include_usage": True}
+    assert captured[0]["headers"]["x-nim-race-canary"] == "1"
+    assert record["canary"] is True
     assert record["error"] is None, record
     assert record["ttft_ms"] is not None
     assert record["done"] is True
     assert record["finish_reasons"] == ["length"]
     assert record["usage"]["completion_tokens"] == 300
     assert record["error"] is None, record
+
+
+def test_disabled_canary_control_request_has_no_marker() -> None:
+    class Empty(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":{"code":"upstream_capacity"}}'
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(request.headers)
+        return httpx.Response(503, json={"error": {"code": "upstream_capacity"}}, stream=Empty())
+
+    async def run() -> dict[str, Any]:
+        async with httpx.AsyncClient(
+            base_url="http://isolated.test", transport=httpx.MockTransport(handler)
+        ) as client:
+            return await stream_request(client, CELL, 0, 300, FakeReader(), canary=False)  # pyright: ignore[reportArgumentType]
+
+    record = asyncio.run(run())
+    assert "x-nim-race-canary" not in captured
+    assert record["canary"] is False
+    assert record["status"] == 503
+    assert "upstream_capacity" in record["error_body"]
+
+
+def test_final_partial_wave_recovers_exact_request_count(tmp_path: Path) -> None:
+    cell = {**CELL, "attempt_id": "a1", "request_count": 2}
+    JsonlStore._append(tmp_path / "requests.jsonl", request_records(cell)[:2])
+    JsonlStore._append(tmp_path / "costs.jsonl", [cost_record(cell)])
+    store = JsonlStore(tmp_path, {})
+    assert store.completed == {CELL["cell_id"]}
+
+
+def test_phase_has_disabled_and_n2_to_n5_at_exact_sample_count() -> None:
+    benchmark = object.__new__(Benchmark)
+    benchmark.args = argparse.Namespace(scope="canary", canary=True)
+    calls: list[tuple[int, int]] = []
+
+    async def run_cell(client: Any, reader: Any, cell: dict[str, Any], size: int) -> None:
+        calls.append((cell["lanes"], size))
+
+    benchmark.run_cell = run_cell  # type: ignore[method-assign]
+    asyncio.run(benchmark.run_phase(None, None, "main", 3, 200))
+    assert len(calls) == 335
+    for lanes in (1, 2, 3, 4, 5):
+        assert sum(size for lane, size in calls if lane == lanes) == 200
+    assert {lane for lane, _ in calls} == {1, 2, 3, 4, 5}
 
 
 def test_stream_request_malformed_json_is_not_analysis_success() -> None:

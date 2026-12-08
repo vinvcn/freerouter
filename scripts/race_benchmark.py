@@ -49,6 +49,7 @@ ROUTER_COUNTERS = (
     "completion_tokens_total",
     "routes_total",
     "queue_waits_total",
+    "queue_timeouts_total",
 )
 NODE_COUNTERS = (
     "attempts_total",
@@ -181,20 +182,23 @@ class JsonlStore:
         if any(tuple(record.get(field) for field in fields) != expected for record in requests):
             raise RuntimeError("committed attempt request/cost configuration differs")
         concurrency = costs[0].get("concurrency")
+        size = costs[0].get("request_count", concurrency)
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise RuntimeError("committed attempt request count must be a positive integer")
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency <= 0:
             raise RuntimeError("committed attempt concurrency must be a positive integer")
         raw_sequences = [record.get("sequence") for record in requests]
         if (
-            len(raw_sequences) != concurrency
+            len(raw_sequences) != size
             or any(isinstance(value, bool) or not isinstance(value, int) for value in raw_sequences)
         ):
             raise RuntimeError(
-                f"committed attempt request sequence must be exactly 0..{concurrency - 1}"
+                f"committed attempt request sequence must be exactly 0..{size - 1}"
             )
         sequences = [value for value in raw_sequences if isinstance(value, int) and not isinstance(value, bool)]
-        if sorted(sequences) != list(range(concurrency)):
+        if sorted(sequences) != list(range(size)):
             raise RuntimeError(
-                f"committed attempt request sequence must be exactly 0..{concurrency - 1}"
+                f"committed attempt request sequence must be exactly 0..{size - 1}"
             )
 
     def _write_checkpoint(self) -> None:
@@ -319,6 +323,7 @@ class MetricsReader:
             "completion_tokens_total": counter(metrics, "completion_tokens_total"),
             "routes_total": counter(routing, "routes_total"),
             "queue_waits_total": counter(routing, "queue_waits_total"),
+            "queue_timeouts_total": counter(routing, "queue_timeouts_total"),
             "queued_now": counter(routing, "queued_now"),
             "inflight": dict(routing.get("inflight") or {}),
             "race": (routing.get("playground_race") or {}),
@@ -410,6 +415,7 @@ async def stream_request(
     sequence: int,
     max_tokens: int,
     reader: MetricsReader,
+    canary: bool = True,
 ) -> dict[str, Any]:
     body = {
         "model": MODEL,
@@ -438,6 +444,7 @@ async def stream_request(
         "sse_errors": [],
         "response_bytes": 0,
         "error": None,
+        "canary": canary,
         "body_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(),
     }
     buffer = b""
@@ -450,7 +457,8 @@ async def stream_request(
         started = time.perf_counter()
         record["started_monotonic"] = started
         record["wall_started_ts"] = time.time()
-        async with client.stream("POST", "/v1/chat/completions", json=body) as response:
+        headers = {"x-nim-race-canary": "1"} if canary else {}
+        async with client.stream("POST", "/v1/chat/completions", json=body, headers=headers) as response:
             record["status"] = response.status_code
             record["headers_ms"] = (time.perf_counter() - started) * 1000
             record["winner_headers"] = {
@@ -519,15 +527,18 @@ class Benchmark:
         self.args = args
         self.root = Path(args.output).resolve()
         self.config = {
-            "schema_version": 1,
+            "schema_version": 2,
             "model": MODEL,
             "prompt": PROMPT,
             "max_tokens": args.max_tokens,
             "request_timeout_s": args.request_timeout,
-            "benefit_concurrency": args.benefit_concurrency,
-            "benefit_blocks": args.benefit_blocks,
-            "stability_reps": args.stability_reps,
-            "concurrencies": [1, 3, 5, 7, 10],
+            "scope": args.scope,
+            "admission": "degraded",
+            "canary": args.canary,
+            "main_concurrency": 3,
+            "main_requests_per_lane": args.main_requests,
+            "pressure_concurrencies": [1, 5, 10],
+            "pressure_requests_per_lane": args.pressure_requests,
             "lanes": [1, 2, 3, 4, 5],
             "external_limit": args.external_limit,
             "queue_limit": args.queue_limit,
@@ -557,7 +568,7 @@ class Benchmark:
     async def settings(self, client: httpx.AsyncClient, lanes: int) -> dict[str, Any]:
         desired = {
             "enabled": lanes > 1, "lanes": max(2, lanes),
-            "admission": "strict" if lanes > 1 else "degraded",
+            "admission": "degraded", "scope": self.args.scope,
         }
         response = await client.get("/control/playground-race/settings")
         response.raise_for_status()
@@ -610,7 +621,7 @@ class Benchmark:
             return
         resumed = False
         attempt_id = f"{utc_now()}-{os.getpid()}"
-        cell = {**cell, "attempt_id": attempt_id}
+        cell = {**cell, "attempt_id": attempt_id, "request_count": concurrency}
         if cell_id in self.store.cost_cells:
             raise RuntimeError(f"cost without committed request records: {cell_id}")
         if any(
@@ -621,11 +632,14 @@ class Benchmark:
             await self.store.event("incomplete_cell_resumed", **cell)
         await self.store.event("cell_started", **cell)
         await self.settings(client, int(cell["lanes"]))
+        # Disable only affects subsequent cells; in-flight requests are never cancelled by settings.
         await self.guard(reader, cell)
         before = await reader.read()
         async with Monitor(reader, self.store, cell, self.args.metrics_interval):
             tasks = [
-                asyncio.create_task(stream_request(client, cell, sequence, self.args.max_tokens, reader))
+                asyncio.create_task(stream_request(
+                    client, cell, sequence, self.args.max_tokens, reader, canary=self.args.canary,
+                ))
                 for sequence in range(concurrency)
             ]
             try:
@@ -647,6 +661,26 @@ class Benchmark:
         )
         await self.store.event("cell_finished", successes=success, requests=len(records), **deltas["cost_delta"], **cell)
 
+    async def run_phase(
+        self, client: httpx.AsyncClient, reader: MetricsReader, phase: str,
+        concurrency: int, total: int,
+    ) -> None:
+        remaining = total
+        while remaining:
+            size = min(concurrency, remaining)
+            rep = total - remaining + 1
+            for lanes in (1, 2, 3, 4, 5):
+                cell = {
+                    "experiment": "benefit" if phase == "main" else "stability",
+                    "concurrency": concurrency, "lanes": lanes,
+                    "block": 1, "rep": rep,
+                    "scope": self.args.scope, "admission": "degraded",
+                    "canary": self.args.canary,
+                    "cell_id": f"{phase}-c{concurrency}-n{lanes}-start{rep:04d}",
+                }
+                await self.run_cell(client, reader, cell, size)
+            remaining -= size
+
     async def run(self) -> None:
         self.install_signals()
         async with httpx.AsyncClient(base_url=self.args.base_url, limits=self.limits, timeout=self.timeout) as client, httpx.AsyncClient(base_url=self.args.production_url, limits=self.limits, timeout=httpx.Timeout(10.0)) as production:
@@ -660,23 +694,13 @@ class Benchmark:
                 "health": health, "config": self.config,
             })
             try:
-                for block in range(1, self.args.benefit_blocks + 1):
-                    for phase, lanes in enumerate((1, 2, 3, 4, 5, 1)):
-                        cell = {
-                            "experiment": "benefit", "concurrency": self.args.benefit_concurrency,
-                            "lanes": lanes, "block": block, "rep": 1,
-                            "cell_id": f"benefit-c{self.args.benefit_concurrency}-b{block:02d}-p{phase}-n{lanes}",
-                        }
-                        await self.run_cell(client, reader, cell, self.args.benefit_concurrency)
-                for lanes in (1, 2, 3, 4, 5):
-                    for concurrency in (1, 3, 5, 7, 10):
-                        for rep in range(1, self.args.stability_reps + 1):
-                            cell = {
-                                "experiment": "stability", "concurrency": concurrency,
-                                "lanes": lanes, "block": 1, "rep": rep,
-                                "cell_id": f"stability-c{concurrency}-n{lanes}-r{rep:02d}",
-                            }
-                            await self.run_cell(client, reader, cell, concurrency)
+                await self.run_phase(client, reader, "main", 3, self.args.main_requests)
+                if self.args.pressure:
+                    for concurrency in (1, 5, 10):
+                        await self.run_phase(
+                            client, reader, f"pressure-c{concurrency}", concurrency,
+                            self.args.pressure_requests,
+                        )
             finally:
                 cleanup_error = None
                 try:
@@ -747,9 +771,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True)
     parser.add_argument("--max-tokens", type=int, default=300)
     parser.add_argument("--request-timeout", type=float, default=600.0)
-    parser.add_argument("--benefit-concurrency", type=int, default=3)
-    parser.add_argument("--benefit-blocks", type=int, default=12)
-    parser.add_argument("--stability-reps", type=int, default=8)
+    parser.add_argument("--scope", choices=("canary", "all"), default="canary")
+    parser.add_argument("--canary", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--main-requests", type=int, default=200)
+    parser.add_argument("--pressure", action="store_true", help="run only after main functionality is accepted")
+    parser.add_argument("--pressure-requests", type=int, default=30)
     parser.add_argument("--external-limit", type=int, default=10)
     parser.add_argument("--queue-limit", type=int, default=0)
     parser.add_argument("--guard-interval", type=float, default=15.0)
@@ -758,8 +784,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.max_tokens != 300:
         parser.error("this acceptance run fixes max_tokens=300")
-    if not 1 <= args.benefit_concurrency <= 10 or args.benefit_blocks < 1 or args.stability_reps < 1:
-        parser.error("invalid sample configuration")
+    if args.main_requests < 200 or args.pressure_requests < 30:
+        parser.error("acceptance requires >=200 main and >=30 pressure requests per lane")
     return args
 
 
