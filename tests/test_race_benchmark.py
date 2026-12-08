@@ -250,6 +250,8 @@ def test_canary_race_settings_preserve_degraded_for_all_matrix_lanes(lanes: int,
             posts.append(json.loads(request.content))
         current = posts[-1] if posts else {}
         desired = {key: current[key] for key in ("enabled", "lanes", "admission", "scope")} if posts else None
+        if desired:
+            desired.update(disabled_by_guard=False, guard_disabled_reason=None, guard_disabled_at=None)
         return httpx.Response(200, json={"models": {MODEL: desired} if desired else {}})
 
     async def run() -> dict[str, Any]:

@@ -572,20 +572,23 @@ class Benchmark:
         }
         response = await client.get("/control/playground-race/settings")
         response.raise_for_status()
+        def routing(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+            current = (snapshot.get("models") or {}).get(MODEL) or {}
+            return {key: current.get(key) for key in desired}
+
         before = response.json()
-        current = (before.get("models") or {}).get(MODEL)
-        if current != desired:
+        if routing(before) != desired:
             response = await client.post("/control/playground-race/settings", json={
                 "action": "set_model", "model": MODEL, **desired,
             })
             response.raise_for_status()
             after = response.json()
-            if (after.get("models") or {}).get(MODEL) != desired:
+            if routing(after) != desired:
                 raise RuntimeError(f"race settings readback failed for lanes={lanes}")
         await asyncio.sleep(0.05)
         verify = await client.get("/control/playground-race/settings")
         verify.raise_for_status()
-        if (verify.json().get("models") or {}).get(MODEL) != desired:
+        if routing(verify.json()) != desired:
             raise RuntimeError(f"race settings verification failed for lanes={lanes}")
         return desired
 
