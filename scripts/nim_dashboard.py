@@ -665,7 +665,11 @@ def _new_request_aggregation(
     scopes: list[str], start: float, end: float, source: tuple,
     *, bucket_step: float | None = None, bucket_origin: float = 0,
 ) -> dict[str, Any]:
-    counter_scopes = set(_counter_scopes(scopes))
+    # The Router's ``playground`` rollup is legacy/cache accounting, not an
+    # independent request sample. Only wrapper instance scopes feed new cards.
+    counter_scopes = {
+        scope for scope in _counter_scopes(scopes) if scope.count("|") == 2
+    }
     event_scopes = set(source[3])
     fallback_scopes = sorted(counter_scopes - event_scopes)
     return {
@@ -745,10 +749,21 @@ def _add_api_usage_events(aggregation: dict, events) -> None:
             continue
         stream = bool(event.get("stream"))
         ttft_s = first - started if stream and first is not None else None
-        _add_request_sample(aggregation, request_metric_sample(
-            completion_tokens=max(0, int(event.get("completion_tokens") or 0)),
-            duration_s=max(0.0, ended - started), ttft_s=ttft_s, stream=stream,
-        ), ended)
+        completion_tokens = event.get("completion_tokens")
+        if completion_tokens is None:
+            # Unknown usage has no rate sample, but its measured TTFT is exact.
+            sample = empty_request_metrics()
+            if ttft_s is not None and ended > started:
+                ttft_ms = max(0.0, ttft_s) * 1000
+                sample["request_ttft_ms_squares_total"] = ttft_ms ** 2
+                sample["ttft_ms_total"] = ttft_ms
+                sample["ttft_samples_total"] = 1
+        else:
+            sample = request_metric_sample(
+                completion_tokens=max(0, int(completion_tokens)),
+                duration_s=max(0.0, ended - started), ttft_s=ttft_s, stream=stream,
+            )
+        _add_request_sample(aggregation, sample, ended)
 
 
 def _add_counter_fallback(aggregation: dict) -> None:
@@ -775,8 +790,8 @@ def _finish_request_aggregation(aggregation: dict) -> dict[str, Any]:
 
 
 def request_metric_bucket_s(window: float, kind: str = "gtps") -> float:
-    """TTFT uses 30-second buckets to avoid meaningless one-sample sigmas."""
-    return min(window, 30.0) if kind == "ttft" else chart_bucket_s(window)
+    """All request cards share the legacy window-throughput time grid."""
+    return chart_bucket_s(window)
 
 
 def _request_metric_buckets(

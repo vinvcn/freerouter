@@ -113,6 +113,44 @@ def test_stream_tokens_not_double_counted() -> None:
     assert snap["requests_total"] == 1
 
 
+def test_non_stream_unknown_usage_drains_and_keeps_prompt_without_tps() -> None:
+    m = Metrics()
+    m.record_start(stream=False)
+    m.record_end(
+        stream=False, status="ok", duration_s=2.0,
+        prompt_tokens=7, usage_known=False,
+    )
+    snap = m.snapshot()
+    assert snap["active_requests"] == 0
+    assert snap["prompt_tokens_total"] == 7
+    assert snap["completion_tokens_total"] == 0
+    assert snap["windows"]["ptok_60s"] == 7
+    assert snap["ttft_ms_total"] == 0
+    assert snap["ttft_samples_total"] == 0
+    assert snap["windows"]["ttft_ms_avg_60s"] is None
+    assert snap["request_duration_samples"] == 0
+    assert snap["request_tps_samples"] == 0
+    assert snap["request_completion_tokens_total"] == 0
+    assert m.request_metric_events()["events"] == []
+
+
+def test_non_stream_known_measured_zero_usage_is_a_real_zero_tps_sample() -> None:
+    m = Metrics()
+    m.record_start(stream=False)
+    m.record_end(
+        stream=False, status="ok", duration_s=2.0,
+        completion_tokens=0, usage_known=True,
+    )
+    snap = m.snapshot()
+    assert snap["request_tps_sum"] == 0
+    assert snap["request_tps_samples"] == 1
+    assert snap["request_duration_samples"] == 1
+    assert snap["request_duration_s_total"] == 2
+    assert snap["request_gtps_samples"] == 0
+    assert snap["request_completion_tokens_total"] == 0
+    assert len(m.request_metric_events()["events"]) == 1
+
+
 def test_ttft_is_recorded_at_successful_stream_completion(monkeypatch) -> None:
     clock = FakeClock()
     monkeypatch.setattr(metrics_mod, "time", clock)

@@ -465,7 +465,17 @@ scripts/nim-stack.sh status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 status
 scripts/nim-stack.sh --instance kimi-k3.1-pro-vietnam01 restart
 scripts/nim-stack.sh list   # one line per instance: port, proxy, unit states, health
+scripts/nim-stack.sh maintenance on      # reject new Router business traffic
+scripts/nim-stack.sh maintenance status  # persistent fence state only
+scripts/nim-stack.sh maintenance off     # explicitly resume business traffic
 ```
+
+The maintenance command controls the single unified Router, not `--instance`.
+Enabling the fence leaves in-flight requests running; poll `GET /metrics` until
+`active_requests=0`, then restart Router/wrappers. It does not stop Chrome or
+alter model lifecycle. A fence survives Router restart, so `off` is always an
+explicit recovery step. The default control URL is `http://127.0.0.1:8011`; a
+non-default local deployment may set `NIM_ROUTER_URL` to another loopback URL.
 
 `restart` restarts only the wrapper by default; set `NIM_RESTART_CHROME=1`
 to restart Chrome too. Chrome launcher logs: `journalctl --user -u
@@ -600,7 +610,28 @@ The dashboard's Playground model switch reads this API. Lifecycle endpoints:
 
 Router control is an internal endpoint, not part of the OpenAI API:
 `POST 127.0.0.1:8011/control/lifecycle` accepts the controller's model/node
-state and is loopback-only.
+state and is loopback-only. `GET/POST /control/maintenance` requires a direct
+loopback peer and loopback Host (ProxyHeaders are disabled), rejects cross-site
+browser requests and DNS-rebinding Hosts, and accepts POST only as
+`application/json` with exactly `{"enabled": true}` or `{"enabled": false}`.
+
+While enabled, new business chat requests return HTTP 503 with error code
+`router_maintenance` and `Retry-After: 5`, without entering request/error/TPS
+metrics, routing queues or usage events. Existing streams finish normally;
+health, metrics, background monitor probes and Lifecycle control remain
+available. Router monitor probes call wrappers directly; a per-node probe key
+never bypasses the Router HTTP fence or hides business traffic from metrics.
+State is atomically persisted with mode 0600 at
+`~/.local/share/nim-openai/router-maintenance.json` (override with
+`NIM_ROUTER_MAINTENANCE_STATE` / `--router-maintenance-state`). Every
+transition is appended to a durable JSON-lines journal before its atomic
+snapshot commit; startup replays the last complete intent, while corrupt or
+incomplete evidence fails closed. A process lock prevents a second Router
+from sharing the state file. An unreadable, missing-after-use or unwritable
+state returns `degraded: true` and rejects further transitions until storage
+is repaired and the Router restarted. Do not delete state/journal files to
+force traffic open. A total storage failure that leaves no durable trace
+cannot be reconstructed after restart; degraded status is a stop signal.
 
 Tests:
 
@@ -1045,7 +1076,9 @@ There is no Dashboard racing UI or race-history view.
   reads `NIM_API_KEYS` from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`).
   OpenCode Go credentials remain dashboard-owned. The repository includes a
   blank template at `config/router.env.example`; keep the real file mode `0600`
-  outside git. Wrappers keep their own Clash listener.
+  outside git. Wrappers keep their own Clash listener. The maintenance state
+  lives under `~/.local/share/nim-openai/`, never inside a versioned release;
+  it is loaded synchronously before the new Router process accepts traffic.
 
 Verified live on 2026-11-10: `/v1/models` lists all four instances;
 non-stream default model → PH01 (`好的`, 114 tokens); stream via
@@ -1094,25 +1127,40 @@ only new sequence numbers, and never includes monitor probes, failures or
 cancellations. A restart or expired cursor discards incompatible local event
 history. Older wrappers without this endpoint retain counter-based GTPS/TPS
 and TTFT mean/sigma over the precise 30-minute history; their P90 is `null`,
-not inferred from bucket averages.
+not inferred from bucket averages. Cumulative counters and event rows recorded
+by a pre-clamp wrapper keep their old, unclamped values until that wrapper is
+upgraded and restarted, because a sum of old GTPS values cannot be
+reconstructed. API-provider usage events are sampled by the dashboard and use
+the new clamp immediately; wrapper instance counters require the rollout.
 
 New request-metric definitions:
 
-- **GTPS** = completion tokens / (request end − first valid token). Its
-  numerator includes only streaming requests with a measured generation
-  interval. The overall value is the sum of those tokens divided by the sum
-  of generation intervals; the per-request average is the arithmetic mean of
-  individual GTPS values. TTFT is excluded from generation time.
+- **GTPS** = completion tokens / generation time, where generation time is
+  `max(1 second, request end − first valid token)`. Sub-second post-TTFT
+  delivery is below the declared one-second resolution, so it is clamped to
+  that resolution; GTPS is a conservative rate at this resolution, not an
+  exact sub-second measurement. The clamp is applied when each sample is
+  recorded, including its stored generation denominator, so bucket overall
+  and per-request averages remain consistent. Its numerator includes only
+  streaming requests with a measured first token and positive total duration.
+  The overall value is the sum of those tokens divided by the sum of clamped
+  generation intervals; the per-request average is the arithmetic mean of
+  individual clamped GTPS values. TTFT and TPS keep their real measured
+  values and are not clamped. A sub-second request can therefore show a lower
+  GTPS than TPS even though GTPS excludes TTFT; that is the intended effect
+  of the one-second floor, not a calculation error.
 - **TPS** = completion tokens / full request duration. It includes TTFT but
   excludes idle time between requests. Successful non-stream requests enter
   TPS only. Overall and per-request averages use their corresponding raw
   totals, never averages of bucket or provider averages.
 - **TTFT** cards show total wait, sample-weighted mean, population sigma
-  (`÷ n`), P30 and P90 with linear interpolation. Thirty-second buckets show
-  the mean bar, mean±sigma interval, P30 dashed line/circle, P90 diamond and
-  sample count. Sigma intervals are omitted for `n < 2`. Raw TTFT samples
-  across all selected nodes and providers are combined before P30/P90; bucket
-  percentiles are never averaged.
+  (`÷ n`), P30 and P90 with linear interpolation. GTPS, TPS and TTFT share
+  the window-throughput bucket grid: `max(1, ceil(window_seconds / 96))`
+  seconds per bucket (1s/4s/19s/75s/225s for 60s/5min/30min/2h/6h). Each
+  bucket shows the mean bar, mean±sigma interval, P30 dashed line/circle, P90
+  diamond and sample count as applicable. Sigma intervals are omitted for
+  `n < 2`. Raw TTFT samples across all selected nodes and providers are
+  combined before P30/P90; bucket percentiles are never averaged.
 - Every request belongs wholly to the bucket containing its `end_ts`.
   Empty buckets stay empty. The existing time-attributed chart remains
   labelled **窗口吞吐** for comparison; it is not the new per-request TPS.

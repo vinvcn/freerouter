@@ -86,6 +86,10 @@ class Config:
     router_lifecycle_state: str = os.environ.get(
         "NIM_ROUTER_LIFECYCLE_STATE", ""
     )
+    # Durable new-business fence; the CLI supplies the production path.
+    router_maintenance_state: str = os.environ.get(
+        "NIM_ROUTER_MAINTENANCE_STATE", ""
+    )
     # Dashboard-owned NIM settings. Empty keeps library/tests off production.
     nim_provider_settings_file: str = os.environ.get(
         "NIM_PROVIDER_SETTINGS_FILE", ""

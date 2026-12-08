@@ -390,17 +390,18 @@ def test_capacity_validation_failure_never_blocks_the_node(tmp_path, monkeypatch
     manager.start()
     try:
         manager.set_desired(KIMI, True)
-        # Give the controller enough polls to fail well past three attempts.
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        # Observe distinct settled retries, not transient repair phases.
+        retry_counts = set()
+        deadline = time.monotonic() + 3.0
+        while len(retry_counts) < 3 and time.monotonic() < deadline:
             node = manager.snapshot()["models"][0]["nodes"][0]
             assert node["phase"] != "blocked"
             assert node["attempts"] == 0
-            time.sleep(0.1)
-        node = manager.snapshot()["models"][0]["nodes"][0]
-        assert node["phase"] == "retry_wait"
-        assert node["category"] == "capacity"
-        assert node["capacity_retries"] >= 3
+            if node["phase"] == "retry_wait":
+                assert node["category"] == "capacity"
+                retry_counts.add(node["capacity_retries"])
+            time.sleep(0.001)
+        assert len(retry_counts) >= 3
         # Once upstream has capacity again the node recovers on its own.
         runtime.capacity_validation.clear()
         wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
@@ -810,11 +811,13 @@ def test_repeated_enable_is_idempotent(tmp_path, monkeypatch) -> None:
     manager.start()
     try:
         manager.set_desired(KIMI, True)
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        wait_until(
+            lambda: manager.snapshot()["models"][0]["phase"] == "ready"
+            and manager.snapshot()["models"][0]["operation"] is None
+        )
         starts = runtime.chrome_starts
         validations = dict(runtime.validation_calls)
         operation = manager.set_desired(KIMI, True)
-        time.sleep(0.05)
         assert operation["message"] == "already enabled"
         assert manager.snapshot()["models"][0]["phase"] == "ready"
         assert runtime.chrome_starts == starts
@@ -869,6 +872,12 @@ def test_disable_stop_failure_stays_draining_and_reports_error(
         wait_until(
             lambda: manager.snapshot()["models"][0]["nodes"][0]["phase"]
             == "retry_wait"
+        )
+        wait_until(
+            lambda: "stop wrapper failed"
+            in (manager.snapshot()["models"][0]["operation"] or {}).get(
+                "message", ""
+            )
         )
         model = manager.snapshot()["models"][0]
         assert model["phase"] == "draining"
@@ -1023,12 +1032,18 @@ def test_restart_recycles_model_and_finishes(tmp_path, monkeypatch) -> None:
     manager.start()
     try:
         manager.set_desired(KIMI, True)
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        wait_until(
+            lambda: manager.snapshot()["models"][0]["phase"] == "ready"
+            and manager.snapshot()["models"][0]["operation"] is None
+        )
         starts = runtime.chrome_starts
         stops = runtime.chrome_stops
         operation = manager.restart(KIMI)
         assert operation["action"] == "restart"
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        wait_until(
+            lambda: manager.snapshot()["models"][0]["phase"] == "ready"
+            and manager.snapshot()["models"][0]["operation"] is None
+        )
         assert runtime.chrome_starts == starts + 4
         assert runtime.chrome_stops >= stops + 4
         model = manager.snapshot()["models"][0]

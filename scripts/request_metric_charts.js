@@ -36,7 +36,7 @@
   function bucketLines(bucket, kind) {
     const m = bucket;
     if (kind === "gtps") return [
-      `${m.gtps_tokens} tokens · 书写合计 ${fmt(m.generation_s_total)}s · ${m.gtps_samples} 条`,
+      `${m.gtps_tokens} tokens · 书写合计 ${fmt(m.generation_s_total)}s（每条至少 1s）· ${m.gtps_samples} 条`,
       `整体 = ${m.gtps_tokens} ÷ ${fmt(m.generation_s_total)} = ${fmt(m.gtps)}`,
       `每条平均 = 各条 GTPS 之和 ÷ ${m.gtps_samples} = ${fmt(m.gtps_avg)}`,
     ];
@@ -100,7 +100,7 @@
     ]);
   }
 
-  function chartWindow(buckets, kind) {
+  function chartWindow(buckets) {
     const rows = Array.isArray(buckets) ? buckets : [];
     const first = rows[0] || {};
     const last = rows.at(-1) || first;
@@ -112,13 +112,29 @@
       } : null;
     const windowS = configured?.windowS > 0 ? configured.windowS :
       Number(last.end_ts) - Number(first.ts) || 300;
-    const bucketS = (configured?.bucketS > 0 ? configured.bucketS :
-      fallbackBucket > 0 ? fallbackBucket :
-      kind === "ttft" ? Math.min(windowS, 30) : Math.max(1, Math.ceil(windowS / 96)));
+    const bucketS = (fallbackBucket > 0 ? fallbackBucket :
+      configured?.bucketS > 0 ? configured.bucketS :
+      Math.max(1, Math.ceil(windowS / 96)));
     const now = configured && Number.isFinite(configured.now) ? configured.now : Number(last.end_ts);
     const start = configured ? Math.floor((now - windowS) / bucketS) * bucketS :
       Number(first.ts) || 0;
-    return {t0: start, t1: start + windowS, bucketS};
+    // DATA and the DOM series can come from different refresh snapshots. Keep
+    // the configured grid-aligned left edge, but cover every real finite bucket
+    // without allowing an invalid range to create an infinite x scale.
+    const bucketEnd = rows.reduce((latest, bucket) => {
+      const ts = Number(bucket?.ts), end = Number(bucket?.end_ts);
+      return Number.isFinite(ts) && Number.isFinite(end) && end > ts
+        ? Math.max(latest, end) : latest;
+    }, -Infinity);
+    const end = configured ? Math.max(start + windowS, now, bucketEnd) :
+      Number.isFinite(bucketEnd) ? bucketEnd : Number(last.end_ts);
+    return {t0: start, t1: end > start ? end : start + windowS, bucketS};
+  }
+
+  function bucketLabel(bucketS) {
+    if (bucketS >= 60 && bucketS % 3600 === 0) return `${bucketS / 3600} 小时桶`;
+    if (bucketS >= 60 && bucketS % 60 === 0) return `${bucketS / 60} 分钟桶`;
+    return `${bucketS} 秒桶`;
   }
 
   // Time ticks are independent of data density: empty buckets still occupy
@@ -155,9 +171,11 @@
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, width, height); ctx.font = "10px sans-serif";
     const all = Array.isArray(buckets) ? buckets : [];
-    const {t0: start, t1: end, bucketS} = chartWindow(all, kind);
+    const {t0: start, t1: end, bucketS} = chartWindow(all);
     const present = all.filter(bucket =>
-      kind === "ttft" ? bucket.ttft_samples : bucket[`${kind}_samples`]);
+      Number.isFinite(Number(bucket.ts)) && Number.isFinite(Number(bucket.end_ts)) &&
+      bucket.end_ts > bucket.ts &&
+      (kind === "ttft" ? bucket.ttft_samples : bucket[`${kind}_samples`]));
     if (!present.length) {
       ctx.fillStyle = "#8b949e"; ctx.textAlign = "center";
       ctx.fillText("暂无有效样本，不补零", width / 2, height / 2);
@@ -184,7 +202,6 @@
     const max = Math.max(1, ...present.flatMap(b =>
       [barValue(b), lineValue(b), p30Value(b), ...(bounds(b) || [])].filter(v => v != null))) * 1.15;
     const y = value => margin.top + innerH - value / max * innerH;
-    const stepX = innerW / Math.max(1, Math.ceil((end - start) / bucketS));
     const x = ts => margin.left + (ts - start) / (end - start) * innerW;
     const ticks = axisTicks(start, end, innerW, bucketS);
     const sampleLabelEvery = Math.max(1, Math.ceil(present.length / Math.max(2, Math.floor(innerW / 65))));
@@ -204,7 +221,9 @@
     ].filter(Boolean).join(" · ");
     ctx.fillText(kind === "ttft" ? ttftLegend : "线：每条平均", width - margin.right, 9);
     const points = present.map(bucket => {
-      const center = x(bucket.ts) + stepX / 2, barW = Math.max(3, Math.min(26, stepX * .65));
+      const left = x(bucket.ts), right = x(bucket.end_ts);
+      const center = (left + right) / 2;
+      const barW = Math.max(3, Math.min(26, (right - left) * .65));
       const interval = bounds(bucket);
       if (interval) {
         const upper = y(interval[1]), lower = y(interval[0]);
@@ -221,7 +240,7 @@
         ctx.fillRect(center - barW / 2, y(barValue(bucket)), barW, margin.top + innerH - y(barValue(bucket)));
       }
       ctx.globalAlpha = 1;
-      return {bucket, center, left: x(bucket.ts), right: x(bucket.ts) + stepX,
+      return {bucket, center, left, right,
         lineY: lineValue(bucket) == null ? null : y(lineValue(bucket)),
         p30Y: p30Value(bucket) == null ? null : y(p30Value(bucket))};
     });
@@ -279,9 +298,9 @@
     canvas.dataset.sampleLabels = String(Math.ceil(points.length / sampleLabelEvery));
     canvas.classList.remove("is-empty");
     canvas.setAttribute("aria-label", kind === "ttft"
-      ? "TTFT 30 秒分桶：柱为平均，区间为平均 ± σ，青色虚线圆点为 P30，黄色菱形为 P90；单样本不画 σ 区间"
-      : `${kind.toUpperCase()} 分桶：柱为整体，线为每条平均`);
-    canvas._drawState = {points, ticks, t0: start, t1: end, width, height,
+      ? `TTFT ${bucketLabel(bucketS)}：柱为平均，区间为平均 ± σ，青色虚线圆点为 P30，黄色菱形为 P90；单样本不画 σ 区间`
+      : `${kind.toUpperCase()} ${bucketLabel(bucketS)}：柱为整体，线为每条平均`);
+    canvas._drawState = {points, ticks, t0: start, t1: end, bucketS, width, height,
       margin, innerW, innerH, image: ctx.getImageData(0, 0, width, height), hoverY: null};
     canvas.onmousemove = event => {
       const rect = canvas.getBoundingClientRect();
@@ -301,11 +320,11 @@
   }
 
   function formula(kind, m) {
-    const single = kind === "gtps" ? "GTPS = tokens ÷ 书写时间（不含 TTFT）"
+    const single = kind === "gtps" ? "GTPS = tokens ÷ max(1s, 书写时间（不含 TTFT）)；因 1 秒下限，GTPS 可能低于 TPS"
       : kind === "tps" ? "TPS = tokens ÷ 每条总耗时（含 TTFT，不含请求间空闲）"
       : "TTFT = 收到请求 → 首个有效 token";
     const bucket = kind === "ttft" ? "柱 = 平均；区间 = 平均 ± σ；青色虚线圆点 = P30；黄色菱形 = P90；n < 2 不画 σ 区间"
-      : `桶整体 = 桶内总 tokens ÷ ${kind === "gtps" ? "总书写时间" : "各条总耗时之和"}；线 = 每条平均`;
+      : `桶整体 = 桶内总 tokens ÷ ${kind === "gtps" ? "总书写时间（每条至少 1s）" : "各条总耗时之和"}；线 = 每条平均`;
     const overall = kind === "ttft"
       ? `平均 = ${fmt(m.ttft_total_ms / 1000)}s 总等待 ÷ ${m.ttft_samples} = ${seconds(m.ttft_mean_ms)}；σ = ${seconds(m.ttft_stddev_ms)}；P30 = ${seconds(m.ttft_p30_ms)}；P90 = ${seconds(m.ttft_p90_ms)}`
       : `整体（大字）= ${kind === "gtps" ? m.gtps_tokens : m.tokens} ÷ ${fmt(kind === "gtps" ? m.generation_s_total : m.duration_s_total)} = ${fmt(m[kind])}；每条平均（小字）= ${fmt(m[`${kind}_avg`])}`;
@@ -410,7 +429,7 @@
       <button class="request-metric-expand" type="button" title="全屏放大图表" aria-label="全屏放大图表" aria-expanded="false" onclick="toggleRequestMetricFullscreen(this.closest('.request-metric-card'))">⛶</button>
       <span class="label">${level} ${title} · ${windowLabel()}</span>
       <strong>${value}</strong><span class="sub">${sub}</span>${controls}<canvas class="trend" tabindex="0"></canvas>
-      <span class="chart-label">${kind === "ttft" ? "30 秒桶 · 柱 = 平均 · 竖区间 = 平均 ± σ · 青色虚线 = P30 · 黄色菱形 = P90" : "柱 = 整体 · 线 = 每条平均 · 空桶不补零"}</span>${formula(kind, metrics)}</div>`;
+      <span class="chart-label">${bucketLabel(chartWindow(buckets).bucketS)} · ${kind === "ttft" ? "柱 = 平均 · 竖区间 = 平均 ± σ · 青色虚线 = P30 · 黄色菱形 = P90" : "柱 = 整体 · 线 = 每条平均 · 空桶不补零"}</span>${formula(kind, metrics)}</div>`;
   };
 
   window.drawRequestMetricCell = function(item, kind, buckets) {

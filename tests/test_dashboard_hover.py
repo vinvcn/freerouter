@@ -556,6 +556,19 @@ function gtpsBucket(ts, samples, value = 20) {
     gtps_avg: samples ? value : null, gtps_samples: samples,
     gtps_tokens: samples ? 100 : 0, generation_s_total: samples ? 5 : 0};
 }
+function requestBucket(kind, ts, bucketS, samples = 1) {
+  const bucket = gtpsBucket(ts, samples);
+  bucket.end_ts = ts + bucketS;
+  Object.assign(bucket, {
+    tps: samples ? 20 : null, tps_avg: samples ? 20 : null,
+    tps_samples: samples, tokens: samples ? 100 : 0,
+    duration_s_total: samples ? 5 : 0,
+    ttft_samples: samples, ttft_total_ms: samples ? 2000 : 0,
+    ttft_mean_ms: samples ? 1000 : null, ttft_stddev_ms: null,
+    ttft_p30_ms: samples ? 900 : null, ttft_p90_ms: samples ? 1100 : null,
+  });
+  return bucket;
+}
 const source = fs.readFileSync("scripts/request_metric_charts.js", "utf8");
 vm.runInNewContext(source, {document, window, localStorage, innerWidth, innerHeight,
   requestAnimationFrame, DATA, windowSeconds, windowLabel, redrawUnifiedHover,
@@ -568,6 +581,150 @@ def run_request_chart_script(body: str) -> subprocess.CompletedProcess[str]:
         ["node", "-e", REQUEST_CHART_ENV + body], text=True,
         cwd=ROOT, capture_output=True, check=False,
     )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_syntax() -> None:
+    result = subprocess.run(
+        ["node", "--check", "scripts/request_metric_charts.js"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_shared_bucket_width_and_dynamic_copy() -> None:
+    result = run_request_chart_script(r"""
+const windows = [[60, 1], [300, 4], [1800, 19], [7200, 75], [21600, 225]];
+for (const [windowS, bucketS] of windows) {
+  DATA.now = windowS + bucketS + 0.5;
+  DATA.window.seconds = windowS;
+  DATA.window.bucket_s = bucketS;
+  DATA.window.label = `${windowS}s`;
+  const origin = Math.floor((DATA.now - windowS) / bucketS) * bucketS;
+  const rows = Array.from({length: Math.ceil((DATA.now - origin) / bucketS)}, (_, index) =>
+    requestBucket("gtps", origin + index * bucketS, bucketS,
+      index === 2 || index === Math.ceil((DATA.now - origin) / bucketS) - 1 ? 1 : 0));
+  const latest = rows.at(-1);
+  assert(latest.ts < DATA.now && latest.end_ts > DATA.now, `${windowS}s live bucket`);
+  for (const kind of ["gtps", "tps", "ttft"]) {
+    const {element, canvas} = card(kind, 600);
+    const metrics = {
+      gtps: 20, gtps_avg: 19, gtps_samples: 3,
+      gtps_tokens: 300, generation_s_total: 15,
+      tps: 10, tps_avg: 9, tps_samples: 3,
+      tokens: 300, duration_s_total: 30,
+      ttft_mean_ms: 1000, ttft_stddev_ms: 100, ttft_samples: 3,
+      ttft_total_ms: 3000, ttft_p30_ms: 900, ttft_p90_ms: 1200,
+    };
+    const html = window.requestMetricCell(kind, metrics, [], "测试");
+    assert(html.includes(`${bucketS} 秒桶`), `${kind} ${windowS}s label`);
+    if (kind === "gtps") {
+      assert(html.includes("max(1s, 书写时间（不含 TTFT）)"));
+      assert(html.includes("因 1 秒下限，GTPS 可能低于 TPS"));
+      assert(html.includes("总书写时间（每条至少 1s）"));
+    }
+    window.drawRequestMetricCell(element, kind, rows);
+    const state = canvas._drawState;
+    assert.equal(state.bucketS, bucketS);
+    assert.equal(state.t0, origin, `${kind} ${windowS}s grid origin`);
+    assert.equal(state.t1, latest.end_ts, `${kind} ${windowS}s complete live bucket`);
+    assert(state.t1 > DATA.now && state.t1 > state.t0);
+    assert.equal(state.points.length, 2, `${kind} empty buckets stay null`);
+    const point = state.points.at(-1);
+    assert.equal(point.bucket, latest);
+    const expectedWidth = (latest.end_ts - latest.ts) / (state.t1 - state.t0) * state.innerW;
+    assert(Math.abs(point.right - point.left - expectedWidth) < 1e-9);
+    assert(Math.abs(point.right - state.margin.left - state.innerW) < 1e-9);
+    assert(Number.isFinite(point.center));
+    canvas.onmousemove({clientX: canvas.width - state.margin.right, clientY: 50});
+    assert.equal(Number(canvas.dataset.crosshairTime), latest.ts);
+    assert(canvas.attributes["aria-label"].includes(`${bucketS} 秒桶`));
+    // Overall card values come from window metrics, not from buckets.
+    assert(html.includes("<strong>20.00</strong>") === (kind === "gtps"));
+    assert(html.includes("<strong>10.00</strong>") === (kind === "tps"));
+    assert(html.includes("总等待 3.00s") === (kind === "ttft"));
+  }
+}
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_live_domain_covers_complete_latest_bucket() -> None:
+    result = run_request_chart_script(r"""
+DATA.now = 1911;
+DATA.window.seconds = 1800;
+DATA.window.bucket_s = 19;
+const origin = Math.floor((DATA.now - DATA.window.seconds) / DATA.window.bucket_s) *
+  DATA.window.bucket_s;
+const count = Math.ceil((DATA.now - origin) / DATA.window.bucket_s);
+const rows = Array.from({length: count}, (_, index) =>
+  requestBucket("gtps", origin + index * DATA.window.bucket_s, DATA.window.bucket_s,
+    index === 2 || index === count - 1 ? 1 : 0));
+assert.equal(origin, 95);
+assert.equal(rows.at(-1).ts, 1900);
+assert.equal(rows.at(-1).end_ts, 1919);
+const {element, canvas} = card("gtps", 600);
+window.drawRequestMetricCell(element, "gtps", rows);
+const state = canvas._drawState;
+assert.equal(state.t0, 95);
+assert.equal(state.t1, 1919, "cover now and the backend's complete final bucket");
+assert(state.t1 > DATA.now && state.t1 > state.t0);
+assert.equal(state.points.length, 2, "empty buckets must not become zero");
+const latest = state.points.at(-1);
+assert.equal(latest.bucket, rows.at(-1));
+assert(Math.abs(latest.right - state.margin.left - state.innerW) < 1e-9);
+assert(latest.left >= state.margin.left && Number.isFinite(latest.center));
+canvas.onmousemove({clientX: canvas.width - state.margin.right, clientY: 50});
+assert.equal(Number(canvas.dataset.crosshairTime), 1900);
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_request_chart_domain_uses_all_finite_bucket_edges() -> None:
+    result = run_request_chart_script(r"""
+DATA.now = 1796536940;
+DATA.window.seconds = 300;
+DATA.window.bucket_s = 4;
+const start = 1796536640;
+const rows = Array.from({length: 76}, (_, index) =>
+  requestBucket("gtps", start + index * 4, 4, index === 75 ? 1 : 0));
+assert.equal(rows.at(-1).end_ts, 1796536944);
+const {element, canvas} = card("gtps", 600);
+window.drawRequestMetricCell(element, "gtps", rows);
+assert.equal(canvas._drawState.t0, start);
+assert.equal(canvas._drawState.t1, 1796536944);
+assert(canvas._drawState.t1 >= rows.at(-1).end_ts);
+canvas.onmousemove({clientX: canvas.width - canvas._drawState.margin.right, clientY: 50});
+assert.equal(Number(canvas.dataset.crosshairTime), DATA.now);
+
+// The DOM series and DATA can come from different refresh snapshots. Do not
+// assume array order, or let a stale final array entry hide a newer bucket.
+const rotated = card("gtps", 600);
+const rotatedRows = [rows.at(-1), ...rows.slice(0, -1)];
+window.drawRequestMetricCell(rotated.element, "gtps", rotatedRows);
+assert.equal(rotated.canvas._drawState.t0, start);
+assert.equal(rotated.canvas._drawState.t1, 1796536944);
+assert(rotated.canvas._drawState.points[0].right <=
+  rotated.canvas.width - rotated.canvas._drawState.margin.right);
+
+// Non-finite or inverted buckets are not real time ranges: ignore them for
+// both the domain and drawing instead of producing an infinite x scale.
+const guarded = card("gtps", 600);
+const guardedRows = [requestBucket("gtps", start, 4),
+  requestBucket("gtps", DATA.now, 4), requestBucket("gtps", start + 4, 4)];
+guardedRows[1].end_ts = Infinity;
+guardedRows[2].end_ts = guardedRows[2].ts - 4;
+window.drawRequestMetricCell(guarded.element, "gtps", guardedRows);
+assert.equal(guarded.canvas._drawState.t0, start);
+assert.equal(guarded.canvas._drawState.t1, DATA.now);
+assert.equal(guarded.canvas._drawState.points.length, 1);
+assert(Number.isFinite(guarded.canvas._drawState.t0));
+assert(Number.isFinite(guarded.canvas._drawState.t1));
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
@@ -654,14 +811,36 @@ DATA.now = 1800;
 DATA.window.seconds = 1800;
 DATA.window.bucket_s = 20;
 const {element, canvas} = card("gtps", 240);
+// Keep an aligned edge to isolate the real-time max(now, last.end_ts) rule.
 const rows = Array.from({length: 90}, (_, index) =>
-  gtpsBucket(index * 20, index === 45 ? 1 : 0));
+  requestBucket("gtps", index * 20, 20, index === 45 ? 1 : 0));
 window.drawRequestMetricCell(element, "gtps", rows);
 assert.equal(canvas._drawState.t0, 0);
 assert.equal(canvas._drawState.t1, 1800);
 assert.equal(canvas._drawState.ticks.map(tick => tick.ts).join(","), "0,900,1800");
 assert.equal(canvas._drawState.points.length, 1);
 assert.equal(canvas._drawState.points[0].bucket, rows[45]);
+
+// Layout is based on each bucket's actual [ts, end_ts), not on a nominal
+// global step. This also keeps a final partial bucket correctly sized.
+DATA.now = 190;
+DATA.window.seconds = 190;
+DATA.window.bucket_s = 19;
+const actual = card("gtps", 240);
+const actualRows = [requestBucket("gtps", 0, 40), requestBucket("gtps", 40, 19),
+  requestBucket("gtps", 171, 19)];
+window.drawRequestMetricCell(actual.element, "gtps", actualRows);
+const actualPoints = actual.canvas._drawState.points;
+const actualX = ts => actual.canvas._drawState.margin.left +
+  ts / 190 * actual.canvas._drawState.innerW;
+actualPoints.forEach((point, index) => {
+  assert(Math.abs(point.left - actualX(actualRows[index].ts)) < 1e-9);
+  assert(Math.abs(point.right - actualX(actualRows[index].end_ts)) < 1e-9);
+  assert(Math.abs(point.center - (point.left + point.right) / 2) < 1e-9);
+});
+actual.canvas.onmousemove({clientX: (actualPoints[0].left + actualPoints[0].right) / 2,
+  clientY: 50});
+assert.equal(Number(actual.canvas.dataset.crosshairTime), 0);
 
 // Use a separate realm without DATA/windowSeconds to exercise the standalone
 // fallback rather than accidentally depending on dashboard globals.

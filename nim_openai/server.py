@@ -21,7 +21,12 @@ from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
-from .sse import SseTokenDetector, payload_has_token
+from .sse import (
+    SseTokenDetector,
+    complete_sse_events,
+    observe_sse_event,
+    payload_has_token,
+)
 
 
 log = logging.getLogger(__name__)
@@ -90,8 +95,15 @@ async def health_endpoint(request: Request) -> JSONResponse:
 
 
 def backend_probe(request: Request) -> bool:
-    """Validate the wrapper's signed credential; a bare marker is not enough."""
+    """Validate the wrapper's own signed probe; never a per-node Router key.
+
+    Router monitor probes call wrappers directly, so the Router HTTP endpoint
+    deliberately has no probe bypass: a node key must never authorise arbitrary
+    cross-provider business traffic or hide it from business metrics.
+    """
     cfg: Config = request.app.state.cfg
+    if getattr(request.app.state.backend, "is_router", False):
+        return False
     return valid_probe_header(
         request.headers.get("x-nim-monitor-probe"),
         cfg.nim_monitor_probe_key,
@@ -108,9 +120,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     monitor_probe = False
     request_counted = False
 
-    def _usage_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int]:
-        usage = usage or {}
+    def _usage_tokens(usage: Any) -> tuple[int, int, int]:
+        if not isinstance(usage, dict):
+            return 0, 0, 0
         details = usage.get("completion_tokens_details") or {}
+        if not isinstance(details, dict):
+            details = {}
         return (
             int(usage.get("prompt_tokens") or 0),
             int(usage.get("completion_tokens") or 0),
@@ -132,22 +147,41 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 duration_s=time.perf_counter() - started,
             )
             return
-        # Streamed requests report tokens incrementally via record_tokens,
-        # so only non-stream (or untracked remainder) tokens go here.
-        ptok, ctok, rtok = _usage_tokens(usage) if not is_stream else (0, 0, 0)
+        ptok, ctok, rtok = _usage_tokens(usage)
+        router_stream = is_stream and getattr(backend, "is_router", False)
+        completion_known = (
+            isinstance(usage, dict) and "completion_tokens" in usage
+        )
+        # A non-stream completion already includes its prompt tokens. Ordinary
+        # streams recorded prompt/reasoning deltas; router streams did not.
+        prompt_tokens = ptok if not is_stream or router_stream else 0
+        reasoning_tokens = rtok if not is_stream or router_stream else 0
         metrics.record_end(
             stream=is_stream,
             status=status,
             duration_s=time.perf_counter() - started,
             ttft_s=first_token_s if completed else None,
-            request_completion_tokens=_usage_tokens(usage)[1] if is_stream else None,
-            prompt_tokens=ptok,
-            completion_tokens=ctok,
-            reasoning_tokens=rtok,
+            request_completion_tokens=ctok if completion_known else None,
+            usage_known=completion_known,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=ctok if not is_stream or router_stream else 0,
+            reasoning_tokens=reasoning_tokens,
             error=error,
         )
 
     try:
+        backend: Backend = request.app.state.backend
+        if (
+            getattr(backend, "is_router", False)
+            and backend.maintenance.enabled
+            and not backend_probe(request)
+        ):
+            raise OpenAIError(
+                "Router is in maintenance mode; new business requests are paused",
+                status_code=503,
+                code="router_maintenance",
+                headers={"Retry-After": "5"},
+            )
         _check_auth(request)
         try:
             body = await request.json()
@@ -161,12 +195,21 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
         validate_request(req)
         monitor_probe = backend_probe(request)
-        if not monitor_probe:
-            metrics.record_start(stream=bool(req.stream))
-            request_counted = True
         is_stream = bool(req.stream)
-
         backend: Backend = request.app.state.backend
+        if getattr(backend, "is_router", False) and not monitor_probe:
+            if not backend.maintenance.admit(metrics, stream=is_stream):
+                raise OpenAIError(
+                    "Router is in maintenance mode; new business requests are paused",
+                    status_code=503,
+                    code="router_maintenance",
+                    headers={"Retry-After": "5"},
+                )
+            request_counted = True
+        elif not monitor_probe:
+            metrics.record_start(stream=is_stream)
+            request_counted = True
+
         log.info(
             "chat request %s model=%s stream=%s messages=%d tools=%d",
             request_id,
@@ -190,14 +233,31 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     async def tracked_stream():
                         nonlocal first_token_s
                         error_text = None
+                        final_usage = None
                         completed = False
                         cancelled = False
                         detector = SseTokenDetector()
+                        sse_buffer = b""
+
+                        def _track_sse(event: bytes) -> None:
+                            nonlocal error_text, final_usage
+                            sse_error, usage = observe_sse_event(event)
+                            if sse_error and error_text is None:
+                                error_text = sse_error
+                            if usage is not None:
+                                final_usage = usage
+
                         try:
                             async for chunk in original_stream:
                                 if first_token_s is None and detector.observe(chunk):
                                     first_token_s = time.perf_counter() - started
+                                sse_buffer += chunk
+                                events, sse_buffer = complete_sse_events(sse_buffer)
+                                for event in events:
+                                    _track_sse(event)
                                 yield chunk
+                            if sse_buffer:
+                                _track_sse(sse_buffer)
                             if first_token_s is None and detector.finish():
                                 first_token_s = time.perf_counter() - started
                             completed = True
@@ -210,6 +270,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         finally:
                             _finish(
                                 "error" if error_text else "ok",
+                                usage=final_usage,
                                 error=error_text,
                                 completed=completed and not cancelled,
                             )
@@ -299,6 +360,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 await handle.close()
                 _finish(
                     "error" if error_text else "ok",
+                    usage=handle.usage,
                     error=error_text,
                     completed=completed and not cancelled,
                 )
@@ -329,6 +391,104 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         _finish("error", error="internal server error")
         exc = OpenAIError("internal server error")
         return _error_response(exc, request_id)
+
+
+def _loopback_client(request: Request) -> bool:
+    """True only for a direct socket peer on loopback.
+
+    The server runs with ProxyHeaders disabled (see __main__), so the ASGI
+    client is the real peer and forwarding headers cannot spoof it.
+    """
+    import ipaddress
+
+    client = request.scope.get("client")
+    host = client[0] if client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _loopback_name(value: str) -> bool:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return value.lower() == "localhost"
+
+
+def _request_host(request: Request) -> str:
+    """Parse Host without confusing IPv6 brackets, ports or userinfo."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit("//" + request.headers.get("host", "")).hostname or ""
+    except ValueError:
+        return ""
+
+
+def _maintenance_control_allowed(request: Request) -> str | None:
+    if not _loopback_client(request) or not _loopback_name(_request_host(request)):
+        return "direct loopback client and Host required"
+    fetch_site = request.headers.get("sec-fetch-site", "").lower()
+    if fetch_site in {"cross-site", "same-site"}:
+        return "cross-origin control request refused"
+    origin = request.headers.get("origin", "")
+    if origin:
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(origin)
+            origin_host = parsed.hostname or ""
+            origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            request_port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            same_origin = (
+                parsed.scheme == request.url.scheme
+                and _loopback_name(origin_host)
+                and origin_port == request_port
+                and not parsed.username and not parsed.password
+                and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment
+            )
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            return "cross-origin control request refused"
+    if request.method == "POST":
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return "application/json required"
+        if request.headers.get("sec-fetch-mode", "").lower() == "no-cors":
+            return "browser no-cors control request refused"
+    return None
+
+
+async def maintenance_control_endpoint(request: Request) -> JSONResponse:
+    """Loopback + same-origin + JSON-only Router maintenance control."""
+    refused = _maintenance_control_allowed(request)
+    if refused is not None:
+        return JSONResponse({"ok": False, "error": refused}, 403)
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    state = backend.maintenance
+    if request.method == "GET":
+        return JSONResponse(state.snapshot(), headers={"cache-control": "no-store"})
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    if set(payload) != {"enabled"} or not isinstance(payload.get("enabled"), bool):
+        return JSONResponse(
+            {"ok": False, "error": "exactly one boolean enabled field required"}, 400,
+        )
+    try:
+        snapshot = state.set_enabled(payload["enabled"])
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
 
 
 async def lifecycle_control_endpoint(request: Request) -> JSONResponse:
@@ -513,6 +673,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/healthz",
                 "/health",
                 "/control/lifecycle",
+                "/control/maintenance",
                 "/control/nim/settings",
                 "/control/nim/test",
                 "/control/nim/test-key",
@@ -598,6 +759,7 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     backend = request.app.state.backend
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
+        payload["maintenance"] = backend.maintenance.snapshot()
     # Local wrapper admission state: slots in use and requests waiting for one.
     queue_snapshot = getattr(backend, "queue_snapshot", None)
     if callable(queue_snapshot):
@@ -651,6 +813,11 @@ async def usage_events_endpoint(request: Request) -> JSONResponse:
 def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     if backend is None:
         backend = build_backend(cfg)
+    if getattr(backend, "is_router", False) and not hasattr(backend, "maintenance"):
+        # Test/custom Router implementations get the same isolated control state.
+        from .maintenance import MaintenanceState
+
+        backend.maintenance = MaintenanceState(cfg.router_maintenance_state)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -684,6 +851,10 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
             Route("/request-metric-events", request_metric_events_endpoint, methods=["GET"]),
             Route("/usage-events", usage_events_endpoint, methods=["GET"]),
             Route("/control/lifecycle", lifecycle_control_endpoint, methods=["POST"]),
+            Route(
+                "/control/maintenance", maintenance_control_endpoint,
+                methods=["GET", "POST"],
+            ),
             Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),
             Route("/control/nim/test", nim_test_endpoint, methods=["POST"]),
             Route("/control/nim/test-key", nim_test_key_endpoint, methods=["POST"]),

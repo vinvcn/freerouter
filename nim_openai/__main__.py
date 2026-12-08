@@ -70,6 +70,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Last controller-published lifecycle state JSON",
     )
     r.add_argument(
+        "--router-maintenance-state",
+        default=os.environ.get(
+            "NIM_ROUTER_MAINTENANCE_STATE",
+            "~/.local/share/nim-openai/router-maintenance.json",
+        ),
+        help="Durable Router maintenance fence JSON (never in a release directory)",
+    )
+    r.add_argument(
         "--nim-rate-limit-state-file",
         default=os.environ.get(
             "NIM_RATE_LIMIT_STATE_FILE",
@@ -215,6 +223,7 @@ def main() -> None:
         router_affinity_ttl_s=args.router_affinity_ttl_s,
         router_api_keys_file=args.router_api_keys_file,
         router_lifecycle_state=args.router_lifecycle_state,
+        router_maintenance_state=args.router_maintenance_state,
         opencode_go_settings_file=args.opencode_go_settings_file,
         playground_race_settings_file=args.playground_race_settings_file,
         nim_provider_settings_file=args.nim_provider_settings_file,
@@ -222,7 +231,12 @@ def main() -> None:
     )
 
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())
+    uvicorn.run(
+        app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower(),
+        # Loopback control endpoints must see the real socket peer, never a
+        # forwarded header. All services here bind 127.0.0.1 directly.
+        proxy_headers=False,
+    )
 
 
 if __name__ == "__main__":
