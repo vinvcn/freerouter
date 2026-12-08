@@ -11,7 +11,7 @@ import pytest
 
 from scripts.race_benchmark import MODEL, Benchmark, JsonlStore, export_committed, stream_request
 from scripts.race_benchmark_analysis import analyze
-from scripts.race_benchmark_render import _progress_section, _scan_requests, render_report
+from scripts.race_benchmark_render import _expected_pressure_cells, _progress_section, _scan_requests, render_report
 
 
 CELL = {
@@ -30,6 +30,117 @@ def request_records(cell: dict[str, Any]) -> list[dict[str, Any]]:
 
 def cost_record(cell: dict[str, Any]) -> dict[str, Any]:
     return {"record_type": "cost", **cell}
+
+
+def pressure_args(tmp_path: Path, **overrides: Any) -> argparse.Namespace:
+    values = {
+        "output": str(tmp_path), "base_url": "http://127.0.0.1:18011",
+        "production_url": "http://127.0.0.1:8011", "max_tokens": 300,
+        "request_timeout": 600.0, "scope": "canary", "canary": True,
+        "main_requests": 200, "pressure": False, "pressure_only": True,
+        "pressure_requests": 30, "external_limit": 10, "queue_limit": 0,
+        "guard_interval": 15.0, "guard_timeout": 3600.0, "metrics_interval": 5.0,
+        "export_only": False,
+    }
+    return argparse.Namespace(**{**values, **overrides})
+
+
+def test_pressure_only_schedules_195_unique_cells_without_main(tmp_path: Path) -> None:
+    benchmark = Benchmark(pressure_args(tmp_path))
+    assert benchmark.config["main_requests_per_lane"] == 0
+    assert benchmark.config["pressure_requests_per_lane"] == 30
+    cells: list[dict[str, Any]] = []
+
+    class Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def get(self, path: str) -> Any:
+            assert path == "/health"
+            return type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: {}})()
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class Reader:
+        def __init__(self, client: Any, production: Any) -> None:
+            pass
+
+    original_client, original_reader = httpx.AsyncClient, __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader
+    try:
+        httpx.AsyncClient = Client
+        __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader = Reader
+        async def run_phase(client: Any, reader: Any, phase: str, concurrency: int, total: int) -> None:
+            assert total == 30
+            remaining = total
+            while remaining:
+                size = min(concurrency, remaining)
+                start = total - remaining + 1
+                for lanes in (1, 2, 3, 4, 5):
+                    cells.append({
+                        "experiment": "benefit" if phase == "main" else "stability",
+                        "cell_id": f"{phase}-c{concurrency}-n{lanes}-start{start:04d}",
+                        "concurrency": concurrency, "lanes": lanes, "request_count": size,
+                    })
+                remaining -= size
+        benchmark.run_phase = run_phase
+        async def settings(client: Any, lanes: int) -> dict[str, Any]:
+            return {"enabled": False}
+        benchmark.settings = settings
+        asyncio.run(benchmark.run())
+    finally:
+        httpx.AsyncClient = original_client
+        __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader = original_reader
+    assert len(cells) == 195
+    assert len({cell["cell_id"] for cell in cells}) == 195
+    assert sum(cell["request_count"] for cell in cells) == 450
+    assert not any(cell["cell_id"].startswith("main-") for cell in cells)
+    assert {cell["cell_id"] for cell in cells} == _expected_pressure_cells(benchmark.config)
+
+
+@pytest.mark.asyncio
+async def test_pressure_only_final_cleanup_disables_even_after_failure(tmp_path: Path) -> None:
+    benchmark = Benchmark(pressure_args(tmp_path))
+    settings_calls: list[int] = []
+
+    class Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def get(self, path: str) -> Any:
+            return type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: {}})()
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class Reader:
+        def __init__(self, client: Any, production: Any) -> None:
+            pass
+
+    original_client = httpx.AsyncClient
+    original_reader = __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader
+    try:
+        httpx.AsyncClient = Client
+        __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader = Reader
+        async def run_phase(client: Any, reader: Any, phase: str, concurrency: int, total: int) -> None:
+            raise RuntimeError("injected pressure failure")
+        benchmark.run_phase = run_phase
+        async def settings(client: Any, lanes: int) -> dict[str, Any]:
+            settings_calls.append(lanes)
+            return {"enabled": False}
+        benchmark.settings = settings
+        with pytest.raises(RuntimeError, match="injected pressure failure"):
+            await benchmark.run()
+    finally:
+        httpx.AsyncClient = original_client
+        __import__("scripts.race_benchmark", fromlist=["MetricsReader"]).MetricsReader = original_reader
+    assert settings_calls == [1]
 
 
 def test_recovery_rejects_partial_requests_with_matching_cost(tmp_path: Path) -> None:
@@ -423,6 +534,25 @@ def test_schema2_main_report_is_running_without_finished_event(tmp_path: Path) -
     report, complete = render_report(tmp_path, config, checkpoint, analysis, environment)
     assert complete is False
     assert "RUNNING" in report
+
+
+def test_pressure_only_report_complete_with_exact_cells_and_reproduction(tmp_path: Path) -> None:
+    config, _, _, environment = main_matrix_fixture(tmp_path, finished=True)
+    config.update({"main_requests_per_lane": 0, "pressure_only": True, "pressure_concurrencies": [1, 5, 10], "pressure_requests_per_lane": 30})
+    expected = _expected_pressure_cells(config)
+    assert len(expected) == 195
+    attempts = {cell: "pressure" for cell in expected}
+    checkpoint = {"completed_cells": sorted(expected), "committed_attempts": attempts, "updated_at": "now"}
+    analysis = {
+        "export": {"checkpoint_updated_at": "now", "committed_attempts": attempts},
+        "overall": {"benefit": {"error_count": 0}, "stability": {"error_count": 0}},
+    }
+    report, complete = render_report(tmp_path, config, checkpoint, analysis, environment)
+    assert complete is True
+    assert "**COMPLETE**" in report
+    assert "压力切片（C1/C5/C10 × disabled/N2/3/4/5） | 195 / 195" in report
+    assert "--pressure-only --pressure-requests 30" in report
+    assert "--main-requests" not in report
 
 
 def test_legacy_schema_report_behavior_remains_supported(tmp_path: Path) -> None:

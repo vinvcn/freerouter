@@ -236,6 +236,24 @@ def _expected_main_cells(config: Mapping[str, Any]) -> set[str]:
     }
 
 
+def _pressure_only(config: Mapping[str, Any]) -> bool:
+    return _main_matrix(config) and bool(config.get("pressure_only"))
+
+
+def _expected_pressure_cells(config: Mapping[str, Any]) -> set[str]:
+    total = _integer(config.get("pressure_requests_per_lane"))
+    concurrencies = config.get("pressure_concurrencies")
+    lanes = config.get("lanes")
+    if total is None or total <= 0 or not isinstance(concurrencies, list) or not isinstance(lanes, list):
+        return set()
+    return {
+        f"pressure-c{concurrency}-c{concurrency}-n{lane}-start{start:04d}"
+        for concurrency in concurrencies
+        for lane in lanes
+        for start in range(1, total + 1, concurrency)
+    }
+
+
 def _progress_section(
     config: Mapping[str, Any],
     checkpoint: Mapping[str, Any],
@@ -252,13 +270,16 @@ def _progress_section(
         and export.get("committed_attempts") == attempts
     )
     main = _main_matrix(config)
+    pressure_only = _pressure_only(config)
     expected_main = _expected_main_cells(config) if main else set()
+    expected_pressure = _expected_pressure_cells(config) if pressure_only else set()
     expected_benefit, expected_stability = (set(), set()) if main else _expected_cells(config)
     main_done = len(committed & expected_main)
+    pressure_done = len(committed & expected_pressure)
     benefit_done = len(committed & expected_benefit)
     stability_done = len(committed & expected_stability)
-    expected_total = len(expected_main) + len(expected_benefit) + len(expected_stability)
-    expected_cells = expected_main | expected_benefit | expected_stability
+    expected_total = len(expected_main) + len(expected_pressure) + len(expected_benefit) + len(expected_stability)
+    expected_cells = expected_main | expected_pressure | expected_benefit | expected_stability
     events = _scan_events(root / "events.jsonl")
     finished = events.get("last_event") == "benchmark_finished"
     complete = bool(expected_total) and expected_cells <= committed and (finished if main else True)
@@ -288,6 +309,8 @@ def _progress_section(
     progress_rows = []
     if main:
         progress_rows.append(["主矩阵（disabled + N2/3/4/5）", f"{main_done} / {len(expected_main)}"])
+    if pressure_only:
+        progress_rows.append(["压力切片（C1/C5/C10 × disabled/N2/3/4/5）", f"{pressure_done} / {len(expected_pressure)}"])
     progress_rows.extend([
         [
             "配对收益",
@@ -355,6 +378,10 @@ def _environment_section(
         ["主矩阵并发 / 每 lane 请求", " / ".join([
             _exact_integer(config.get("main_concurrency")), _exact_integer(config.get("main_requests_per_lane")),
         ])],
+        *([["压力切片并发 / 每 lane 请求", " / ".join([
+            _text(config.get("pressure_concurrencies")),
+            _exact_integer(config.get("pressure_requests_per_lane")),
+        ])]] if _pressure_only(config) else []),
         ["配对并发", _exact_integer(config.get("benefit_concurrency"))],
         ["配对 block 数", _exact_integer(config.get("benefit_blocks"))],
         ["稳定性每单元重复数", _exact_integer(config.get("stability_reps"))],
@@ -697,8 +724,16 @@ def _reproduction_section(
     if _main_matrix(config):
         run_command.extend([
             "--scope", str(config.get("scope") or "canary"),
-            "--main-requests", _exact_integer(config.get("main_requests_per_lane")),
         ])
+        if _pressure_only(config):
+            run_command.extend([
+                "--pressure-only", "--pressure-requests",
+                _exact_integer(config.get("pressure_requests_per_lane")),
+            ])
+        else:
+            run_command.extend([
+                "--main-requests", _exact_integer(config.get("main_requests_per_lane")),
+            ])
         if not config.get("canary", True):
             run_command.append("--no-canary")
     else:

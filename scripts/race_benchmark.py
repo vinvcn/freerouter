@@ -536,7 +536,8 @@ class Benchmark:
             "admission": "degraded",
             "canary": args.canary,
             "main_concurrency": 3,
-            "main_requests_per_lane": args.main_requests,
+            "main_requests_per_lane": 0 if args.pressure_only else args.main_requests,
+            "pressure_only": args.pressure_only,
             "pressure_concurrencies": [1, 5, 10],
             "pressure_requests_per_lane": args.pressure_requests,
             "lanes": [1, 2, 3, 4, 5],
@@ -697,8 +698,9 @@ class Benchmark:
                 "health": health, "config": self.config,
             })
             try:
-                await self.run_phase(client, reader, "main", 3, self.args.main_requests)
-                if self.args.pressure:
+                if not self.args.pressure_only:
+                    await self.run_phase(client, reader, "main", 3, self.args.main_requests)
+                if self.args.pressure or self.args.pressure_only:
                     for concurrency in (1, 5, 10):
                         await self.run_phase(
                             client, reader, f"pressure-c{concurrency}", concurrency,
@@ -777,7 +779,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scope", choices=("canary", "all"), default="canary")
     parser.add_argument("--canary", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--main-requests", type=int, default=200)
-    parser.add_argument("--pressure", action="store_true", help="run only after main functionality is accepted")
+    pressure_mode = parser.add_mutually_exclusive_group()
+    pressure_mode.add_argument("--pressure", action="store_true", help="run pressure after the main matrix")
+    pressure_mode.add_argument("--pressure-only", action="store_true", help="run pressure without repeating the main matrix")
     parser.add_argument("--pressure-requests", type=int, default=30)
     parser.add_argument("--external-limit", type=int, default=10)
     parser.add_argument("--queue-limit", type=int, default=0)
@@ -787,8 +791,11 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.max_tokens != 300:
         parser.error("this acceptance run fixes max_tokens=300")
-    if args.main_requests < 200 or args.pressure_requests < 30:
-        parser.error("acceptance requires >=200 main and >=30 pressure requests per lane")
+    pressure_requested = args.pressure or args.pressure_only
+    if not args.pressure_only and args.main_requests < 200:
+        parser.error("acceptance requires >=200 main requests per lane")
+    if pressure_requested and args.pressure_requests < 30:
+        parser.error("acceptance requires >=30 pressure requests per lane")
     return args
 
 
