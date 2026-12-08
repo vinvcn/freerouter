@@ -225,6 +225,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 body,
                 started=started,
                 session=request.headers.get("x-opencode-session"),
+                race_canary=None if monitor_probe
+                else request.headers.get("x-nim-race-canary") == "1",
             )
             if is_stream:
                 if isinstance(response, StreamingResponse):
@@ -518,6 +520,7 @@ def _router_for_settings(request: Request) -> Backend | JSONResponse:
     return backend
 
 
+
 async def nim_settings_endpoint(request: Request) -> JSONResponse:
     """Read or mutate NIM provider settings; snapshots never include keys."""
     backend = _router_for_settings(request)
@@ -610,6 +613,37 @@ async def opencode_go_settings_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(snapshot, headers={"cache-control": "no-store"})
 
 
+async def playground_race_settings_endpoint(request: Request) -> JSONResponse:
+    """Read or mutate per-model automatic Playground request racing."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    if request.method == "GET":
+        return JSONResponse(
+            backend.playground_race_settings_snapshot(),
+            headers={"cache-control": "no-store"},
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        snapshot = await backend.update_playground_race_settings(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    except OSError:
+        log.exception("cannot persist Playground race settings")
+        exc = OpenAIError(
+            "cannot persist Playground race settings; previous configuration retained",
+            status_code=500,
+            code="settings_persistence_failed",
+        )
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
 async def opencode_go_test_endpoint(request: Request) -> JSONResponse:
     """Run one explicit connectivity test without exposing the Go key."""
     backend = _router_for_settings(request)
@@ -647,6 +681,7 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/control/nim/test-key",
                 "/control/opencode-go/settings",
                 "/control/opencode-go/test",
+                "/control/playground-race/settings",
                 "/openapi.json",
                 "/docs",
                 "/redoc",
@@ -834,6 +869,11 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                 "/control/opencode-go/test",
                 opencode_go_test_endpoint,
                 methods=["POST"],
+            ),
+            Route(
+                "/control/playground-race/settings",
+                playground_race_settings_endpoint,
+                methods=["GET", "POST"],
             ),
             Route("/openapi.json", openapi_endpoint, methods=["GET"]),
             Route("/docs", docs_endpoint, methods=["GET"]),

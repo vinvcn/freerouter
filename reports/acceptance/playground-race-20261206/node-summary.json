@@ -1,0 +1,32 @@
+{
+  "kimi-k3.1-pro-hk01": {
+    "attempts_total": 32,
+    "wins_total": 9,
+    "cancelled_total": 23,
+    "headers_errors_total": 0
+  },
+  "kimi-k3.1-pro-hk02": {
+    "attempts_total": 32,
+    "wins_total": 7,
+    "cancelled_total": 25,
+    "headers_errors_total": 0
+  },
+  "kimi-k3.1-pro-hk03": {
+    "attempts_total": 24,
+    "wins_total": 13,
+    "cancelled_total": 11,
+    "headers_errors_total": 0
+  },
+  "kimi-k3.1-pro-hk04": {
+    "attempts_total": 16,
+    "wins_total": 3,
+    "cancelled_total": 13,
+    "headers_errors_total": 0
+  },
+  "kimi-k3.1-pro-hk05": {
+    "attempts_total": 8,
+    "wins_total": 0,
+    "cancelled_total": 8,
+    "headers_errors_total": 0
+  }
+}

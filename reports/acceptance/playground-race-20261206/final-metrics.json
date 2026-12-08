@@ -1,0 +1,281 @@
+{
+  "ok": true,
+  "uptime_s": 1120.1,
+  "active_streams": 0,
+  "active_requests": 0,
+  "requests_total": 40,
+  "errors_total": 0,
+  "prompt_tokens_total": 0,
+  "completion_tokens_total": 0,
+  "ttft_ms_total": 813586.803,
+  "ttft_samples_total": 40,
+  "request_tps_sum": 0.0,
+  "request_tps_samples": 40.0,
+  "request_generation_s_total": 3.7218974720071856,
+  "request_gtps_sum": 0.0,
+  "request_gtps_samples": 40.0,
+  "request_duration_s_total": 817.3087008380007,
+  "request_duration_samples": 40.0,
+  "request_ttft_ms_squares_total": 26710951048.527626,
+  "request_completion_tokens_total": 0.0,
+  "request_gtps_completion_tokens_total": 0.0,
+  "last_error": null,
+  "last_error_age_s": null,
+  "windows": {
+    "ttft_ms_avg_1s": null,
+    "tps_1s": 0.0,
+    "req_1s": 0,
+    "err_1s": 0,
+    "ptok_1s": 0,
+    "dur_avg_1s": null,
+    "ttft_ms_avg_10s": null,
+    "tps_10s": 0.0,
+    "req_10s": 0,
+    "err_10s": 0,
+    "ptok_10s": 0,
+    "dur_avg_10s": null,
+    "ttft_ms_avg_60s": null,
+    "tps_60s": 0.0,
+    "req_60s": 0,
+    "err_60s": 0,
+    "ptok_60s": 0,
+    "dur_avg_60s": null,
+    "tps_60s_rtok": 0.0
+  },
+  "routing": {
+    "affinity_entries": 20,
+    "routes_total": 40,
+    "sticky_routes": 0,
+    "overflow_routes": 0,
+    "queued_now": 0,
+    "queue_waits_total": 0,
+    "queue_wait_samples_total": 0,
+    "queue_wait_ms_avg": 0.0,
+    "queue_timeouts_total": 0,
+    "prompt_tokens_total": 0,
+    "completion_tokens_total": 0,
+    "cached_tokens_total": 0,
+    "cache_hit_rate": 0.0,
+    "inflight": {
+      "kimi-k3.1-pro-hk01": 0,
+      "kimi-k3.1-pro-hk02": 0,
+      "kimi-k3.1-pro-hk03": 0,
+      "kimi-k3.1-pro-hk04": 0,
+      "kimi-k3.1-pro-hk05": 0,
+      "kimi-k3.1-pro-jp01": 0,
+      "kimi-k3.1-pro-malaysia01": 0,
+      "kimi-k3.1-pro-ph01": 0,
+      "kimi-k3.1-pro-thailand01": 0,
+      "kimi-k3.1-pro-vietnam01": 0
+    },
+    "probe_inflight": {},
+    "lifecycle": {},
+    "instance_failures": {
+      "kimi-k3.1-pro-hk01": {
+        "signature": null,
+        "category": null,
+        "detail": null,
+        "consecutive": 0,
+        "failure_times": [],
+        "failure_started_ts": null,
+        "last_failure_ts": null,
+        "last_success_ts": 1796536273.179812,
+        "last_failure_age_s": null,
+        "last_success_age_s": 273.8,
+        "failure_age_s": null
+      },
+      "kimi-k3.1-pro-hk02": {
+        "signature": null,
+        "category": null,
+        "detail": null,
+        "consecutive": 0,
+        "failure_times": [],
+        "failure_started_ts": null,
+        "last_failure_ts": null,
+        "last_success_ts": 1796536389.872846,
+        "last_failure_age_s": null,
+        "last_success_age_s": 157.1,
+        "failure_age_s": null
+      },
+      "kimi-k3.1-pro-hk03": {
+        "signature": null,
+        "category": null,
+        "detail": null,
+        "consecutive": 0,
+        "failure_times": [],
+        "failure_started_ts": null,
+        "last_failure_ts": null,
+        "last_success_ts": 1796536438.9541197,
+        "last_failure_age_s": null,
+        "last_success_age_s": 108.0,
+        "failure_age_s": null
+      },
+      "kimi-k3.1-pro-hk04": {
+        "signature": null,
+        "category": null,
+        "detail": null,
+        "consecutive": 0,
+        "failure_times": [],
+        "failure_started_ts": null,
+        "last_failure_ts": null,
+        "last_success_ts": 1796536449.9126625,
+        "last_failure_age_s": null,
+        "last_success_age_s": 97.0,
+        "failure_age_s": null
+      }
+    },
+    "probes": {},
+    "probe_history": {},
+    "nim": {
+      "configured": false,
+      "accounts": 0,
+      "models": [
+        "nim/z-ai/glm-5.3-flash",
+        "nim/moonshotai/kimi-k3.1-pro",
+        "nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nim/nvidia/nemotron-3-ultra-550b-a55b",
+        "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nim/google/gemma-4-31b-it",
+        "nim/minimaxai/minimax-m3.1-flash",
+        "nim/mistralai/mistral-large-4-1t-a52b",
+        "nim/stepfun-ai/step-5-preview",
+        "nim/thinkingmachines/inkling-2-small"
+      ],
+      "routes_total": 0,
+      "sticky_routes": 0,
+      "models_state": {
+        "nim/z-ai/glm-5.3-flash": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/moonshotai/kimi-k3.1-pro": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/nvidia/nemotron-3.5-super-vl-120b-a12b": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/nvidia/nemotron-3.5-lightning-30b-a3b": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/nvidia/nemotron-3-ultra-550b-a55b": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/google/gemma-4-31b-it": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/minimaxai/minimax-m3.1-flash": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/mistralai/mistral-large-4-1t-a52b": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/stepfun-ai/step-5-preview": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        },
+        "nim/thinkingmachines/inkling-2-small": {
+          "inflight": 0,
+          "routes_total": 0,
+          "sticky_routes": 0,
+          "accounts": {}
+        }
+      }
+    },
+    "opencode_go": {
+      "configured": false,
+      "accounts": 0,
+      "models": [],
+      "labels": {},
+      "routes_total": 0,
+      "sticky_routes": 0,
+      "models_state": {}
+    },
+    "playground_race": {
+      "requests_total": 32,
+      "attempts_total": 112,
+      "winner_selected_total": 32,
+      "losers_cancelled_total": 80,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "winner_ttft_ms_total": 569416.6619470034,
+      "winner_ttft_samples_total": 32,
+      "models": {
+        "playground/moonshotai/kimi-k3.1-pro": {
+          "requests_total": 32,
+          "attempts_total": 112,
+          "winner_selected_total": 32,
+          "losers_cancelled_total": 80,
+          "all_failed_total": 0,
+          "client_cancelled_total": 0,
+          "winner_ttft_ms_total": 569416.6619470034,
+          "winner_ttft_samples_total": 32,
+          "nodes": {
+            "kimi-k3.1-pro-hk01": {
+              "attempts_total": 32,
+              "wins_total": 9,
+              "cancelled_total": 23,
+              "headers_errors_total": 0
+            },
+            "kimi-k3.1-pro-hk02": {
+              "attempts_total": 32,
+              "wins_total": 7,
+              "cancelled_total": 25,
+              "headers_errors_total": 0
+            },
+            "kimi-k3.1-pro-hk03": {
+              "attempts_total": 24,
+              "wins_total": 13,
+              "cancelled_total": 11,
+              "headers_errors_total": 0
+            },
+            "kimi-k3.1-pro-hk04": {
+              "attempts_total": 16,
+              "wins_total": 3,
+              "cancelled_total": 13,
+              "headers_errors_total": 0
+            },
+            "kimi-k3.1-pro-hk05": {
+              "attempts_total": 8,
+              "wins_total": 0,
+              "cancelled_total": 8,
+              "headers_errors_total": 0
+            }
+          }
+        }
+      }
+    }
+  },
+  "probe_timings": []
+}

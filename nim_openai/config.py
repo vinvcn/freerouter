@@ -98,6 +98,10 @@ class Config:
     opencode_go_settings_file: str = os.environ.get(
         "NIM_OPENCODE_GO_SETTINGS_FILE", ""
     )
+    # Per-model automatic Playground request-racing settings.
+    playground_race_settings_file: str = os.environ.get(
+        "NIM_PLAYGROUND_RACE_SETTINGS_FILE", ""
+    )
     # Durable NIM account/model cooldown ledger. Empty keeps tests isolated;
     # the CLI supplies the production path.
     nim_rate_limit_state_file: str = os.environ.get(

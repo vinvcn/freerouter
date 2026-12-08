@@ -680,6 +680,122 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   -d '{"model":"opencode-go/deepseek-v4.1-flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
+#### Automatic Playground request racing (router only)
+
+The unified router can race one **automatic, unpinned** Playground chat request
+across multiple wrapper calls. This is entirely a `RouterBackend` feature: each
+Playground node remains a single-request token-minting/egress wrapper, and no
+wrapper-side racing or `backend.py` change is involved. Official NIM and
+OpenCode Go requests do not race. A pinned model such as
+`playground/moonshotai/kimi-k3.1-pro@ph01` always bypasses racing and keeps the
+existing pinned behavior, including no cross-node failover. Disabled models
+also retain the original single-lane behavior.
+
+**Cost warning:** N lanes multiply wrapper calls and fresh hCaptcha-token
+consumption by up to N for every raced request (plus a bounded capacity retry
+when applicable). Use the minimum lane count that provides the desired latency
+benefit, and account for the additional upstream load and token spend.
+
+Racing is configured independently per canonical public Playground model. It is
+**off by default**, with `lanes: 2`; valid enabled lane counts are integers
+**2 through 5**. Read and update it through the loopback router HTTP API:
+
+```http
+GET /control/playground-race/settings
+```
+
+```json
+{
+  "version": 1,
+  "persistent": true,
+  "models": {
+    "playground/moonshotai/kimi-k3.1-pro": {
+      "enabled": false, "lanes": 2, "admission": "degraded"
+    }
+  }
+}
+```
+
+The actual `models` object contains every supported public Playground model.
+Update exactly one model with the required fields. `admission` is optional and
+defaults to `degraded`; other extra or missing fields are rejected:
+
+```http
+POST /control/playground-race/settings
+Content-Type: application/json
+```
+
+```json
+{
+  "action": "set_model",
+  "model": "playground/moonshotai/kimi-k3.1-pro",
+  "enabled": true,
+  "lanes": 2,
+  "admission": "degraded"
+}
+```
+
+The model must be a canonical public id: no `@node` suffix and no upstream-only
+`moonshotai/kimi-k3.1-pro` id. `enabled` must be a JSON boolean; `lanes` must
+be a JSON integer from 2 through 5 (booleans are not integers here). `admission`
+must be `degraded` or `strict`. Existing saved entries and POST payloads without
+`admission` retain the `degraded` default. Successful
+GET and POST responses return the full settings snapshot with
+`cache-control: no-store`. A failed validation or persistence write retains
+the previous active configuration.
+
+Settings are saved atomically with mode `0600` at
+`~/.local/share/nim-openai/playground-race-settings.json`. Override the path
+with `NIM_PLAYGROUND_RACE_SETTINGS_FILE` or
+`--playground-race-settings-file`. Each file belongs to one running router;
+do not point concurrent routers at it. Updates take effect for **new requests
+only**: an in-flight request keeps its original lane count and enabled state.
+There is no Dashboard racing UI or race-history view.
+
+##### Admission, winners, and cleanup
+
+- In `degraded` admission (the default), H healthy nodes admit `min(N, H)`
+  lanes, including one lane when H=1; actual attempts reflect that target.
+  `strict` admission requires at least N healthy, selectable Playground nodes
+  and preserves the HTTP 503 `race_nodes_unavailable` response otherwise.
+  With no healthy nodes, either mode returns the normal `no_healthy_instances`
+  error.
+- Lane selection follows the existing least-loaded/active/sticky ordering and
+  may select the same node more than once. Repeated selections remain bounded
+  by that wrapper's `max_concurrency`. Every selection observes reservations
+  made by preceding lanes.
+- The router reserves the effective target's inflight slots atomically before
+  starting any upstream lane. If fewer target slots are free, the whole request uses the
+  existing per-model FIFO, queue limit, and timeout. Releasing only some slots
+  never starts a partial race.
+- The winner is the first lane with a nonempty `delta.content`, a nonempty
+  `delta.reasoning_content` or `delta.reasoning`, or a nonempty
+  `delta.tool_calls`. Role-only events, usage, heartbeats, finish events, and
+  `[DONE]` do not win. SSE boundaries and UTF-8 code points may be split across
+  transport chunks.
+- Every raw upstream byte received before the winner's first token is buffered.
+  The response then replays that exact prefix and continues the same winning
+  stream; losing bytes are never mixed in. Expected losers are cancelled and
+  their HTTP contexts and router slots are closed/released exactly once.
+  Downstream cancellation closes all lanes. Expected loser cancellation is
+  health-neutral; genuine transport/upstream failures use normal health
+  reporting.
+- A failed lane does not prevent a sibling from winning. There is no additional
+  whole-race round, but each lane retains the existing single capacity failover
+  to a different node where capacity permits. If all lanes fail, a capacity
+  error is preferred, then the last real error. If every lane completes
+  normally without a token, an empty stream never wins early: the router
+  returns the first completed lane's raw stream only after all lanes finish.
+- A non-stream client still races upstream SSE streams. Only the winner is
+  aggregated into the JSON Chat Completion; losers are never aggregated into
+  the response or business usage.
+- Only the winner writes session affinity. Losing selection affinity/counters
+  are rolled back. Business metrics count one client request, one normal route,
+  and only winner usage/TTFT. `GET /metrics` exposes separate
+  `routing.playground_race` totals and per-model/per-node counters for
+  requests, attempts, winners, loser cancellation, all-failed races, client
+  cancellation, and winner TTFT; these counters do not add business usage.
+
 - **OpenCode Go.** `opencode-go/deepseek-v4.1-flash` forwards to
   `https://opencode.ai/inference/go/openai/v1/chat/completions` with the
   upstream model id `deepseek-v4.1-flash`. The Go key stays in the router;

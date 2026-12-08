@@ -1,0 +1,1586 @@
+[
+  {
+    "lanes": 1,
+    "sample": 1,
+    "status": 200,
+    "headers_ms": 13844.1,
+    "ttft_ms": 13844.3,
+    "total_ms": 13964.5,
+    "done": true,
+    "bytes": 591,
+    "error": null,
+    "response_tail": "\"role\":\"assistant\",\"reasoning_content\":\"I\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535593,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-309141e3-23dd-43b1-b64d-a80955458fd2\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" should respond to user \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535593,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 2,
+    "status": 200,
+    "headers_ms": 19674.0,
+    "ttft_ms": 19674.4,
+    "total_ms": 19753.0,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535610,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-75431f4b-f094-4a7b-9978-fe1fb0ed6209\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535610,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 3,
+    "status": 200,
+    "headers_ms": 85376.7,
+    "ttft_ms": 85376.9,
+    "total_ms": 85450.8,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535689,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-1a471821-dd50-436c-a215-73e09b6d9493\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535689,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 4,
+    "status": 200,
+    "headers_ms": 4714.9,
+    "ttft_ms": 4715.0,
+    "total_ms": 4802.2,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535716,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-4664e5ec-106d-4032-96eb-6687a1133a0c\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535716,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 5,
+    "status": 200,
+    "headers_ms": 56555.6,
+    "ttft_ms": 56555.9,
+    "total_ms": 56633.0,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535760,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-58cc4728-954c-42b5-9164-227673865b69\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535760,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 6,
+    "status": 200,
+    "headers_ms": 12862.7,
+    "ttft_ms": 12862.9,
+    "total_ms": 13270.6,
+    "done": true,
+    "bytes": 590,
+    "error": null,
+    "response_tail": "{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535779,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-642e9ff1-3489-4b0b-834b-e458452c57e3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond OK. Should consider weird \\\"\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535779,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 7,
+    "status": 200,
+    "headers_ms": 16466.3,
+    "ttft_ms": 16466.5,
+    "total_ms": 16542.0,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535794,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-17026581-811c-45c8-8edf-31f99105eb40\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535794,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 1,
+    "sample": 8,
+    "status": 200,
+    "headers_ms": 34670.1,
+    "ttft_ms": 34670.4,
+    "total_ms": 34752.1,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535829,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-a8a65e6e-94d8-4a36-a04c-5b2eb0934a7a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535829,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 0,
+      "attempts_total": 0,
+      "winner_selected_total": 0,
+      "losers_cancelled_total": 0,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {}
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 1,
+    "status": 200,
+    "headers_ms": 18429.4,
+    "ttft_ms": 18429.5,
+    "total_ms": 18513.5,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535847,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-5961305c-8235-41e5-89c9-0c4b609df67a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535847,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 2,
+    "status": 200,
+    "headers_ms": 18914.9,
+    "ttft_ms": 18915.0,
+    "total_ms": 18926.5,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535867,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-c5f7386b-ad8b-4331-a1ea-4e32c723ec22\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535867,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 3,
+    "status": 200,
+    "headers_ms": 6936.9,
+    "ttft_ms": 6937.0,
+    "total_ms": 7041.7,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535891,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-fbc7ec04-ad81-4a55-b4ea-7cffe3b34e5a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535891,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 4,
+    "status": 200,
+    "headers_ms": 19547.5,
+    "ttft_ms": 19547.5,
+    "total_ms": 19623.1,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535895,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-45553e87-4096-4db2-8ad6-a673662fd65d\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535895,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 5,
+    "status": 200,
+    "headers_ms": 40279.4,
+    "ttft_ms": 40279.4,
+    "total_ms": 40352.7,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535933,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-bc21ad60-d5ce-4870-b78b-6e470cc3a118\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535933,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 6,
+    "status": 200,
+    "headers_ms": 13157.9,
+    "ttft_ms": 13158.0,
+    "total_ms": 13292.7,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535957,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-608aef66-8345-4ff2-9b52-97bc7517236f\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535957,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 7,
+    "status": 200,
+    "headers_ms": 33838.8,
+    "ttft_ms": 33838.8,
+    "total_ms": 33928.4,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796535988,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-cfaa148d-677f-4eaa-8ca5-e1a2bdd93d6c\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796535988,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 2,
+    "sample": 8,
+    "status": 200,
+    "headers_ms": 43186.2,
+    "ttft_ms": 43186.3,
+    "total_ms": 43262.2,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536041,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-64543cbb-e699-40c0-a525-c8ce85b6126a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536041,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 2,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 1,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 1,
+    "status": 200,
+    "headers_ms": 44737.8,
+    "ttft_ms": 44737.9,
+    "total_ms": 44845.2,
+    "done": true,
+    "bytes": 588,
+    "error": null,
+    "response_tail": "\":{\"role\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536066,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-46b7db46-3abc-40d6-9007-1a76f94c8ca7\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user: \\\"Race acceptance\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536066,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 2,
+    "status": 200,
+    "headers_ms": 23759.9,
+    "ttft_ms": 23760.0,
+    "total_ms": 23838.3,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536112,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-c857f9a7-ca36-4775-ac33-fd258a8b61a3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536112,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 3,
+    "status": 200,
+    "headers_ms": 2200.5,
+    "ttft_ms": 2200.5,
+    "total_ms": 2280.5,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536120,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-8ca2ce6a-5567-4727-b837-989b2ca8715e\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536120,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 4,
+    "status": 200,
+    "headers_ms": 5334.7,
+    "ttft_ms": 5334.8,
+    "total_ms": 5419.4,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536124,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-d820e4db-da1f-451c-82b0-6fca7fef2de3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536124,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 5,
+    "status": 200,
+    "headers_ms": 21267.9,
+    "ttft_ms": 21267.9,
+    "total_ms": 21367.3,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536130,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-e1dabf14-24d7-4054-ae6f-e4ab4e73cb48\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536130,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 6,
+    "status": 200,
+    "headers_ms": 27359.7,
+    "ttft_ms": 27359.8,
+    "total_ms": 27447.6,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536152,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-7e792fc4-a2ff-411b-8329-30a4316a0300\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536152,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 7,
+    "status": 200,
+    "headers_ms": 16181.5,
+    "ttft_ms": 16181.6,
+    "total_ms": 16260.5,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536181,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-dbb238f5-4524-4a66-9cf1-4418f91ab005\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536181,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 3,
+    "sample": 8,
+    "status": 200,
+    "headers_ms": 18559.8,
+    "ttft_ms": 18559.8,
+    "total_ms": 18639.7,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536199,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-47f17c51-7188-4f0f-8391-07820976638a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536199,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 3,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 2,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 1,
+    "status": 200,
+    "headers_ms": 14995.8,
+    "ttft_ms": 14995.9,
+    "total_ms": 15076.3,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536218,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-bde2a3e7-361c-40f9-8220-245afbc7a3e4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536218,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 2,
+    "status": 200,
+    "headers_ms": 15713.7,
+    "ttft_ms": 15713.8,
+    "total_ms": 15844.8,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536234,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-44b32639-0536-4eb8-a51b-f8c0b8b986b8\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536234,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 3,
+    "status": 200,
+    "headers_ms": 22438.5,
+    "ttft_ms": 22438.5,
+    "total_ms": 22531.3,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536251,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-987c8a32-d487-45d3-835c-aa2d2aa2a444\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536251,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 4,
+    "status": 200,
+    "headers_ms": 15213.5,
+    "ttft_ms": 15213.6,
+    "total_ms": 15297.9,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536279,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-83bac1ed-855c-4585-a7de-b4b11ad01c50\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536279,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 5,
+    "status": 200,
+    "headers_ms": 1265.6,
+    "ttft_ms": 1265.7,
+    "total_ms": 1358.4,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536290,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-02061d55-09b7-412c-bb8d-425ade6f1b38\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536290,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 6,
+    "status": 200,
+    "headers_ms": 4542.0,
+    "ttft_ms": 4542.1,
+    "total_ms": 4634.1,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536293,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-1c6012ab-3070-42e4-b1a1-3c5971c1c9aa\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536293,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 7,
+    "status": 200,
+    "headers_ms": 16583.5,
+    "ttft_ms": 16583.6,
+    "total_ms": 16675.8,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536299,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-63f99c4d-5d54-42fc-80bb-dec3419024b9\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536299,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 4,
+    "sample": 8,
+    "status": 200,
+    "headers_ms": 28525.8,
+    "ttft_ms": 28525.8,
+    "total_ms": 28609.9,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536320,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-49f663ee-6edd-4974-b910-e4771ade0113\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536320,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 4,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 3,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 1,
+    "status": 200,
+    "headers_ms": 14653.8,
+    "ttft_ms": 14653.9,
+    "total_ms": 14733.3,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536346,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-b66847df-d92b-4379-aaf0-f950cdb8916a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536346,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 2,
+    "status": 200,
+    "headers_ms": 13089.7,
+    "ttft_ms": 13089.8,
+    "total_ms": 13156.2,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536362,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-ea136368-5ee4-43f9-8e9e-8d49d465765f\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536362,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 3,
+    "status": 200,
+    "headers_ms": 1886.3,
+    "ttft_ms": 1886.4,
+    "total_ms": 1970.1,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536376,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-5690c7ec-6667-4066-a7c4-5dcda3e966d8\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536376,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 4,
+    "status": 200,
+    "headers_ms": 11139.8,
+    "ttft_ms": 11139.9,
+    "total_ms": 11213.4,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536379,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-2b11f108-fea6-4dd4-951f-81ac37879ca5\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536379,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 5,
+    "status": 200,
+    "headers_ms": 12178.3,
+    "ttft_ms": 12178.4,
+    "total_ms": 12274.2,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536391,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-f90ee259-855e-4e89-a239-557b97c67f31\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536391,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 6,
+    "status": 200,
+    "headers_ms": 15893.3,
+    "ttft_ms": 15893.4,
+    "total_ms": 15975.4,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536405,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-31f03019-3975-41e9-9ac0-741ef842233a\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536405,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 7,
+    "status": 200,
+    "headers_ms": 17740.3,
+    "ttft_ms": 17740.4,
+    "total_ms": 17818.8,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536422,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-00441f9d-f02a-419c-a8bb-f049be60fed9\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536422,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  },
+  {
+    "lanes": 5,
+    "sample": 8,
+    "status": 200,
+    "headers_ms": 9898.0,
+    "ttft_ms": 9898.1,
+    "total_ms": 9954.1,
+    "done": true,
+    "bytes": 593,
+    "error": null,
+    "response_tail": "ole\":\"assistant\",\"reasoning_content\":\"I'll\"},\"finish_reason\":null,\"logprobs\":null}],\"created\":1796536440,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"id\":\"chatcmpl-5b1e150d-b222-4074-b031-62b4822acf81\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" respond to user \\\"Race acceptance lanes\"},\"finish_reason\":\"length\",\"logprobs\":null}],\"created\":1796536440,\"model\":\"playground/moonshotai/kimi-k3.1-pro\",\"object\":\"chat.completion.chunk\"}\n\ndata: [DONE]\n\n",
+    "counts": {
+      "routes_total": 1,
+      "requests_total": 1,
+      "attempts_total": 5,
+      "winner_selected_total": 1,
+      "losers_cancelled_total": 4,
+      "all_failed_total": 0,
+      "client_cancelled_total": 0,
+      "nodes": {
+        "kimi-k3.1-pro-hk04": {
+          "attempts_total": 1,
+          "wins_total": 1,
+          "cancelled_total": 0,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk02": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk05": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk03": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        },
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 1,
+          "wins_total": 0,
+          "cancelled_total": 1,
+          "headers_errors_total": 0
+        }
+      }
+    }
+  }
+]

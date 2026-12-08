@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
-from .errors import OpenAIError, UpstreamTimeout, upstream_timeout_error
+from .errors import InvalidRequest, OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
 from .maintenance import MaintenanceState
 from .models import model_by_public_id, model_for_instance, node_id
@@ -37,6 +38,8 @@ from .opencode_go_settings import (
     fetch_catalog,
     normalize_model_id,
 )
+from .playground_race import Lane, race_playground
+from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
 from .probe import measure_stream, probe_headers
 
@@ -142,6 +145,16 @@ def _restore_stream_model(chunk: bytes, model: str) -> bytes:
     return b"".join(lines)
 
 
+def _race_error_category(status_code: int, code: str) -> str:
+    if code == "router_queue_timeout":
+        return "router_queue_timeout"
+    if code == "upstream_capacity" or status_code == 503:
+        return "upstream_capacity"
+    if status_code == 504 or code == "upstream_timeout":
+        return "upstream_timeout"
+    return "upstream_error"
+
+
 class RouterBackend:
     """Forward each request within its explicit model's instance group."""
 
@@ -177,6 +190,22 @@ class RouterBackend:
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
+        self.playground_race_settings = PlaygroundRaceSettings(
+            getattr(cfg, "playground_race_settings_file", "")
+        )
+        self._assert_race_loopback()
+        self._playground_race_settings_lock = asyncio.Lock()
+        self._playground_race_metrics: dict[str, Any] = {
+            "requests_total": 0,
+            "attempts_total": 0,
+            "winner_selected_total": 0,
+            "losers_cancelled_total": 0,
+            "all_failed_total": 0,
+            "client_cancelled_total": 0,
+            "winner_ttft_ms_total": 0.0,
+            "winner_ttft_samples_total": 0,
+        }
+        self._playground_race_models: dict[str, dict[str, Any]] = {}
         self._prompt_tokens_total = 0
         self._completion_tokens_total = 0
         self._cached_tokens_total = 0
@@ -224,6 +253,40 @@ class RouterBackend:
         )
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
+
+    def _assert_race_loopback(self) -> None:
+        if not any(entry["enabled"] for entry in self.playground_race_settings.models.values()):
+            return
+        if not self._race_loopback_allowed():
+            raise RuntimeError(
+                "enabled Playground race settings require a loopback Router host"
+            )
+
+    def _race_loopback_allowed(self) -> bool:
+        try:
+            return ipaddress.ip_address(self.cfg.host).is_loopback
+        except ValueError:
+            return self.cfg.host == "localhost"
+
+    def playground_race_settings_snapshot(self) -> dict[str, Any]:
+        return self.playground_race_settings.snapshot()
+
+    async def update_playground_race_settings(
+        self, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if payload.get("enabled") and not self._race_loopback_allowed():
+            raise InvalidRequest(
+                "enabling Playground racing requires a loopback Router host"
+            )
+        async with self._playground_race_settings_lock:
+            before = self.playground_race_settings.state_snapshot()
+            try:
+                self.playground_race_settings.update(payload)
+                self._assert_race_loopback()
+            except BaseException:
+                self.playground_race_settings.restore(before)
+                raise
+            return self.playground_race_settings_snapshot()
 
     def nim_settings_snapshot(self) -> dict[str, Any]:
         return self.nim_settings.snapshot()
@@ -871,6 +934,8 @@ class RouterBackend:
         candidates: list[str],
         key: tuple[str, str],
         now: float,
+        *,
+        race_lane: bool = False,
     ) -> str | None:
         """Reserve one business slot; None means every candidate is full.
 
@@ -887,7 +952,7 @@ class RouterBackend:
         if not free:
             return None
         active_free = [name for name in free if self._is_active(name)]
-        if sticky in free and (sticky in active_free or not active_free):
+        if not race_lane and sticky in free and (sticky in active_free or not active_free):
             chosen = sticky
             self._sticky_routes += 1
         else:
@@ -898,7 +963,7 @@ class RouterBackend:
                 key=lambda n: (self._inflight.get(n, 0), n),
             )
             if (
-                sticky in candidates
+                not race_lane and sticky in candidates
                 and self._load(sticky) >= self._capacity(sticky)
             ):
                 self._overflow_routes += 1
@@ -1542,6 +1607,7 @@ class RouterBackend:
             },
             "nim": self.nim_pool.snapshot(),
             "opencode_go": self.opencode_go.snapshot(),
+            "playground_race": self.playground_race_metrics(),
         }
 
     async def models(self) -> list[dict[str, Any]]:
@@ -1632,6 +1698,7 @@ class RouterBackend:
         *,
         started: float | None = None,
         session: str | None = None,
+        race_canary: bool | None = False,
     ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
@@ -1644,6 +1711,32 @@ class RouterBackend:
             return await self.opencode_go.forward(
                 body, go_target, started=started, session=session,
             )
+        race_lanes, race_admission, race_scope = (
+            self.playground_race_settings.admission_for(model)
+            if "@" not in model and race_canary is not None else (1, "degraded", "canary")
+        )
+        if race_lanes > 1 and (race_scope == "all" or race_canary):
+            self._playground_race_metrics["requests_total"] += 1
+            self._race_begin(model)
+            response: JSONResponse | StreamingResponse | None = None
+            try:
+                selected = await self._select_race_lanes(
+                    body, race_lanes, admission=race_admission,
+                )
+                response = await race_playground(self, body, selected, started=started)
+                if isinstance(response, StreamingResponse):
+                    response.body_iterator = self._race_track_stream(
+                        model, response.body_iterator, response.status_code,
+                    )
+                else:
+                    self._race_finish_response(model, response)
+                return response
+            except BaseException as exc:
+                self._race_finish_exception(model, exc)
+                raise
+            finally:
+                if response is None or not isinstance(response, StreamingResponse):
+                    self._race_end(model)
         name = ""
         inst: dict[str, str] = {}
         payload: dict[str, Any] = {}
@@ -1788,6 +1881,361 @@ class RouterBackend:
 
                 return StreamingResponse(stream(), media_type="text/event-stream")
             raise AssertionError("non-streaming requests use the aggregation path")
+
+    async def _select_race_lanes(
+        self, body: dict[str, Any], count: int, *, admission: str,
+    ) -> list[tuple[str, dict[str, str]]]:
+        """Reserve all effective lanes at the FIFO head, without partial admission."""
+        await self.refresh()
+        model = str(body.get("model") or "")
+        self._assert_model_available(model)
+        key = (model, session_key(body))
+        queued_at: float | None = None
+        waiter: asyncio.Future[None] | None = None
+        deadline: float | None = None
+        try:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    self._queue_timeouts_total += 1
+                    raise self._queue_timeout_error()
+                await self.refresh()
+                async with self._route_lock:
+                    now = time.monotonic()
+                    self._affinity = {
+                        affinity_key: (name, seen)
+                        for affinity_key, (name, seen) in self._affinity.items()
+                        if name in self.instances
+                        and now - seen < self.cfg.router_affinity_ttl_s
+                    }
+                    registered = sorted(
+                        name for name, entry in self.instances.items()
+                        if entry["model"] == model
+                        and self._route_allowed(model, name)
+                    )
+                    if not registered:
+                        if self._lifecycle_state(model) is not None:
+                            raise OpenAIError(
+                                "No healthy local instances are available for "
+                                f"`{model}`.", status_code=503,
+                                error_type="server_error", code="no_healthy_instances",
+                            )
+                        if model_by_public_id(model) is not None:
+                            raise OpenAIError(
+                                f"No local instances are available for `{model}`.",
+                                status_code=503, error_type="server_error", code="no_instances",
+                            )
+                        raise _not_found(model)
+                healthy = await self._healthy_instances(registered)
+                async with self._route_lock:
+                    now = time.monotonic()
+                    candidates = [name for name in registered if name in healthy]
+                    if not candidates:
+                        raise OpenAIError(
+                            "No healthy local instances are available for "
+                            f"`{model}`.", status_code=503,
+                            error_type="server_error", code="no_healthy_instances",
+                        )
+                    if len(candidates) < count and admission == "strict":
+                        raise OpenAIError(
+                            f"At least {count} healthy local instances are required "
+                            f"to race `{model}`.", status_code=503,
+                            error_type="server_error", code="race_nodes_unavailable",
+                        )
+                    target = count if admission == "strict" else min(count, len(candidates))
+                    queue = self._waiters.get(model)
+                    if queue and (queued_at is None or queue[0] is not waiter):
+                        self._wake_waiter(model)
+                    else:
+                        before = (
+                            dict(self._affinity), self._routes_total,
+                            self._sticky_routes, self._overflow_routes,
+                        )
+                        selected: list[str] = []
+                        classifications: list[tuple[bool, bool]] = []
+                        for _ in range(target):
+                            sticky_before = self._sticky_routes
+                            overflow_before = self._overflow_routes
+                            chosen = self._choose_free(
+                                candidates, key, now, race_lane=bool(selected),
+                            )
+                            if chosen is None:
+                                break
+                            selected.append(chosen)
+                            classifications.append((
+                                self._sticky_routes > sticky_before,
+                                self._overflow_routes > overflow_before,
+                            ))
+                        if len(selected) == target:
+                            if waiter is not None:
+                                assert queue is not None
+                                queue.remove(waiter)
+                                if not queue:
+                                    self._waiters.pop(model, None)
+                                self._wake_waiter(model)
+                            log.info(
+                                "playground race route model=%s instances=%s lanes=%d",
+                                model, selected, target,
+                            )
+                            return [
+                                (name, self.instances[name], *classification)
+                                for name, classification in zip(selected, classifications)
+                            ]
+                        self._race_rollback_selection(before, selected)
+                    if queued_at is None:
+                        limit = self.cfg.router_queue_max
+                        if limit > 0 and self._queued_now >= limit:
+                            raise OpenAIError(
+                                "The local router admission queue is full; retry later.",
+                                status_code=503, error_type="server_error", code="router_busy",
+                            )
+                        self._queued_now += 1
+                        self._queue_waits_total += 1
+                        queued_at = time.monotonic()
+                        if self.cfg.router_queue_timeout_s > 0:
+                            deadline = queued_at + self.cfg.router_queue_timeout_s
+                        waiter = asyncio.get_running_loop().create_future()
+                        self._waiters.setdefault(model, deque()).append(waiter)
+                        log.info(
+                            "playground race queued model=%s candidates=%d queue=%d",
+                            model, len(candidates), self._queued_now,
+                        )
+                wait_s = self._queue_recheck_s
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._queue_timeouts_total += 1
+                        raise self._queue_timeout_error()
+                    wait_s = min(wait_s, remaining)
+                try:
+                    await asyncio.wait_for(asyncio.shield(waiter), wait_s)
+                except TimeoutError:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self._queue_timeouts_total += 1
+                        raise self._queue_timeout_error() from None
+                # A completed future must be rearmed without changing its
+                # position in the model FIFO.
+                queue = self._waiters.get(model)
+                if queue and queue[0] is waiter:
+                    replacement = asyncio.get_running_loop().create_future()
+                    queue[0] = replacement
+                    waiter = replacement
+        finally:
+            if queued_at is not None:
+                self._queued_now = max(0, self._queued_now - 1)
+                self._queue_wait_ms_total += (time.monotonic() - queued_at) * 1000
+                self._queue_wait_samples_total += 1
+            if waiter is not None:
+                queue = self._waiters.get(model)
+                if queue and waiter in queue:
+                    queue.remove(waiter)
+                    if not queue:
+                        self._waiters.pop(model, None)
+                if not waiter.done():
+                    waiter.cancel()
+                self._wake_waiter(model)
+
+    def _race_rollback_selection(
+        self,
+        before: tuple[dict[tuple[str, str], tuple[str, float]], int, int, int],
+        selected: list[str],
+    ) -> None:
+        self._affinity, self._routes_total, self._sticky_routes, self._overflow_routes = before
+        for name in selected:
+            # A rollback restores tentative reservations; it does not free
+            # capacity or wake the waiter whose selection just failed.
+            self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+
+    def _race_select_replacement(
+        self, body: dict[str, Any], exclude: set[str],
+    ) -> tuple[str, dict[str, str]] | None:
+        """Reserve an immediate, non-sticky replacement; never join the FIFO."""
+        model = str(body.get("model") or "")
+        candidates = sorted(
+            name for name, entry in self.instances.items()
+            if entry["model"] == model and name not in exclude
+            and self._route_allowed(model, name)
+            and self._health_cache.get(name, (False, 0))[0]
+        )
+        free = [name for name in candidates if self._load(name) < self._capacity(name)]
+        active = [name for name in free if self._is_active(name)]
+        if not (active or free):
+            return None
+        chosen = min(active or free, key=lambda name: (self._inflight.get(name, 0), name))
+        self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
+        return chosen, self.instances[chosen]
+
+    async def _race_track_stream(self, model: str, stream: Any, status_code: int):
+        try:
+            async for chunk in stream:
+                yield chunk
+        except BaseException as exc:
+            self._race_finish_exception(model, exc)
+            raise
+        else:
+            self._race_finish_status(model, status_code)
+        finally:
+            self._race_end(model)
+
+    def _race_begin(self, model: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["accepted_total"] += 1
+        metrics["active_races"] += 1
+
+    def _race_end(self, model: str) -> None:
+        self._race_model_metrics(model)["active_races"] = max(
+            0, self._race_model_metrics(model)["active_races"] - 1,
+        )
+
+    def _race_finish_response(self, model: str, response: JSONResponse | StreamingResponse) -> None:
+        code = ""
+        if response.status_code >= 400:
+            try:
+                payload = json.loads(response.body)
+                error = payload.get("error") if isinstance(payload, dict) else None
+                if isinstance(error, dict):
+                    code = str(error.get("code") or "")
+            except (ValueError, TypeError):
+                pass
+        self._race_finish_status(model, response.status_code, code)
+
+    def _race_finish_status(self, model: str, status_code: int, code: str = "") -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["completed_total"] += 1
+        if status_code >= 400:
+            metrics["errors_total"] += 1
+            self._race_record_error(model, _race_error_category(status_code, code))
+            if code == "router_queue_timeout":
+                metrics["queue_timeouts_total"] += 1
+
+    def _race_finish_exception(self, model: str, exc: BaseException) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["completed_total"] += 1
+        metrics["errors_total"] += 1
+        if isinstance(exc, asyncio.CancelledError):
+            category = "client_cancelled"
+        elif isinstance(exc, OpenAIError):
+            category = "router_queue_timeout" if exc.code == "router_queue_timeout" else "upstream_error"
+        else:
+            category = "internal_error"
+        self._race_record_error(model, category)
+        if category == "router_queue_timeout":
+            metrics["queue_timeouts_total"] += 1
+
+    def _race_record_error(self, model: str, category: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["error_counts"][category] = metrics["error_counts"].get(category, 0) + 1
+
+    def _race_record_cleanup_failure(self, model: str) -> None:
+        self._race_model_metrics(model)["cleanup_failures_total"] += 1
+
+    def _race_model_metrics(self, model: str) -> dict[str, Any]:
+        return self._playground_race_models.setdefault(model, {
+            "active_races": 0, "active_lanes": 0, "cleanup_failures_total": 0,
+            "accepted_total": 0, "completed_total": 0, "errors_total": 0,
+            "queue_timeouts_total": 0, "error_counts": {},
+            "requests_total": 0, "attempts_total": 0,
+            "winner_selected_total": 0, "losers_cancelled_total": 0,
+            "all_failed_total": 0, "client_cancelled_total": 0,
+            "winner_ttft_ms_total": 0.0, "winner_ttft_samples_total": 0,
+            "nodes": {},
+        })
+
+    def _race_node_metrics(self, model: str, name: str) -> dict[str, int]:
+        return self._race_model_metrics(model)["nodes"].setdefault(name, {
+            "attempts_total": 0, "wins_total": 0,
+            "cancelled_total": 0, "headers_errors_total": 0,
+        })
+
+    def _race_record_attempt(self, model: str, name: str) -> None:
+        self._playground_race_metrics["attempts_total"] += 1
+        metrics = self._race_model_metrics(model)
+        metrics["attempts_total"] += 1
+        metrics["active_lanes"] += 1
+        self._race_node_metrics(model, name)["attempts_total"] += 1
+
+    def _race_lane_closed(self, model: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["active_lanes"] = max(0, metrics["active_lanes"] - 1)
+
+    def _race_record_cancelled(self, model: str, lane: Lane) -> None:
+        if lane.cancelled_recorded or lane.attempts == 0:
+            return
+        lane.cancelled_recorded = True
+        lane.cancel_requested = True
+        self._playground_race_metrics["losers_cancelled_total"] += 1
+        self._race_model_metrics(model)["losers_cancelled_total"] += 1
+        self._race_node_metrics(model, lane.name)["cancelled_total"] += 1
+
+    def _race_rollback_attempt(self, lane: Lane) -> None:
+        if lane.sticky:
+            self._sticky_routes -= 1
+            lane.sticky = False
+        if lane.overflow:
+            self._overflow_routes -= 1
+            lane.overflow = False
+        if lane.route_counted:
+            lane.route_counted = False
+            self._routes_total = max(0, self._routes_total - 1)
+
+    def _race_headers_error(
+        self, model: str, name: str, response: JSONResponse, category: str | None,
+    ) -> None:
+        self._race_node_metrics(model, name)["headers_errors_total"] += 1
+
+    def _race_commit(self, model: str, lanes: list[Lane], winner: Lane) -> None:
+        key = (model, session_key(winner.body))
+        if winner.route_counted:
+            winner.route_counted = False
+            self._routes_total = max(0, self._routes_total - 1)
+        self._affinity = {
+            affinity_key: entry for affinity_key, entry in self._affinity.items()
+            if affinity_key != key
+        }
+        self._affinity[key] = (winner.name, time.monotonic())
+        self._routes_total += 1
+
+    def _race_rollback(self, lanes: list[Lane]) -> None:
+        if lanes:
+            self._affinity.pop((lanes[0].model, session_key(lanes[0].body)), None)
+            self._routes_total = max(
+                0, self._routes_total - sum(lane.route_counted for lane in lanes)
+            )
+        for lane in lanes:
+            self._race_rollback_attempt(lane)
+            lane.release()
+
+    def _race_winner(self, model: str, lane: Lane, elapsed_ms: float) -> None:
+        self._playground_race_metrics["winner_selected_total"] += 1
+        self._playground_race_metrics["winner_ttft_ms_total"] += elapsed_ms
+        self._playground_race_metrics["winner_ttft_samples_total"] += 1
+        metrics = self._race_model_metrics(model)
+        metrics["winner_selected_total"] += 1
+        metrics["winner_ttft_ms_total"] += elapsed_ms
+        metrics["winner_ttft_samples_total"] += 1
+        self._race_node_metrics(model, lane.name)["wins_total"] += 1
+
+    def _race_empty_fallback(self, model: str, lane: Lane) -> None:
+        # Empty fallback is a response, not a token winner; no TTFT sample.
+        self._playground_race_metrics["winner_selected_total"] += 1
+        self._race_model_metrics(model)["winner_selected_total"] += 1
+        self._race_node_metrics(model, lane.name)["wins_total"] += 1
+
+    def _race_failures(self, model: str, lanes: list[Lane]) -> None:
+        self._playground_race_metrics["all_failed_total"] += 1
+        self._race_model_metrics(model)["all_failed_total"] += 1
+        for lane in lanes:
+            lane.release()
+
+    def _race_client_cancelled(self, model: str) -> None:
+        self._playground_race_metrics["client_cancelled_total"] += 1
+        self._race_model_metrics(model)["client_cancelled_total"] += 1
+
+    def playground_race_metrics(self) -> dict[str, Any]:
+        """Return an isolated JSON-safe snapshot for metrics API consumers."""
+        return json.loads(json.dumps({
+            **self._playground_race_metrics,
+            "models": self._playground_race_models,
+        }))
 
     def _release_probe(self, name: str) -> None:
         self._probe_inflight[name] = max(0, self._probe_inflight.get(name, 0) - 1)

@@ -115,14 +115,16 @@ def observe_sse_event(event: bytes) -> tuple[str | None, dict[str, Any] | None]:
     error: str | None = None
     usage: dict[str, Any] | None = None
     for block in event.replace(b"\r\n", b"\n").split(b"\n\n"):
-        if not block.startswith(b"data:"):
+        data = [line[5:].lstrip() for line in block.split(b"\n") if line.startswith(b"data:")]
+        if not data:
             continue
-        raw = block[5:].strip()
+        raw = b"\n".join(data).strip()
         if raw == b"[DONE]":
             continue
         try:
             payload = json.loads(raw)
-        except (ValueError, AttributeError, TypeError):
+        except (ValueError, AttributeError, TypeError) as exc:
+            error = f"malformed complete SSE JSON: {exc}"[:500]
             continue
         if not isinstance(payload, dict):
             continue
