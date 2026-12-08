@@ -307,19 +307,22 @@ def _progress_section(
 
     lines = ["## 1. 判定与进度", "", verdict, ""]
     progress_rows = []
-    if main:
-        progress_rows.append(["主矩阵（disabled + N2/3/4/5）", f"{main_done} / {len(expected_main)}"])
     if pressure_only:
         progress_rows.append(["压力切片（C1/C5/C10 × disabled/N2/3/4/5）", f"{pressure_done} / {len(expected_pressure)}"])
+    elif main:
+        progress_rows.append(["主矩阵（disabled + N2/3/4/5）", f"{main_done} / {len(expected_main)}"])
+    else:
+        progress_rows.extend([
+            [
+                "配对收益",
+                f"{benefit_done} / {len(expected_benefit)}" if expected_benefit else MISSING,
+            ],
+            [
+                "稳定性",
+                f"{stability_done} / {len(expected_stability)}" if expected_stability else MISSING,
+            ],
+        ])
     progress_rows.extend([
-        [
-            "配对收益",
-            f"{benefit_done} / {len(expected_benefit)}" if expected_benefit else MISSING,
-        ],
-        [
-            "稳定性",
-            f"{stability_done} / {len(expected_stability)}" if expected_stability else MISSING,
-        ],
         ["检查点更新时间", _text(checkpoint.get("updated_at"))],
         ["checkpoint 唯一已提交单元", _exact_integer(len(committed))],
     ])
@@ -375,17 +378,20 @@ def _environment_section(
         ["scope / admission / canary", " / ".join([
             _text(config.get("scope")), _text(config.get("admission")), _text(config.get("canary")),
         ])],
-        ["主矩阵并发 / 每 lane 请求", " / ".join([
-            _exact_integer(config.get("main_concurrency")), _exact_integer(config.get("main_requests_per_lane")),
-        ])],
         *([["压力切片并发 / 每 lane 请求", " / ".join([
             _text(config.get("pressure_concurrencies")),
             _exact_integer(config.get("pressure_requests_per_lane")),
-        ])]] if _pressure_only(config) else []),
-        ["配对并发", _exact_integer(config.get("benefit_concurrency"))],
-        ["配对 block 数", _exact_integer(config.get("benefit_blocks"))],
-        ["稳定性每单元重复数", _exact_integer(config.get("stability_reps"))],
-        ["稳定性并发梯度", _text(config.get("concurrencies"))],
+        ])], ["独立提交 waves（C1 / C5 / C10）", "30 / 6 / 3"]] if _pressure_only(config) else [
+            ["主矩阵并发 / 每 lane 请求", " / ".join([
+                _exact_integer(config.get("main_concurrency")), _exact_integer(config.get("main_requests_per_lane")),
+            ])],
+        ] if _main_matrix(config) else []),
+        *([] if _pressure_only(config) else [
+            ["配对并发", _exact_integer(config.get("benefit_concurrency"))],
+            ["配对 block 数", _exact_integer(config.get("benefit_blocks"))],
+            ["稳定性每单元重复数", _exact_integer(config.get("stability_reps"))],
+            ["稳定性并发梯度", _text(config.get("concurrencies"))],
+        ]),
         ["lane 梯度", _text(config.get("lanes"))],
         ["外部 in-flight 限制", _exact_integer(config.get("external_limit"))],
         ["queue limit", _exact_integer(config.get("queue_limit"))],
@@ -401,7 +407,16 @@ def _environment_section(
     ]
 
 
-def _benefit_section(analysis: Mapping[str, Any]) -> list[str]:
+def _benefit_section(analysis: Mapping[str, Any], *, pressure_only: bool = False) -> list[str]:
+    if pressure_only:
+        return [
+            "## 3. 配对收益：压力切片不适用",
+            "",
+            "本目录按设计只执行 `pressure-only`；原始请求保持 `experiment=stability`，"
+            "没有 main/benefit 配对，因此不生成收益比值、配对时间差或 bootstrap CI。"
+            "压力切片用于观察各并发和 lane 配置的分布、失败与成本，不支持因果收益或 SLA 结论。",
+            "",
+        ]
     contrasts = analysis.get("benefit_contrasts")
     rows = []
     for contrast in contrasts if isinstance(contrasts, list) else []:
@@ -447,7 +462,9 @@ def _benefit_section(analysis: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> list[str]:
+def _stability_section(
+    analysis: Mapping[str, Any], *, main: bool = False, pressure_only: bool = False,
+) -> list[str]:
     groups = _get(analysis, "groups", "benefit" if main else "stability")
     rows = []
     for group in groups if isinstance(groups, list) else []:
@@ -460,7 +477,7 @@ def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> li
                 attempts = total_attempts / count
         rows.append([
             _exact_integer(group.get("concurrency")),
-            "disabled" if main and group.get("lanes") == 1 else _exact_integer(group.get("lanes")),
+            "disabled" if (main or pressure_only) and group.get("lanes") == 1 else _exact_integer(group.get("lanes")),
             f"{_exact_integer(successes)} / {_exact_integer(requests)}",
             _percent(successes, requests),
             _fixed(_get(group, "ttft_ms", "p50"), 1),
@@ -470,10 +487,16 @@ def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> li
             _fixed(attempts, 3),
             _fixed(_get(group, "throughput", "successes_per_s"), 4),
         ])
+    title = (
+        "## 4. 压力切片分布（C1/C5/C10 × disabled/N2/3/4/5）" if pressure_only
+        else "## 4. 主矩阵分布（disabled + N2/3/4/5）" if main
+        else "## 4. 稳定性分布"
+    )
     lines = [
-        "## 4. 主矩阵分布（disabled + N2/3/4/5）" if main else "## 4. 稳定性分布",
+        title,
         "",
-        "主矩阵原始实验名保持 `benefit`；本表直接读取 `groups.benefit`，不改写原始实验分类。" if main else "",
+        "主矩阵原始实验名保持 `benefit`；本表直接读取 `groups.benefit`，不改写原始实验分类。" if main else
+        "压力切片原始实验名保持 `stability`；本表直接读取 `groups.stability` 的 15 个分组，不改写原始实验分类。" if pressure_only else "",
         "TTFT 与 total 单位均为 ms，仅纳入协议成功流；失败保留在成功率和错误分类中。"
         "吞吐为成功请求数 / 分析所得活动墙钟秒数。"
         "尝试/请求来自成本计数器，不是额外推算的 lane 数。",
@@ -482,7 +505,7 @@ def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> li
     if rows:
         lines.append(_table(
             [
-                "并发", "配置" if main else "lanes", "成功/请求", "成功率", "TTFT p50", "TTFT p95",
+                "并发", "配置" if main or pressure_only else "lanes", "成功/请求", "成功率", "TTFT p50", "TTFT p95",
                 "TTFT p99", "total p50", "total p95", "total p99", "尝试/请求", "成功吞吐/s",
             ],
             [row[:6] + [
@@ -493,20 +516,28 @@ def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> li
             ] for row, group in zip(rows, groups, strict=True)],
         ))
     else:
-        lines.append("主矩阵分组：—（当前尚无已提交并分析的分组）。" if main else "稳定性分组：—（当前尚无已提交并分析的分组）。")
+        lines.append("压力切片分组：—（当前尚无已提交并分析的分组）。" if pressure_only else "主矩阵分组：—（当前尚无已提交并分析的分组）。" if main else "稳定性分组：—（当前尚无已提交并分析的分组）。")
+    if pressure_only:
+        lines.extend([
+            "",
+            "独立提交 waves：C1=30、C5=6、C10=3；每 lane 每并发均为 30 个 ended requests。"
+            "这些是顺序执行的观察性切片，不是随机对照或 SLA 证明；C10 每 lane 仅 3 个独立 waves，推断尤其弱。",
+        ])
     lines.append("")
     return lines
 
 
-def _cost_section(analysis: Mapping[str, Any]) -> list[str]:
+def _cost_section(analysis: Mapping[str, Any], *, pressure_only: bool = False) -> list[str]:
     overall = _mapping(analysis.get("overall"))
+    names = {"stability": "压力切片"} if pressure_only else EXPERIMENT_NAMES
+    experiments = ("stability",) if pressure_only else EXPERIMENT_NAMES
     lines = ["## 5. 精确成本计数器与节点", ""]
     rows = []
-    for experiment in EXPERIMENT_NAMES:
+    for experiment in experiments:
         counters = _get(overall, experiment, "counters")
         for name, label in COUNTER_LABELS.items():
             rows.append([
-                EXPERIMENT_NAMES[experiment], label, _exact_integer(_get(counters, name)),
+                names[experiment], label, _exact_integer(_get(counters, name)),
             ])
     lines.extend([
         _table(["实验", "计数器", "精确增量"], rows),
@@ -516,11 +547,11 @@ def _cost_section(analysis: Mapping[str, Any]) -> list[str]:
         "",
     ])
     node_rows = []
-    for experiment in EXPERIMENT_NAMES:
+    for experiment in experiments:
         nodes = _get(overall, experiment, "nodes")
         for node, counters in nodes.items() if isinstance(nodes, Mapping) else []:
             node_rows.append([
-                EXPERIMENT_NAMES[experiment], _text(node),
+                names[experiment], _text(node),
                 *[_exact_integer(_get(counters, name)) for name in NODE_COUNTERS],
             ])
     if node_rows:
@@ -535,18 +566,21 @@ def _cost_section(analysis: Mapping[str, Any]) -> list[str]:
 
 
 def _capacity_section(
-    analysis: Mapping[str, Any], root: Path, checkpoint: Mapping[str, Any], *, main: bool = False,
+    analysis: Mapping[str, Any], root: Path, checkpoint: Mapping[str, Any], *,
+    main: bool = False, pressure_only: bool = False,
 ) -> list[str]:
     overall = _mapping(analysis.get("overall"))
+    names = {"stability": "压力切片"} if pressure_only else EXPERIMENT_NAMES
+    experiments = ("stability",) if pressure_only else EXPERIMENT_NAMES
     lines = ["## 6. 容量、饱和与失败分类", ""]
     capacity_rows = []
     status_rows = []
-    for experiment in EXPERIMENT_NAMES:
+    for experiment in experiments:
         metrics = _mapping(overall.get(experiment))
         saturation = _mapping(metrics.get("saturation"))
         queue = _mapping(saturation.get("queue"))
         capacity_rows.append([
-            EXPERIMENT_NAMES[experiment],
+            names[experiment],
             _fixed(_get(metrics, "external_inflight", "max"), 1),
             _fixed(saturation.get("external_inflight_threshold"), 1),
             _fixed(queue.get("router_queued_max"), 1),
@@ -556,7 +590,7 @@ def _capacity_section(
             _text(saturation.get("queue_growth")),
         ])
         for status, count in _mapping(metrics.get("status_counts")).items():
-            status_rows.append([EXPERIMENT_NAMES[experiment], _text(status), _exact_integer(count)])
+            status_rows.append([names[experiment], _text(status), _exact_integer(count)])
     lines.extend([
         _table(
             ["实验", "外部 in-flight max", "饱和阈值", "queued max", "queue wait 增量",
@@ -568,9 +602,14 @@ def _capacity_section(
         "",
     ])
     lines.append(_table(["实验", "状态", "请求数"], status_rows) if status_rows else "状态记录：—")
-    lines.extend(["", "### 主矩阵错误分类（原始 error_body.code）" if main else "### 稳定性错误分类（分析器）", ""])
+    taxonomy_title = (
+        "### 压力切片错误分类（原始 error_body.code）" if pressure_only
+        else "### 主矩阵错误分类（原始 error_body.code）" if main
+        else "### 稳定性错误分类（分析器）"
+    )
+    lines.extend(["", taxonomy_title, ""])
     taxonomy = analysis.get("stability_error_taxonomy")
-    if main:
+    if main or pressure_only:
         taxonomy = Counter()
         committed = {str(cell) for cell in checkpoint.get("completed_cells") or []}
         attempts = {
@@ -593,7 +632,7 @@ def _capacity_section(
     }
     _, failures = _scan_requests(root / "requests.jsonl", committed, attempts)
     failure_rows = [
-        [EXPERIMENT_NAMES.get(experiment, experiment), status, _text(code), str(count)]
+        [names.get(experiment, experiment), status, _text(code), str(count)]
         for (experiment, status, code), count in sorted(failures.items())
     ]
     if failure_rows:
@@ -612,15 +651,17 @@ def _capacity_section(
     return lines
 
 
-def _token_section(analysis: Mapping[str, Any]) -> list[str]:
+def _token_section(analysis: Mapping[str, Any], *, pressure_only: bool = False) -> list[str]:
     overall = _mapping(analysis.get("overall"))
+    names = {"stability": "压力切片"} if pressure_only else EXPERIMENT_NAMES
+    experiments = ("stability",) if pressure_only else EXPERIMENT_NAMES
     rows, aggregate_rows = [], []
-    for experiment in EXPERIMENT_NAMES:
+    for experiment in experiments:
         metrics = _mapping(overall.get(experiment))
         accounting = _mapping(metrics.get("token_accounting"))
         usage = _mapping(metrics.get("usage"))
         rows.append([
-            EXPERIMENT_NAMES[experiment],
+            names[experiment],
             _exact_integer(accounting.get("winner_usage_sample_count")),
             _exact_integer(_get(usage, "prompt_tokens", "sum")),
             _exact_integer(accounting.get("winner_completion_tokens")),
@@ -631,7 +672,7 @@ def _token_section(analysis: Mapping[str, Any]) -> list[str]:
         for source in ("wrapper", "production"):
             values = _get(aggregates, source)
             aggregate_rows.append([
-                EXPERIMENT_NAMES[experiment], source,
+                names[experiment], source,
                 _exact_integer(_get(values, "requests_total")),
                 _exact_integer(_get(values, "errors_total")),
                 _exact_integer(_get(values, "prompt_tokens_total")),
@@ -662,7 +703,7 @@ def _token_section(analysis: Mapping[str, Any]) -> list[str]:
 
 
 def _risk_section(
-    analysis: Mapping[str, Any], complete: bool
+    analysis: Mapping[str, Any], complete: bool, *, pressure_only: bool = False,
 ) -> list[str]:
     overall = _mapping(analysis.get("overall"))
     errors = {
@@ -701,10 +742,15 @@ def _risk_section(
             lines.append("- 完整运行没有可用配对对比：无法给出 lane 的性能采纳建议。")
     if saturated:
         lines.append("- 至少一个实验达到分析器的外部 in-flight 饱和阈值；容量干扰是现实风险。")
+    if pressure_only:
+        lines.append(
+            "- 压力切片没有配对收益或 CI，不能用于因果、SLA 或推广承诺；"
+            "C10 每 lane 仅 3 个独立 waves，分布和吞吐推断尤其弱。"
+        )
     lines.extend([
         "- 所有收益都是**非随机化观察结果**；顺序执行、缓存、上游健康及其他生产流量构成共享上游混杂，不能表述为随机因果效应。",
         "- 成本结论受精确计数器粒度与 loser token 不可见限制；容量重试会增加 attempts，最终成本不能只看返回流 winner usage。",
-        "- bootstrap CI 只反映已观测 block 的重采样波动，不意味着样本量或统计 power 已充分；建议复验时保留相同固定请求与完整错误分类。",
+        "- 本压力报告不生成 CI；已观测分布受共享上游、准入等待和独立 waves 数限制，C10 不能外推为稳定 SLA。" if pressure_only else "- bootstrap CI 只反映已观测 block 的重采样波动，不意味着样本量或统计 power 已充分；建议复验时保留相同固定请求与完整错误分类。",
         "",
     ])
     return lines
@@ -775,17 +821,18 @@ def render_report(
     environment: Mapping[str, Any],
 ) -> tuple[str, bool]:
     progress, complete = _progress_section(config, checkpoint, analysis, root)
-    main = _main_matrix(config)
+    main = _main_matrix(config) and not _pressure_only(config)
+    pressure_only = _pressure_only(config)
     sections = [
         ["# Playground Race Benchmark 证据报告", ""],
         progress,
         _environment_section(config, environment),
-        _benefit_section(analysis),
-        _stability_section(analysis, main=main),
-        _cost_section(analysis),
-        _capacity_section(analysis, root, checkpoint, main=main),
-        _token_section(analysis),
-        _risk_section(analysis, complete),
+        _benefit_section(analysis, pressure_only=pressure_only),
+        _stability_section(analysis, main=main, pressure_only=pressure_only),
+        _cost_section(analysis, pressure_only=pressure_only),
+        _capacity_section(analysis, root, checkpoint, main=main, pressure_only=pressure_only),
+        _token_section(analysis, pressure_only=pressure_only),
+        _risk_section(analysis, complete, pressure_only=pressure_only),
         _reproduction_section(root, config, environment, analysis),
     ]
     return "\n".join(line for section in sections for line in section), complete

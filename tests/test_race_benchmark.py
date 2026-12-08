@@ -555,6 +555,37 @@ def test_pressure_only_report_complete_with_exact_cells_and_reproduction(tmp_pat
     assert "--main-requests" not in report
 
 
+def test_pressure_only_report_renders_stability_distribution_status_and_reproduction() -> None:
+    root = Path(__file__).parents[1] / "reports/acceptance/playground-race-canary-pressure-20261208"
+    config = json.loads((root / "run-config.json").read_text())
+    checkpoint = json.loads((root / "checkpoint.json").read_text())
+    analysis = json.loads((root / "analysis.json").read_text())
+    environment = json.loads((root / "environment.json").read_text())
+    report, complete = render_report(root, config, checkpoint, analysis, environment)
+    assert complete is True
+    assert "压力切片（C1/C5/C10 × disabled/N2/3/4/5） | 195 / 195" in report
+    assert "主矩阵（disabled + N2/3/4/5） | 0 / 0" not in report
+    assert "| 配对收益 | — |" not in report
+    assert "## 3. 配对收益：压力切片不适用" in report
+    assert "不生成收益比值、配对时间差或 bootstrap CI" in report
+    assert "## 4. 压力切片分布（C1/C5/C10 × disabled/N2/3/4/5）" in report
+    assert "压力切片原始实验名保持 `stability`" in report
+    assert report.count("| 1 | disabled | 28 / 30 |") == 1
+    assert "| 5 | 2 | 30 / 30 | 100.0% | 28131.0 |" in report
+    assert "| 10 | 5 | 30 / 30 | 100.0% | 22837.9 |" in report
+    assert "独立提交 waves：C1=30、C5=6、C10=3" in report
+    assert "C10 每 lane 仅 3 个独立 waves" in report
+    assert "不是随机对照或 SLA 证明" in report
+    assert "| 压力切片 | 200 | 445 |" in report
+    assert "| 压力切片 | 503 | 5 |" in report
+    assert "### 压力切片错误分类（原始 error_body.code）" in report
+    assert "| upstream_capacity | 5 |" in report
+    assert "--pressure-only --pressure-requests 30" in report
+    assert "--main-requests" not in report
+    assert "主矩阵分布" not in report
+    assert "配对收益 | 尝试数" not in report
+
+
 def test_legacy_schema_report_behavior_remains_supported(tmp_path: Path) -> None:
     config = {
         "benefit_concurrency": 3, "benefit_blocks": 1, "stability_reps": 1,
