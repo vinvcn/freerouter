@@ -103,6 +103,124 @@ def test_stream_uses_final_tokens_without_double_counting_incremental_usage() ->
     assert snap["request_tps_sum"] == pytest.approx(10)
 
 
+def test_burst_generation_is_clamped_to_one_second_at_the_source() -> None:
+    # Upstream buffered 28 tokens and delivered them 44.49 ms after TTFT.
+    # The declared measurement resolution is one second: 28 / 1s, not 629.
+    burst = request_metric_sample(
+        completion_tokens=28, duration_s=59.277854839,
+        ttft_s=59.233367041, stream=True,
+    )
+    assert burst["request_generation_s_total"] == pytest.approx(1.0)
+    assert burst["request_gtps_sum"] == pytest.approx(28.0)
+    assert burst["request_gtps_samples"] == 1
+    assert burst["request_gtps_completion_tokens_total"] == 28
+    assert burst["request_completion_tokens_total"] == 28
+    assert burst["request_tps_sum"] == pytest.approx(28 / 59.277854839)
+    assert burst["ttft_ms_total"] == pytest.approx(59233.367041)
+
+
+def test_generation_clamp_keeps_normal_samples_unchanged() -> None:
+    normal = sample(100, 2, 8)
+    assert normal["request_generation_s_total"] == pytest.approx(8)
+    assert normal["request_gtps_sum"] == pytest.approx(12.5)
+
+
+def test_zero_and_negative_generation_use_one_second_resolution() -> None:
+    for duration, ttft in ((10.0, 10.0), (10.0, 11.0)):
+        result = request_metric_sample(
+            completion_tokens=5, duration_s=duration, ttft_s=ttft, stream=True,
+        )
+        assert result["request_generation_s_total"] == pytest.approx(1.0)
+        assert result["request_gtps_sum"] == pytest.approx(5.0)
+        assert result["request_gtps_samples"] == 1
+
+
+def test_zero_tokens_with_clamped_generation_is_a_real_zero() -> None:
+    result = request_metric_sample(
+        completion_tokens=0, duration_s=10, ttft_s=9.95, stream=True,
+    )
+    assert result["request_generation_s_total"] == pytest.approx(1.0)
+    assert result["request_gtps_sum"] == 0
+    assert result["request_gtps_samples"] == 1
+
+
+def test_bucket_and_per_sample_means_use_the_clamped_denominator() -> None:
+    now = 1796274000.0
+    scope = "playground|playground/moonshotai/kimi-k3.1-pro|ph01"
+    burst = request_metric_sample(
+        completion_tokens=28, duration_s=59.277854839,
+        ttft_s=59.233367041, stream=True,
+    )
+    totals = empty_request_metrics()
+    add_request_metrics(totals, burst)
+    summary = summarize_request_metrics(totals)
+    assert summary["generation_s_total"] == pytest.approx(1.0)
+    assert summary["gtps"] == pytest.approx(28.0)
+    assert summary["gtps_avg"] == pytest.approx(28.0)
+    assert summary["gtps_avg"] < 100
+    rows = {scope: [{"ts": now - 10, **burst}]}
+    history = (
+        {}, {}, {}, (), (), {}, {}, (), False,
+        rows, {}, (), set(),
+    )
+    result = dash._request_metric_buckets([scope], now, 300, "gtps", history)
+    current = next(row for row in result if row["ts"] <= now - 10 < row["end_ts"])
+    assert current["generation_s_total"] == pytest.approx(1.0)
+    assert current["gtps"] == pytest.approx(28.0)
+    assert current["gtps_avg"] == pytest.approx(28.0)
+
+
+def test_missing_ttft_stream_never_creates_a_gtps_sample() -> None:
+    result = request_metric_sample(
+        completion_tokens=10, duration_s=10, ttft_s=None, stream=True,
+    )
+    assert result["request_gtps_samples"] == 0
+    assert result["request_gtps_sum"] == 0
+    assert result["request_tps_samples"] == 1
+    assert result["request_completion_tokens_total"] == 10
+
+
+def test_raw_event_path_uses_the_clamped_denominator() -> None:
+    now = 1796274000.0
+    scope = "playground|playground/moonshotai/kimi-k3.1-pro|ph01"
+    burst = request_metric_sample(
+        completion_tokens=28, duration_s=59.277854839,
+        ttft_s=59.233367041, stream=True,
+    )
+    event = {"seq": 1, "scope": scope, "end_ts": now - 10, **burst}
+    history = (
+        {}, {}, {}, (), (), {}, {}, (), False,
+        {}, {}, (event,), {scope},
+    )
+    result = dash._request_metric_buckets([scope], now, 300, "gtps", history)
+    current = next(row for row in result if row["ts"] <= now - 10 < row["end_ts"])
+    assert current["generation_s_total"] == pytest.approx(1.0)
+    assert current["gtps"] == pytest.approx(28.0)
+    assert current["gtps_avg"] == pytest.approx(28.0)
+
+
+def test_api_usage_event_path_uses_the_clamped_denominator() -> None:
+    now = 1796274000.0
+    scope = "nim|nim/z-ai/glm-5.3-flash|account-1"
+    started, ended = now - 70, now - 10
+    first = ended - 0.044487798
+    event = {
+        "provider": "nim", "model": "nim/z-ai/glm-5.3-flash",
+        "account": "account-1", "status": "ok", "stream": True,
+        "start_ts": started, "end_ts": ended, "first_token_ts": first,
+        "completion_tokens": 28,
+    }
+    history = (
+        {}, {}, {}, (), (), {}, {}, (event,), True,
+        {}, {}, (), set(),
+    )
+    summary = dash._request_window_totals([scope], now, 300, history)
+    assert summary["generation_s_total"] == pytest.approx(1.0)
+    assert summary["gtps"] == pytest.approx(28.0)
+    assert summary["gtps_avg"] == pytest.approx(28.0)
+    assert summary["ttft_mean_ms"] == pytest.approx(59955.512285232544)
+
+
 def test_bucket_uses_completion_time_and_sums_before_dividing() -> None:
     now = 1796274000.0
     scope = "playground|playground/moonshotai/kimi-k3.1-pro|ph01"

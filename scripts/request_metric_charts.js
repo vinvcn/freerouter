@@ -36,7 +36,7 @@
   function bucketLines(bucket, kind) {
     const m = bucket;
     if (kind === "gtps") return [
-      `${m.gtps_tokens} tokens · 书写合计 ${fmt(m.generation_s_total)}s · ${m.gtps_samples} 条`,
+      `${m.gtps_tokens} tokens · 书写合计 ${fmt(m.generation_s_total)}s（每条至少 1s）· ${m.gtps_samples} 条`,
       `整体 = ${m.gtps_tokens} ÷ ${fmt(m.generation_s_total)} = ${fmt(m.gtps)}`,
       `每条平均 = 各条 GTPS 之和 ÷ ${m.gtps_samples} = ${fmt(m.gtps_avg)}`,
     ];
@@ -320,11 +320,11 @@
   }
 
   function formula(kind, m) {
-    const single = kind === "gtps" ? "GTPS = tokens ÷ 书写时间（不含 TTFT）"
+    const single = kind === "gtps" ? "GTPS = tokens ÷ max(1s, 书写时间（不含 TTFT）)；因 1 秒下限，GTPS 可能低于 TPS"
       : kind === "tps" ? "TPS = tokens ÷ 每条总耗时（含 TTFT，不含请求间空闲）"
       : "TTFT = 收到请求 → 首个有效 token";
     const bucket = kind === "ttft" ? "柱 = 平均；区间 = 平均 ± σ；青色虚线圆点 = P30；黄色菱形 = P90；n < 2 不画 σ 区间"
-      : `桶整体 = 桶内总 tokens ÷ ${kind === "gtps" ? "总书写时间" : "各条总耗时之和"}；线 = 每条平均`;
+      : `桶整体 = 桶内总 tokens ÷ ${kind === "gtps" ? "总书写时间（每条至少 1s）" : "各条总耗时之和"}；线 = 每条平均`;
     const overall = kind === "ttft"
       ? `平均 = ${fmt(m.ttft_total_ms / 1000)}s 总等待 ÷ ${m.ttft_samples} = ${seconds(m.ttft_mean_ms)}；σ = ${seconds(m.ttft_stddev_ms)}；P30 = ${seconds(m.ttft_p30_ms)}；P90 = ${seconds(m.ttft_p90_ms)}`
       : `整体（大字）= ${kind === "gtps" ? m.gtps_tokens : m.tokens} ÷ ${fmt(kind === "gtps" ? m.generation_s_total : m.duration_s_total)} = ${fmt(m[kind])}；每条平均（小字）= ${fmt(m[`${kind}_avg`])}`;

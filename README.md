@@ -1011,15 +1011,28 @@ only new sequence numbers, and never includes monitor probes, failures or
 cancellations. A restart or expired cursor discards incompatible local event
 history. Older wrappers without this endpoint retain counter-based GTPS/TPS
 and TTFT mean/sigma over the precise 30-minute history; their P90 is `null`,
-not inferred from bucket averages.
+not inferred from bucket averages. Cumulative counters and event rows recorded
+by a pre-clamp wrapper keep their old, unclamped values until that wrapper is
+upgraded and restarted, because a sum of old GTPS values cannot be
+reconstructed. API-provider usage events are sampled by the dashboard and use
+the new clamp immediately; wrapper instance counters require the rollout.
 
 New request-metric definitions:
 
-- **GTPS** = completion tokens / (request end − first valid token). Its
-  numerator includes only streaming requests with a measured generation
-  interval. The overall value is the sum of those tokens divided by the sum
-  of generation intervals; the per-request average is the arithmetic mean of
-  individual GTPS values. TTFT is excluded from generation time.
+- **GTPS** = completion tokens / generation time, where generation time is
+  `max(1 second, request end − first valid token)`. Sub-second post-TTFT
+  delivery is below the declared one-second resolution, so it is clamped to
+  that resolution; GTPS is a conservative rate at this resolution, not an
+  exact sub-second measurement. The clamp is applied when each sample is
+  recorded, including its stored generation denominator, so bucket overall
+  and per-request averages remain consistent. Its numerator includes only
+  streaming requests with a measured first token and positive total duration.
+  The overall value is the sum of those tokens divided by the sum of clamped
+  generation intervals; the per-request average is the arithmetic mean of
+  individual clamped GTPS values. TTFT and TPS keep their real measured
+  values and are not clamped. A sub-second request can therefore show a lower
+  GTPS than TPS even though GTPS excludes TTFT; that is the intended effect
+  of the one-second floor, not a calculation error.
 - **TPS** = completion tokens / full request duration. It includes TTFT but
   excludes idle time between requests. Successful non-stream requests enter
   TPS only. Overall and per-request averages use their corresponding raw
