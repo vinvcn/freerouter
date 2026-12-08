@@ -555,13 +555,61 @@ def test_pressure_only_report_complete_with_exact_cells_and_reproduction(tmp_pat
     assert "--main-requests" not in report
 
 
-def test_pressure_only_report_renders_stability_distribution_status_and_reproduction() -> None:
-    root = Path(__file__).parents[1] / "reports/acceptance/playground-race-canary-pressure-20261208"
-    config = json.loads((root / "run-config.json").read_text())
-    checkpoint = json.loads((root / "checkpoint.json").read_text())
-    analysis = json.loads((root / "analysis.json").read_text())
-    environment = json.loads((root / "environment.json").read_text())
-    report, complete = render_report(root, config, checkpoint, analysis, environment)
+def test_pressure_only_report_renders_stability_distribution_status_and_reproduction(tmp_path: Path) -> None:
+    config = {
+        "schema_version": 2, "model": MODEL, "max_tokens": 300, "request_timeout_s": 600.0,
+        "scope": "canary", "admission": "degraded", "canary": True,
+        "main_concurrency": 3, "main_requests_per_lane": 0, "pressure_only": True,
+        "pressure_concurrencies": [1, 5, 10], "pressure_requests_per_lane": 30,
+        "lanes": [1, 2, 3, 4, 5], "external_limit": 10, "queue_limit": 0,
+        "created_at": "2026-12-08T00:00:00+00:00",
+    }
+    expected = _expected_pressure_cells(config)
+    committed_attempts = {cell: "pressure" for cell in expected}
+    checkpoint = {
+        "completed_cells": sorted(expected), "committed_attempts": committed_attempts,
+        "updated_at": "now",
+    }
+    records = []
+    for concurrency in (1, 5, 10):
+        for lanes in (1, 2, 3, 4, 5):
+            for start in range(1, 31, concurrency):
+                cell_id = f"pressure-c{concurrency}-c{concurrency}-n{lanes}-start{start:04d}"
+                for sequence in range(min(concurrency, 31 - start)):
+                    failed = lanes == 1 and sequence == 0 and start == 1
+                    records.append({
+                        "record_type": "request", "experiment": "stability", "cell_id": cell_id,
+                        "attempt_id": "pressure", "concurrency": concurrency, "lanes": lanes,
+                        "block": 1, "rep": start, "sequence": sequence,
+                        "status": 503 if failed else 200, "done": not failed,
+                        "ttft_ms": None if failed else float(concurrency * 1000 + lanes * 100 + start + sequence),
+                        "total_ms": float(concurrency * 2000 + lanes * 200 + start + sequence),
+                        "error": None, "sse_errors": [],
+                        "error_body": '{"error":{"code":"upstream_capacity"}}' if failed else "",
+                        "started_monotonic": float(start), "ended_monotonic": float(start + 1),
+                    })
+                records.append({
+                    "record_type": "cost", "experiment": "stability", "cell_id": cell_id,
+                    "attempt_id": "pressure", "concurrency": concurrency, "lanes": lanes,
+                    "block": 1, "rep": start,
+                    "cost_delta": {
+                        "attempts_total": min(concurrency, 31 - start) * lanes,
+                        "winner_selected_total": min(concurrency, 31 - start),
+                        "losers_cancelled_total": min(concurrency, 31 - start) * (lanes - 1),
+                    },
+                })
+    JsonlStore._append(tmp_path / "requests.jsonl", records)
+    JsonlStore._append(tmp_path / "events.jsonl", [{"event": "benchmark_finished"}])
+    analysis = analyze(records, [], bootstrap_samples=0)
+    analysis["export"] = {
+        "checkpoint_updated_at": "now", "committed_attempts": committed_attempts,
+        "request_records": 450, "cost_records": 195, "snapshots": 0,
+    }
+    environment = {
+        "captured_at": "2026-12-08T00:00:00+00:00", "base_url": "http://127.0.0.1:18011",
+        "production_metrics_url": "http://127.0.0.1:8011", "health": {},
+    }
+    report, complete = render_report(tmp_path, config, checkpoint, analysis, environment)
     assert complete is True
     assert "压力切片（C1/C5/C10 × disabled/N2/3/4/5） | 195 / 195" in report
     assert "主矩阵（disabled + N2/3/4/5） | 0 / 0" not in report
@@ -570,16 +618,22 @@ def test_pressure_only_report_renders_stability_distribution_status_and_reproduc
     assert "不生成收益比值、配对时间差或 bootstrap CI" in report
     assert "## 4. 压力切片分布（C1/C5/C10 × disabled/N2/3/4/5）" in report
     assert "压力切片原始实验名保持 `stability`" in report
-    assert report.count("| 1 | disabled | 28 / 30 |") == 1
-    assert "| 5 | 2 | 30 / 30 | 100.0% | 28131.0 |" in report
-    assert "| 10 | 5 | 30 / 30 | 100.0% | 22837.9 |" in report
+    distribution = report.split("## 4.", 1)[1].split("## 5.", 1)[0]
+    distribution_rows = [
+        line for line in distribution.splitlines()
+        if line.startswith("| ") and not line.startswith("| ---")
+    ]
+    assert len(distribution_rows) == 16  # header + 3 concurrencies × 5 lane configurations
+    assert sum(line.startswith("| 1 | disabled | 29 / 30 |") for line in distribution_rows) == 1
+    assert any(line.startswith("| 5 | 2 | 30 / 30 | 100.0% | 5215.5 |") for line in distribution_rows)
+    assert any(line.startswith("| 10 | 5 | 30 / 30 | 100.0% | 10515.5 |") for line in distribution_rows)
     assert "独立提交 waves：C1=30、C5=6、C10=3" in report
     assert "C10 每 lane 仅 3 个独立 waves" in report
     assert "不是随机对照或 SLA 证明" in report
-    assert "| 压力切片 | 200 | 445 |" in report
-    assert "| 压力切片 | 503 | 5 |" in report
+    assert "| 压力切片 | 200 | 447 |" in report
+    assert "| 压力切片 | 503 | 3 |" in report
     assert "### 压力切片错误分类（原始 error_body.code）" in report
-    assert "| upstream_capacity | 5 |" in report
+    assert "| upstream_capacity | 3 |" in report
     assert "--pressure-only --pressure-requests 30" in report
     assert "--main-requests" not in report
     assert "主矩阵分布" not in report
