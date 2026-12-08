@@ -225,6 +225,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 body,
                 started=started,
                 session=request.headers.get("x-opencode-session"),
+                race_canary=None if monitor_probe
+                else request.headers.get("x-nim-race-canary") == "1",
             )
             if is_stream:
                 if isinstance(response, StreamingResponse):

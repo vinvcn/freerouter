@@ -57,6 +57,8 @@ class RaceRouter(Protocol):
     def _race_failures(self, model: str, lanes: list["Lane"]) -> None: ...
     def _race_winner(self, model: str, lane: "Lane", elapsed_ms: float) -> None: ...
     def _race_client_cancelled(self, model: str) -> None: ...
+    def _race_lane_closed(self, model: str) -> None: ...
+    def _race_record_cleanup_failure(self, model: str) -> None: ...
 
 
 @dataclass
@@ -93,6 +95,7 @@ class Lane:
     overflow: bool = False
     route_counted: bool = True
     cancel_requested: bool = False
+    active: bool = False
 
     def release(self) -> None:
         if self.reserved:
@@ -105,9 +108,17 @@ class Lane:
         self.closed = True
         cm, self.cm, self.upstream = self.cm, None, None
         self.byte_stream = None
+        if self.active:
+            self.active = False
+            self.router._race_lane_closed(self.model)
         try:
             if cm is not None:
                 await cm.__aexit__(None, None, None)
+        except Exception:
+            record_cleanup = getattr(self.router, "_race_record_cleanup_failure", None)
+            if record_cleanup is not None:
+                record_cleanup(self.model)
+            raise
         finally:
             self.release()
 
@@ -222,6 +233,7 @@ class PlaygroundRace:
         while True:
             lane.attempts += 1
             self.router._race_record_attempt(self.model, lane.name)
+            lane.active = True
             lane.cm = self.router._get_client().stream(
                 "POST", lane.inst["url"] + "/v1/chat/completions", json=self.payload
             )
@@ -291,6 +303,7 @@ class PlaygroundRace:
                             lane.failed = True
                             await lane.close_http()
                             return
+                        lane.closed = False
                         continue
                 return
             observed = b""

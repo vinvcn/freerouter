@@ -161,27 +161,45 @@ class RaceApp:
         await self.client.aclose()
         await self.backend.close()
 
-    async def enable(self, lanes: int = 2, enabled: bool = True, admission: str | None = None):
+    async def enable(
+        self, lanes: int = 2, enabled: bool = True,
+        admission: str | None = None, scope: str | None = None,
+    ):
         payload = {
             "action": "set_model", "model": KIMI, "enabled": enabled, "lanes": lanes,
         }
         if admission is not None:
             payload["admission"] = admission
+        if scope is not None:
+            payload["scope"] = scope
         return await self.client.post(SETTINGS, json=payload)
 
-    async def request(self, *, model: str = KIMI, stream: bool = True, marker: str = "one"):
-        return await self.client.post(CHAT, json={
-            "model": model,
-            "messages": [{"role": "user", "content": marker}],
-            "stream": stream,
-        })
+    async def request(
+        self, *, model: str = KIMI, stream: bool = True, marker: str = "one",
+        canary: str | None = None,
+    ):
+        return await self.client.post(
+            CHAT,
+            headers={"x-nim-race-canary": canary} if canary is not None else None,
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": marker}],
+                "stream": stream,
+            },
+        )
 
-    def stream_request(self, *, model: str = KIMI, marker: str = "one"):
-        return self.client.stream("POST", CHAT, json={
-            "model": model,
-            "messages": [{"role": "user", "content": marker}],
-            "stream": True,
-        })
+    def stream_request(
+        self, *, model: str = KIMI, marker: str = "one", canary: str | None = None,
+    ):
+        return self.client.stream(
+            "POST", CHAT,
+            headers={"x-nim-race-canary": canary} if canary is not None else None,
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": marker}],
+                "stream": True,
+            },
+        )
 
     async def metrics(self) -> dict[str, Any]:
         return (await self.client.get("/metrics")).json()
@@ -246,7 +264,7 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         assert initial["version"] == 1
         assert initial["persistent"] is True
         assert initial["models"][KIMI] == {
-            "enabled": False, "lanes": 2, "admission": "degraded",
+            "enabled": False, "lanes": 2, "admission": "degraded", "scope": "canary",
         }
         assert all(not item["enabled"] for item in initial["models"].values())
         saves = 0
@@ -261,7 +279,7 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         assert saves == 1
         assert response.headers["cache-control"] == "no-store"
         assert response.json()["models"][KIMI] == {
-            "enabled": True, "lanes": 3, "admission": "strict",
+            "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
         }
         assert (await app.client.get(SETTINGS)).json() == response.json()
         path = tmp_path / "race-settings.json"
@@ -269,16 +287,35 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         saved = json.loads(path.read_text())
         assert saved["version"] == 1
         assert saved["models"][KIMI] == {
-            "enabled": True, "lanes": 3, "admission": "strict",
+            "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
         }
         restarted = RouterBackend(app.backend.cfg)
         try:
-            assert restarted.playground_race_settings.admission_for(KIMI) == (3, "strict")
+            assert restarted.playground_race_settings.admission_for(KIMI) == (3, "strict", "canary")
             assert restarted.playground_race_settings_snapshot()["models"][KIMI] == {
-                "enabled": True, "lanes": 3, "admission": "strict",
+                "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
             }
         finally:
             await restarted.close()
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_persisted_enabled_model_loads_as_canary(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "race-settings.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "models": {KIMI: {"enabled": True, "lanes": 3, "admission": "strict"}},
+    }))
+    app = await make_race_app(tmp_path, monkeypatch, LaneTransport(), nodes=3)
+    try:
+        assert (await app.client.get(SETTINGS)).json()["models"][KIMI] == {
+            "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
+        }
+        assert json.loads(path.read_text())["models"][KIMI] == {
+            "enabled": True, "lanes": 3, "admission": "strict",
+        }
     finally:
         await app.close()
 
@@ -291,6 +328,8 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
     ({"lanes": 6}, 400),
     ({"lanes": 2.0}, 400),
     ({"enabled": 1}, 400),
+    ({"scope": "everyone"}, 400),
+    ({"scope": 1}, 400),
     ({"model": f"{KIMI}@ph01"}, 404),
     ({"model": "moonshotai/kimi-k3.1-pro"}, 404),
     ({"model": "not/a-model"}, 404),
@@ -307,7 +346,7 @@ async def test_settings_reject_invalid_lanes_bools_and_model(
         response = await app.client.post(SETTINGS, json=payload)
         assert response.status_code == status
         assert (await app.client.get(SETTINGS)).json() == before
-        assert app.backend.playground_race_settings.admission_for(KIMI) == (2, "degraded")
+        assert app.backend.playground_race_settings.admission_for(KIMI) == (2, "degraded", "canary")
     finally:
         await app.close()
 
@@ -328,11 +367,97 @@ async def test_settings_failed_disk_update_rolls_back_memory_and_http(tmp_path, 
         assert response.status_code == 500
         assert response.json()["error"]["code"] == "settings_persistence_failed"
         assert app.backend.playground_race_settings.state_snapshot() == before
-        assert app.backend.playground_race_settings.admission_for(KIMI) == (2, "degraded")
+        assert app.backend.playground_race_settings.admission_for(KIMI) == (2, "degraded", "canary")
         assert path.read_bytes() == before_file
         assert (await app.client.get(SETTINGS)).json()["models"][KIMI] == {
-            "enabled": True, "lanes": 2, "admission": "degraded",
+            "enabled": True, "lanes": 2, "admission": "degraded", "scope": "canary",
         }
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_enabled_without_canary_header_remains_single_lane(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    plan = transport.add(LanePlan("ordinary", [content("ordinary"), USAGE, DONE]))
+    plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(stream=False)
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "ordinary"
+        assert len(transport.calls) == 1
+        assert (await app.metrics())["routing"]["playground_race"] == {
+            "requests_total": 0,
+            "attempts_total": 0,
+            "winner_selected_total": 0,
+            "losers_cancelled_total": 0,
+            "all_failed_total": 0,
+            "client_cancelled_total": 0,
+            "winner_ttft_ms_total": 0.0,
+            "winner_ttft_samples_total": 0,
+            "models": {},
+        }
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_enabled_canary_header_races_n_lanes(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    loser = transport.add(LanePlan("loser", [content("loser")]))
+    winner = transport.add(LanePlan("winner", [content("winner"), USAGE, DONE]))
+    winner.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(stream=False, canary="1")
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "winner"
+        assert len(transport.calls) == 2
+        race = (await app.metrics())["routing"]["playground_race"]
+        assert race["requests_total"] == 1
+        assert race["attempts_total"] == 2
+        model_metrics = race["models"][KIMI]
+        assert model_metrics["accepted_total"] == 1
+        assert model_metrics["completed_total"] == 1
+        assert model_metrics["errors_total"] == 0
+        assert model_metrics["active_races"] == 0
+        assert model_metrics["active_lanes"] == 0
+        assert model_metrics["cleanup_failures_total"] == 0
+        assert loser.cancelled.is_set()
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_race_telemetry_covers_stream_delivery_and_client_cancel(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    transport.add(LanePlan("loser", [content("loser")]))
+    winner = transport.add(LanePlan("winner", [content("winner"), DONE]))
+    winner.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        task = asyncio.create_task(app.request(canary="1"))
+        await eventually(lambda: len(transport.calls) == 2)
+        metrics = (await app.metrics())["routing"]["playground_race"]["models"][KIMI]
+        assert metrics["active_races"] == 1
+        assert metrics["active_lanes"] == 2
+        assert metrics["accepted_total"] == 1
+        assert metrics["completed_total"] == 0
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await eventually(lambda: (
+            app.backend.playground_race_metrics()["models"][KIMI]["active_races"] == 0
+        ))
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["active_lanes"] == 0
+        assert metrics["completed_total"] == 1
+        assert metrics["errors_total"] == 1
+        assert metrics["error_counts"]["client_cancelled"] == 1
+        assert metrics["client_cancelled_total"] == 1
     finally:
         await app.close()
 
@@ -345,12 +470,12 @@ async def test_disabled_and_pinned_requests_remain_single_lane(tmp_path, monkeyp
         plan.release.set()
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
-        disabled = await app.request(stream=False)
+        disabled = await app.request(stream=False, canary="1")
         assert disabled.status_code == 200
         assert disabled.json()["choices"][0]["message"]["content"] == "disabled"
         assert len(transport.calls) == 1
         await app.enable(lanes=3)
-        pinned = await app.request(model=f"{KIMI}@ph01", stream=False)
+        pinned = await app.request(model=f"{KIMI}@ph01", stream=False, canary="1")
         assert pinned.status_code == 200
         assert pinned.json()["model"] == f"{KIMI}@ph01"
         assert pinned.json()["choices"][0]["message"]["content"] == "pinned"
@@ -363,12 +488,96 @@ async def test_disabled_and_pinned_requests_remain_single_lane(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selector", [None, "true", "01", "1 "])
+async def test_only_exact_canary_selector_races(tmp_path, monkeypatch, selector) -> None:
+    transport = LaneTransport()
+    plan = transport.add(LanePlan("ordinary", [content("ordinary"), DONE]))
+    plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(stream=False, canary=selector)
+        assert response.status_code == 200
+        assert len(transport.calls) == 1
+        assert (await app.metrics())["routing"]["playground_race"]["attempts_total"] == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_all_scope_retains_automatic_race_behavior(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    transport.add(LanePlan("loser", [content("loser")]))
+    winner = transport.add(LanePlan("winner", [content("winner"), DONE]))
+    winner.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable(scope="all")
+        response = await app.request(stream=False)
+        assert response.status_code == 200
+        assert len(transport.calls) == 2
+        assert (await app.metrics())["routing"]["playground_race"]["attempts_total"] == 2
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_non_loopback_host_rejects_enabled_canary(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "race-settings.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "models": {KIMI: {"enabled": True, "lanes": 2}},
+    }))
+    cfg = Config(
+        backend="router", host="0.0.0.0",
+        router_instances_dir=str(tmp_path / "instances"),
+        router_api_keys_file=str(tmp_path / "missing-keys.env"),
+        playground_race_settings_file=str(path),
+    )
+    with pytest.raises(RuntimeError, match="loopback"):
+        RouterBackend(cfg)
+
+
+@pytest.mark.asyncio
+async def test_non_loopback_host_rejects_new_canary_enable(tmp_path, monkeypatch) -> None:
+    app = await make_race_app(tmp_path, monkeypatch, LaneTransport())
+    app.backend.cfg.host = "::"
+    try:
+        response = await app.enable()
+        assert response.status_code == 400
+        assert "loopback" in response.json()["error"]["message"]
+        assert (await app.client.get(SETTINGS)).json()["models"][KIMI]["enabled"] is False
+        assert not (tmp_path / "race-settings.json").exists()
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_monitor_probe_bypasses_enabled_canary(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    plan = transport.add(LanePlan("probe", [content("probe"), DONE]))
+    plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.backend.proxy_chat({
+            "model": KIMI, "messages": [{"role": "user", "content": "probe"}],
+            "stream": False,
+        }, started=time.perf_counter(), race_canary=None)
+        assert response.status_code == 200
+        assert len(transport.calls) == 1
+        assert (await app.metrics())["routing"]["playground_race"]["attempts_total"] == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
 async def test_strict_race_requires_n_healthy_nodes_even_when_node_capacity_is_free(tmp_path, monkeypatch) -> None:
     transport = LaneTransport()
     app = await make_race_app(tmp_path, monkeypatch, transport, healthy=1)
     try:
         await app.enable(admission="strict")
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "race_nodes_unavailable"
         assert transport.calls == []
@@ -386,7 +595,7 @@ async def test_degraded_race_admits_one_healthy_lane_for_configured_two(tmp_path
     app = await make_race_app(tmp_path, monkeypatch, transport, healthy=1)
     try:
         await app.enable(lanes=2)
-        response = await app.request(stream=False)
+        response = await app.request(stream=False, canary="1")
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "degraded-one"
         assert len(transport.calls) == 1
@@ -409,7 +618,7 @@ async def test_degraded_race_admits_two_of_three_healthy_nodes(tmp_path, monkeyp
         app.backend._health_cache.pop(unhealthy, None)
         app.backend._instance_states.pop(unhealthy, None)
         await app.enable(lanes=3)
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert response.content == content("degraded-two") + DONE
         assert len(transport.calls) == 2
@@ -426,7 +635,7 @@ async def test_degraded_race_without_healthy_nodes_returns_normal_health_error(t
     app = await make_race_app(tmp_path, monkeypatch, transport, healthy=0)
     try:
         await app.enable(lanes=3)
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "no_healthy_instances"
         assert transport.calls == []
@@ -446,7 +655,7 @@ async def test_n_greater_than_healthy_count_may_repeat_nodes_with_capacity_bound
     try:
         await app.enable(lanes=3)
         app.backend._inflight[NAMES[2]] = 2
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert b"winner" in response.content
         assert len(transport.calls) == 3
@@ -470,7 +679,7 @@ async def test_atomic_race_admission_queues_until_all_n_slots_are_free(tmp_path,
         await app.enable(lanes=2)
         app.backend._inflight["kimi-k3.1-pro-ph01"] = 2
         app.backend._inflight["kimi-k3.1-pro-vietnam01"] = 2
-        task = asyncio.create_task(app.request(marker="atomic"))
+        task = asyncio.create_task(app.request(marker="atomic", canary="1"))
         await eventually(lambda: app.backend._queued_now == 1)
         assert not task.done()
         assert transport.calls == []
@@ -512,7 +721,7 @@ async def test_degraded_race_queues_for_effective_capacity(tmp_path, monkeypatch
         await app.enable(lanes=3)
         app.backend._inflight[NAMES[0]] = 2
         app.backend._inflight[NAMES[1]] = 2
-        task = asyncio.create_task(app.request(marker="degraded-capacity"))
+        task = asyncio.create_task(app.request(marker="degraded-capacity", canary="1"))
         await eventually(lambda: app.backend._queued_now == 1)
         assert not task.done()
         assert transport.calls == []
@@ -556,7 +765,7 @@ async def test_first_token_type_wins_and_loser_bytes_never_mix(tmp_path, monkeyp
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        async with app.stream_request() as response:
+        async with app.stream_request(canary="1") as response:
             raw = await response.aread()
         assert response.status_code == 200
         assert raw.startswith(event(token_delta))
@@ -577,7 +786,7 @@ async def test_batched_completions_use_token_detection_time_not_lane_index(tmp_p
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        task = asyncio.create_task(app.request())
+        task = asyncio.create_task(app.request(canary="1"))
         await eventually(lambda: len(transport.calls) == 2)
         fast.release.set()
         await eventually(lambda: fast.read_index == 1)
@@ -599,7 +808,7 @@ async def test_role_usage_heartbeat_finish_and_done_do_not_win(tmp_path, monkeyp
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        task = asyncio.create_task(app.request())
+        task = asyncio.create_task(app.request(canary="1"))
         await eventually(lambda: first.finished.is_set())
         assert not task.done()
         winner.release.set()
@@ -629,7 +838,7 @@ async def test_split_sse_and_utf8_prefix_is_retained_byte_for_byte(tmp_path, mon
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert response.content == b"".join(chunks) + DONE
         assert response.content.startswith(whole)
@@ -650,7 +859,7 @@ async def test_downstream_cancellation_closes_every_lane_and_releases_slots(tmp_
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        async with app.stream_request() as response:
+        async with app.stream_request(canary="1") as response:
             iterator = response.aiter_raw()
             await anext(iterator)
             await response.aclose()
@@ -672,7 +881,7 @@ async def test_genuine_lane_failure_lets_sibling_win_without_double_usage(tmp_pa
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request(stream=False)
+        response = await app.request(stream=False, canary="1")
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "winner"
         routing = (await app.metrics())["routing"]
@@ -702,7 +911,7 @@ async def test_complete_no_token_failure_is_not_a_cancelled_loser(
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        task = asyncio.create_task(app.request())
+        task = asyncio.create_task(app.request(canary="1"))
         await eventually(lambda: len(transport.calls) == 2)
         failed.release.set()
         await eventually(failed.finished.is_set)
@@ -734,11 +943,18 @@ async def test_all_fail_prefers_capacity_over_last_real_error(tmp_path, monkeypa
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "upstream_capacity"
         race = app.backend.routing_metrics()["playground_race"]
         assert race["all_failed_total"] == 1
+        metrics = race["models"][KIMI]
+        assert metrics["accepted_total"] == 1
+        assert metrics["completed_total"] == 1
+        assert metrics["errors_total"] == 1
+        assert metrics["error_counts"] == {"upstream_capacity": 1}
+        assert metrics["active_races"] == 0
+        assert metrics["active_lanes"] == 0
         assert sum(app.backend._inflight.values()) == 0
     finally:
         await app.close()
@@ -752,7 +968,7 @@ async def test_all_fail_returns_last_real_error_when_no_capacity(tmp_path, monke
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "last_error"
     finally:
@@ -768,7 +984,7 @@ async def test_non_streaming_cancels_loser_before_winner_finishes(tmp_path, monk
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request(stream=False)
+        response = await app.request(stream=False, canary="1")
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "winner"
         await eventually(loser.cancelled.is_set)
@@ -790,13 +1006,17 @@ async def test_complete_winner_survives_close_failure(tmp_path, monkeypatch, str
     try:
         await app.enable()
         with caplog.at_level("ERROR", logger="nim_openai.playground_race"):
-            response = await app.request(stream=stream)
+            response = await app.request(stream=stream, canary="1")
         assert response.status_code == 200
         if stream:
             assert response.content == content("winner") + USAGE + DONE
         else:
             assert response.json()["choices"][0]["message"]["content"] == "winner"
         assert "winner close failed" in caplog.text
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["cleanup_failures_total"] == 1
+        assert metrics["active_races"] == 0
+        assert metrics["active_lanes"] == 0
         assert sum(app.backend._inflight.values()) == 0
     finally:
         await app.close()
@@ -813,7 +1033,7 @@ async def test_streaming_winner_records_usage_split_across_transport_chunks(tmp_
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert response.content == content("winner") + USAGE + DONE
         routing = (await app.metrics())["routing"]
@@ -835,7 +1055,7 @@ async def test_streaming_winner_records_multiline_sse_usage_and_error(tmp_path, 
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert response.content == content("winner") + usage + failure + DONE
         metrics = await app.metrics()
@@ -859,7 +1079,7 @@ async def test_empty_completion_survives_sibling_failure(tmp_path, monkeypatch) 
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request()
+        response = await app.request(canary="1")
         assert response.status_code == 200
         assert response.content == b"".join(empty.events)
         assert sum(app.backend._inflight.values()) == 0
@@ -896,7 +1116,7 @@ async def test_empty_stream_never_wins_while_sibling_can_supply_token(tmp_path, 
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        task = asyncio.create_task(app.request())
+        task = asyncio.create_task(app.request(canary="1"))
         await eventually(lambda: empty.finished.is_set())
         assert not task.done()
         winner.release.set()
@@ -915,7 +1135,7 @@ async def test_all_empty_returns_first_completed_raw_stream(tmp_path, monkeypatc
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        task = asyncio.create_task(app.request())
+        task = asyncio.create_task(app.request(canary="1"))
         await eventually(lambda: len(transport.calls) == 2)
         second.release.set()
         await asyncio.sleep(0)
@@ -941,7 +1161,7 @@ async def test_hot_config_applies_only_to_new_requests(tmp_path, monkeypatch) ->
     app = await make_race_app(tmp_path, monkeypatch, transport, nodes=3)
     try:
         await app.enable(lanes=2)
-        old_task = asyncio.create_task(app.request(marker="old"))
+        old_task = asyncio.create_task(app.request(marker="old", canary="1"))
         await eventually(lambda: len(transport.calls) == 2)
         # Configuration is immutable for this in-flight two-lane request.
         await app.enable(lanes=3)
@@ -949,7 +1169,7 @@ async def test_hot_config_applies_only_to_new_requests(tmp_path, monkeypatch) ->
             transport.add(LanePlan(label, [content(label)]))
         new_winner = transport.add(LanePlan("new-winner", [content("new-winner"), DONE]))
         new_winner.release.set()
-        new_task = asyncio.create_task(app.request(marker="new"))
+        new_task = asyncio.create_task(app.request(marker="new", canary="1"))
         await eventually(lambda: len(transport.calls) == 5)
         old = await asyncio.wait_for(old_task, 1)
         new = await asyncio.wait_for(new_task, 1)
@@ -973,7 +1193,7 @@ async def test_winner_only_affinity_normal_routes_and_isolated_race_metrics(tmp_
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
         await app.enable()
-        response = await app.request(stream=False)
+        response = await app.request(stream=False, canary="1")
         assert response.status_code == 200
         routing = (await app.metrics())["routing"]
         assert routing["routes_total"] == 1

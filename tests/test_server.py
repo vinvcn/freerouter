@@ -455,7 +455,7 @@ class SuccessfulStreamingRouter(FakeBackend):
         super().__init__()
         self.chunks = chunks
 
-    async def proxy_chat(self, body, *, started=None, session=None):
+    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
         async def original_stream():
             for chunk in self.chunks:
                 yield chunk
@@ -624,7 +624,7 @@ async def test_metrics_counts_stream_when_received_not_when_headers_arrive() -> 
             self.slow_started = asyncio.Event()
             self.slow_release = asyncio.Event()
 
-        async def proxy_chat(self, body, *, started=None, session=None):
+        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
             async def stream():
                 self.slow_started.set()
                 await self.slow_release.wait()
@@ -754,7 +754,7 @@ async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
 class FakeRouterBackend(FakeBackend):
     is_router = True
 
-    async def proxy_chat(self, body, *, started=None, session=None):
+    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
         from starlette.responses import JSONResponse
 
         return JSONResponse(
@@ -863,7 +863,7 @@ async def test_cancelled_tracked_stream_is_not_a_completed_request() -> None:
     class StreamingRouter(FakeBackend):
         is_router = True
 
-        async def proxy_chat(self, body, *, started=None, session=None):
+        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
             async def original_stream():
                 yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
                 yield b"data: [DONE]\n\n"

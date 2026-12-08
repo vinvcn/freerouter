@@ -35,13 +35,22 @@ def _validate_admission(value: Any) -> str:
     return value
 
 
+def _validate_scope(value: Any) -> str:
+    if value not in {"canary", "all"}:
+        raise _error("scope must be canary or all")
+    return value
+
+
 class PlaygroundRaceSettings:
     """Mutable per-model race configuration with atomic persistence."""
 
     def __init__(self, path: str) -> None:
         self.path = Path(path).expanduser() if path else None
         self.models = {
-            model.public_id: {"enabled": False, "lanes": 2, "admission": "degraded"}
+            model.public_id: {
+                "enabled": False, "lanes": 2,
+                "admission": "degraded", "scope": "canary",
+            }
             for model in PLAYGROUND_MODELS
         }
         self._load()
@@ -61,7 +70,9 @@ class PlaygroundRaceSettings:
                     raise ValueError(f"unknown Playground model: {model}")
                 if (
                     not isinstance(entry, dict)
-                    or not {"enabled", "lanes"} <= set(entry) <= {"enabled", "lanes", "admission"}
+                    or not {"enabled", "lanes"} <= set(entry) <= {
+                        "enabled", "lanes", "admission", "scope",
+                    }
                 ):
                     raise ValueError(f"settings for {model} must contain enabled and lanes")
                 if not isinstance(entry["enabled"], bool):
@@ -71,8 +82,14 @@ class PlaygroundRaceSettings:
                     raise ValueError(f"lanes for {model} must be an integer from 2 through 5")
                 if entry.get("admission", "degraded") not in {"degraded", "strict"}:
                     raise ValueError(f"admission for {model} must be degraded or strict")
+                if entry.get("scope", "canary") not in {"canary", "all"}:
+                    raise ValueError(f"scope for {model} must be canary or all")
             for model, entry in raw_models.items():
-                self.models[model] = {**entry, "admission": entry.get("admission", "degraded")}
+                self.models[model] = {
+                    **entry,
+                    "admission": entry.get("admission", "degraded"),
+                    "scope": entry.get("scope", "canary"),
+                }
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
                 f"cannot load Playground race settings from {self.path}; "
@@ -86,11 +103,13 @@ class PlaygroundRaceSettings:
             "models": copy.deepcopy(self.models),
         }
 
-    def admission_for(self, model: str) -> tuple[int, str]:
+    def admission_for(self, model: str) -> tuple[int, str, str]:
         entry = self.models.get(model)
-        if entry is None or not entry["enabled"]:
-            return 1, entry["admission"] if entry is not None else "degraded"
-        return entry["lanes"], entry["admission"]
+        if entry is None:
+            return 1, "degraded", "canary"
+        if not entry["enabled"]:
+            return 1, entry["admission"], entry["scope"]
+        return entry["lanes"], entry["admission"], entry["scope"]
 
     def state_snapshot(self) -> dict[str, Any]:
         return {"models": copy.deepcopy(self.models)}
@@ -102,11 +121,11 @@ class PlaygroundRaceSettings:
         required = {"action", "model", "enabled", "lanes"}
         if (
             not isinstance(payload, dict)
-            or not required <= set(payload) <= required | {"admission"}
+            or not required <= set(payload) <= required | {"admission", "scope"}
         ):
             raise _error(
                 "settings payload must contain action, model, enabled and lanes; "
-                "admission is optional"
+                "admission and scope are optional"
             )
         if payload["action"] != "set_model":
             raise _error("action must be set_model")
@@ -115,8 +134,10 @@ class PlaygroundRaceSettings:
             raise _error("enabled must be a boolean")
         lanes = _validate_lanes(payload["lanes"])
         admission = _validate_admission(payload.get("admission", "degraded"))
+        scope = _validate_scope(payload.get("scope", "canary"))
         self.models[model] = {
-            "enabled": payload["enabled"], "lanes": lanes, "admission": admission,
+            "enabled": payload["enabled"], "lanes": lanes,
+            "admission": admission, "scope": scope,
         }
         self.save()
 

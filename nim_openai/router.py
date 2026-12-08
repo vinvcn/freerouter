@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
-from .errors import OpenAIError, UpstreamTimeout, upstream_timeout_error
+from .errors import InvalidRequest, OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
 from .maintenance import MaintenanceState
 from .models import model_by_public_id, model_for_instance, node_id
@@ -144,6 +145,16 @@ def _restore_stream_model(chunk: bytes, model: str) -> bytes:
     return b"".join(lines)
 
 
+def _race_error_category(status_code: int, code: str) -> str:
+    if code == "router_queue_timeout":
+        return "router_queue_timeout"
+    if code == "upstream_capacity" or status_code == 503:
+        return "upstream_capacity"
+    if status_code == 504 or code == "upstream_timeout":
+        return "upstream_timeout"
+    return "upstream_error"
+
+
 class RouterBackend:
     """Forward each request within its explicit model's instance group."""
 
@@ -182,6 +193,7 @@ class RouterBackend:
         self.playground_race_settings = PlaygroundRaceSettings(
             getattr(cfg, "playground_race_settings_file", "")
         )
+        self._assert_race_loopback()
         self._playground_race_settings_lock = asyncio.Lock()
         self._playground_race_metrics: dict[str, Any] = {
             "requests_total": 0,
@@ -242,16 +254,35 @@ class RouterBackend:
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
 
+    def _assert_race_loopback(self) -> None:
+        if not any(entry["enabled"] for entry in self.playground_race_settings.models.values()):
+            return
+        if not self._race_loopback_allowed():
+            raise RuntimeError(
+                "enabled Playground race settings require a loopback Router host"
+            )
+
+    def _race_loopback_allowed(self) -> bool:
+        try:
+            return ipaddress.ip_address(self.cfg.host).is_loopback
+        except ValueError:
+            return self.cfg.host == "localhost"
+
     def playground_race_settings_snapshot(self) -> dict[str, Any]:
         return self.playground_race_settings.snapshot()
 
     async def update_playground_race_settings(
         self, payload: dict[str, Any]
     ) -> dict[str, Any]:
+        if payload.get("enabled") and not self._race_loopback_allowed():
+            raise InvalidRequest(
+                "enabling Playground racing requires a loopback Router host"
+            )
         async with self._playground_race_settings_lock:
             before = self.playground_race_settings.state_snapshot()
             try:
                 self.playground_race_settings.update(payload)
+                self._assert_race_loopback()
             except BaseException:
                 self.playground_race_settings.restore(before)
                 raise
@@ -1667,6 +1698,7 @@ class RouterBackend:
         *,
         started: float | None = None,
         session: str | None = None,
+        race_canary: bool | None = False,
     ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
@@ -1679,22 +1711,32 @@ class RouterBackend:
             return await self.opencode_go.forward(
                 body, go_target, started=started, session=session,
             )
-        race_lanes, race_admission = (
+        race_lanes, race_admission, race_scope = (
             self.playground_race_settings.admission_for(model)
-            if "@" not in model else (1, "degraded")
+            if "@" not in model and race_canary is not None else (1, "degraded", "canary")
         )
-        if race_lanes > 1:
+        if race_lanes > 1 and (race_scope == "all" or race_canary):
             self._playground_race_metrics["requests_total"] += 1
-            self._race_model_metrics(model)["requests_total"] += 1
+            self._race_begin(model)
+            response: JSONResponse | StreamingResponse | None = None
             try:
                 selected = await self._select_race_lanes(
                     body, race_lanes, admission=race_admission,
                 )
-                return await race_playground(self, body, selected, started=started)
-            except BaseException:
-                # Selection failures have no reservations; the race engine
-                # releases every admitted lane on any start/arbitration error.
+                response = await race_playground(self, body, selected, started=started)
+                if isinstance(response, StreamingResponse):
+                    response.body_iterator = self._race_track_stream(
+                        model, response.body_iterator, response.status_code,
+                    )
+                else:
+                    self._race_finish_response(model, response)
+                return response
+            except BaseException as exc:
+                self._race_finish_exception(model, exc)
                 raise
+            finally:
+                if response is None or not isinstance(response, StreamingResponse):
+                    self._race_end(model)
         name = ""
         inst: dict[str, str] = {}
         payload: dict[str, Any] = {}
@@ -2022,8 +2064,75 @@ class RouterBackend:
         self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
         return chosen, self.instances[chosen]
 
+    async def _race_track_stream(self, model: str, stream: Any, status_code: int):
+        try:
+            async for chunk in stream:
+                yield chunk
+        except BaseException as exc:
+            self._race_finish_exception(model, exc)
+            raise
+        else:
+            self._race_finish_status(model, status_code)
+        finally:
+            self._race_end(model)
+
+    def _race_begin(self, model: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["accepted_total"] += 1
+        metrics["active_races"] += 1
+
+    def _race_end(self, model: str) -> None:
+        self._race_model_metrics(model)["active_races"] = max(
+            0, self._race_model_metrics(model)["active_races"] - 1,
+        )
+
+    def _race_finish_response(self, model: str, response: JSONResponse | StreamingResponse) -> None:
+        code = ""
+        if response.status_code >= 400:
+            try:
+                payload = json.loads(response.body)
+                error = payload.get("error") if isinstance(payload, dict) else None
+                if isinstance(error, dict):
+                    code = str(error.get("code") or "")
+            except (ValueError, TypeError):
+                pass
+        self._race_finish_status(model, response.status_code, code)
+
+    def _race_finish_status(self, model: str, status_code: int, code: str = "") -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["completed_total"] += 1
+        if status_code >= 400:
+            metrics["errors_total"] += 1
+            self._race_record_error(model, _race_error_category(status_code, code))
+            if code == "router_queue_timeout":
+                metrics["queue_timeouts_total"] += 1
+
+    def _race_finish_exception(self, model: str, exc: BaseException) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["completed_total"] += 1
+        metrics["errors_total"] += 1
+        if isinstance(exc, asyncio.CancelledError):
+            category = "client_cancelled"
+        elif isinstance(exc, OpenAIError):
+            category = "router_queue_timeout" if exc.code == "router_queue_timeout" else "upstream_error"
+        else:
+            category = "internal_error"
+        self._race_record_error(model, category)
+        if category == "router_queue_timeout":
+            metrics["queue_timeouts_total"] += 1
+
+    def _race_record_error(self, model: str, category: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["error_counts"][category] = metrics["error_counts"].get(category, 0) + 1
+
+    def _race_record_cleanup_failure(self, model: str) -> None:
+        self._race_model_metrics(model)["cleanup_failures_total"] += 1
+
     def _race_model_metrics(self, model: str) -> dict[str, Any]:
         return self._playground_race_models.setdefault(model, {
+            "active_races": 0, "active_lanes": 0, "cleanup_failures_total": 0,
+            "accepted_total": 0, "completed_total": 0, "errors_total": 0,
+            "queue_timeouts_total": 0, "error_counts": {},
             "requests_total": 0, "attempts_total": 0,
             "winner_selected_total": 0, "losers_cancelled_total": 0,
             "all_failed_total": 0, "client_cancelled_total": 0,
@@ -2041,7 +2150,12 @@ class RouterBackend:
         self._playground_race_metrics["attempts_total"] += 1
         metrics = self._race_model_metrics(model)
         metrics["attempts_total"] += 1
+        metrics["active_lanes"] += 1
         self._race_node_metrics(model, name)["attempts_total"] += 1
+
+    def _race_lane_closed(self, model: str) -> None:
+        metrics = self._race_model_metrics(model)
+        metrics["active_lanes"] = max(0, metrics["active_lanes"] - 1)
 
     def _race_record_cancelled(self, model: str, lane: Lane) -> None:
         if lane.cancelled_recorded or lane.attempts == 0:
