@@ -220,6 +220,22 @@ def _scan_events(path: Path) -> dict[str, Any]:
     return summary
 
 
+def _main_matrix(config: Mapping[str, Any]) -> bool:
+    return config.get("schema_version") == 2 and _integer(config.get("main_requests_per_lane")) is not None
+
+
+def _expected_main_cells(config: Mapping[str, Any]) -> set[str]:
+    total = _integer(config.get("main_requests_per_lane"))
+    lanes = config.get("lanes")
+    if total is None or total <= 0 or not isinstance(lanes, list):
+        return set()
+    return {
+        f"main-c3-n{lane}-start{start:04d}"
+        for lane in lanes
+        for start in range(1, total + 1, 3)
+    }
+
+
 def _progress_section(
     config: Mapping[str, Any],
     checkpoint: Mapping[str, Any],
@@ -235,11 +251,17 @@ def _progress_section(
         export.get("checkpoint_updated_at") == checkpoint.get("updated_at")
         and export.get("committed_attempts") == attempts
     )
-    expected_benefit, expected_stability = _expected_cells(config)
+    main = _main_matrix(config)
+    expected_main = _expected_main_cells(config) if main else set()
+    expected_benefit, expected_stability = (set(), set()) if main else _expected_cells(config)
+    main_done = len(committed & expected_main)
     benefit_done = len(committed & expected_benefit)
     stability_done = len(committed & expected_stability)
-    expected_total = len(expected_benefit) + len(expected_stability)
-    complete = bool(expected_total) and expected_benefit | expected_stability <= committed
+    expected_total = len(expected_main) + len(expected_benefit) + len(expected_stability)
+    expected_cells = expected_main | expected_benefit | expected_stability
+    events = _scan_events(root / "events.jsonl")
+    finished = events.get("last_event") == "benchmark_finished"
+    complete = bool(expected_total) and expected_cells <= committed and (finished if main else True)
     errors = [_get(analysis, "overall", name, "error_count") for name in EXPERIMENT_NAMES]
     has_errors = any((_number(value) or 0) > 0 for value in errors)
 
@@ -263,7 +285,10 @@ def _progress_section(
         )
 
     lines = ["## 1. 判定与进度", "", verdict, ""]
-    progress_rows = [
+    progress_rows = []
+    if main:
+        progress_rows.append(["主矩阵（disabled + N2/3/4/5）", f"{main_done} / {len(expected_main)}"])
+    progress_rows.extend([
         [
             "配对收益",
             f"{benefit_done} / {len(expected_benefit)}" if expected_benefit else MISSING,
@@ -274,7 +299,7 @@ def _progress_section(
         ],
         ["检查点更新时间", _text(checkpoint.get("updated_at"))],
         ["checkpoint 唯一已提交单元", _exact_integer(len(committed))],
-    ]
+    ])
     if export:
         progress_rows.extend([
             ["分析导出：请求记录", _exact_integer(export.get("request_records"))],
@@ -324,6 +349,12 @@ def _environment_section(
         ["健康检查 proxy", _text(health.get("proxy"))],
         ["max_tokens", _exact_integer(config.get("max_tokens"))],
         ["单请求超时（秒）", _fixed(config.get("request_timeout_s"), 1)],
+        ["scope / admission / canary", " / ".join([
+            _text(config.get("scope")), _text(config.get("admission")), _text(config.get("canary")),
+        ])],
+        ["主矩阵并发 / 每 lane 请求", " / ".join([
+            _exact_integer(config.get("main_concurrency")), _exact_integer(config.get("main_requests_per_lane")),
+        ])],
         ["配对并发", _exact_integer(config.get("benefit_concurrency"))],
         ["配对 block 数", _exact_integer(config.get("benefit_blocks"))],
         ["稳定性每单元重复数", _exact_integer(config.get("stability_reps"))],
@@ -389,8 +420,8 @@ def _benefit_section(analysis: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _stability_section(analysis: Mapping[str, Any]) -> list[str]:
-    groups = _get(analysis, "groups", "stability")
+def _stability_section(analysis: Mapping[str, Any], *, main: bool = False) -> list[str]:
+    groups = _get(analysis, "groups", "benefit" if main else "stability")
     rows = []
     for group in groups if isinstance(groups, list) else []:
         requests = group.get("request_count")
@@ -402,7 +433,7 @@ def _stability_section(analysis: Mapping[str, Any]) -> list[str]:
                 attempts = total_attempts / count
         rows.append([
             _exact_integer(group.get("concurrency")),
-            _exact_integer(group.get("lanes")),
+            "disabled" if main and group.get("lanes") == 1 else _exact_integer(group.get("lanes")),
             f"{_exact_integer(successes)} / {_exact_integer(requests)}",
             _percent(successes, requests),
             _fixed(_get(group, "ttft_ms", "p50"), 1),
@@ -413,8 +444,9 @@ def _stability_section(analysis: Mapping[str, Any]) -> list[str]:
             _fixed(_get(group, "throughput", "successes_per_s"), 4),
         ])
     lines = [
-        "## 4. 稳定性分布",
+        "## 4. 主矩阵分布（disabled + N2/3/4/5）" if main else "## 4. 稳定性分布",
         "",
+        "主矩阵原始实验名保持 `benefit`；本表直接读取 `groups.benefit`，不改写原始实验分类。" if main else "",
         "TTFT 与 total 单位均为 ms，仅纳入协议成功流；失败保留在成功率和错误分类中。"
         "吞吐为成功请求数 / 分析所得活动墙钟秒数。"
         "尝试/请求来自成本计数器，不是额外推算的 lane 数。",
@@ -423,13 +455,18 @@ def _stability_section(analysis: Mapping[str, Any]) -> list[str]:
     if rows:
         lines.append(_table(
             [
-                "并发", "lanes", "成功/请求", "成功率", "TTFT p50", "TTFT p95",
-                "total p50", "total p95", "尝试/请求", "成功吞吐/s",
+                "并发", "配置" if main else "lanes", "成功/请求", "成功率", "TTFT p50", "TTFT p95",
+                "TTFT p99", "total p50", "total p95", "total p99", "尝试/请求", "成功吞吐/s",
             ],
-            rows,
+            [row[:6] + [
+                _fixed(_get(group, "ttft_ms", "p99"), 1),
+                *row[6:8],
+                _fixed(_get(group, "total_ms", "p99"), 1),
+                *row[8:],
+            ] for row, group in zip(rows, groups, strict=True)],
         ))
     else:
-        lines.append("稳定性分组：—（当前尚无已提交并分析的分组）。")
+        lines.append("主矩阵分组：—（当前尚无已提交并分析的分组）。" if main else "稳定性分组：—（当前尚无已提交并分析的分组）。")
     lines.append("")
     return lines
 
@@ -471,7 +508,7 @@ def _cost_section(analysis: Mapping[str, Any]) -> list[str]:
 
 
 def _capacity_section(
-    analysis: Mapping[str, Any], root: Path, checkpoint: Mapping[str, Any]
+    analysis: Mapping[str, Any], root: Path, checkpoint: Mapping[str, Any], *, main: bool = False,
 ) -> list[str]:
     overall = _mapping(analysis.get("overall"))
     lines = ["## 6. 容量、饱和与失败分类", ""]
@@ -504,8 +541,17 @@ def _capacity_section(
         "",
     ])
     lines.append(_table(["实验", "状态", "请求数"], status_rows) if status_rows else "状态记录：—")
-    lines.extend(["", "### 稳定性错误分类（分析器）", ""])
+    lines.extend(["", "### 主矩阵错误分类（原始 error_body.code）" if main else "### 稳定性错误分类（分析器）", ""])
     taxonomy = analysis.get("stability_error_taxonomy")
+    if main:
+        taxonomy = Counter()
+        committed = {str(cell) for cell in checkpoint.get("completed_cells") or []}
+        attempts = {
+            str(cell): str(attempt) for cell, attempt in _mapping(checkpoint.get("committed_attempts")).items()
+        }
+        _, failures = _scan_requests(root / "requests.jsonl", committed, attempts)
+        for (_, _, code), count in failures.items():
+            taxonomy[code] += count
     if not isinstance(taxonomy, Mapping):
         taxonomy = _get(overall, "stability", "error_taxonomy")
     taxonomy_rows = [
@@ -647,12 +693,24 @@ def _reproduction_section(
         "--production-url", str(environment.get("production_metrics_url") or ""),
         "--max-tokens", _exact_integer(config.get("max_tokens")),
         "--request-timeout", _fixed(config.get("request_timeout_s"), 1),
-        "--benefit-concurrency", _exact_integer(config.get("benefit_concurrency")),
-        "--benefit-blocks", _exact_integer(config.get("benefit_blocks")),
-        "--stability-reps", _exact_integer(config.get("stability_reps")),
+    ]
+    if _main_matrix(config):
+        run_command.extend([
+            "--scope", str(config.get("scope") or "canary"),
+            "--main-requests", _exact_integer(config.get("main_requests_per_lane")),
+        ])
+        if not config.get("canary", True):
+            run_command.append("--no-canary")
+    else:
+        run_command.extend([
+            "--benefit-concurrency", _exact_integer(config.get("benefit_concurrency")),
+            "--benefit-blocks", _exact_integer(config.get("benefit_blocks")),
+            "--stability-reps", _exact_integer(config.get("stability_reps")),
+        ])
+    run_command.extend([
         "--external-limit", _exact_integer(config.get("external_limit")),
         "--queue-limit", _exact_integer(config.get("queue_limit")),
-    ]
+    ])
     analysis_command = [
         "python3", "-m", "scripts.race_benchmark_report", str(root),
         "--bootstrap-samples", _exact_integer(analysis.get("bootstrap_samples")),
@@ -682,14 +740,15 @@ def render_report(
     environment: Mapping[str, Any],
 ) -> tuple[str, bool]:
     progress, complete = _progress_section(config, checkpoint, analysis, root)
+    main = _main_matrix(config)
     sections = [
         ["# Playground Race Benchmark 证据报告", ""],
         progress,
         _environment_section(config, environment),
         _benefit_section(analysis),
-        _stability_section(analysis),
+        _stability_section(analysis, main=main),
         _cost_section(analysis),
-        _capacity_section(analysis, root, checkpoint),
+        _capacity_section(analysis, root, checkpoint, main=main),
         _token_section(analysis),
         _risk_section(analysis, complete),
         _reproduction_section(root, config, environment, analysis),

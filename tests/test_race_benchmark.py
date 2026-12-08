@@ -11,7 +11,7 @@ import pytest
 
 from scripts.race_benchmark import MODEL, Benchmark, JsonlStore, export_committed, stream_request
 from scripts.race_benchmark_analysis import analyze
-from scripts.race_benchmark_render import _progress_section, _scan_requests
+from scripts.race_benchmark_render import _progress_section, _scan_requests, render_report
 
 
 CELL = {
@@ -348,6 +348,102 @@ def test_report_filters_attempts_and_stale_analysis(tmp_path: Path) -> None:
     lines, complete = _progress_section({}, checkpoint, analysis, tmp_path)
     assert not complete
     assert any("STALE_ANALYSIS" in line for line in lines)
+
+
+def main_matrix_fixture(tmp_path: Path, *, finished: bool) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    config = {
+        "schema_version": 2, "model": MODEL, "max_tokens": 300, "request_timeout_s": 600.0,
+        "scope": "canary", "admission": "degraded", "canary": True,
+        "main_concurrency": 3, "main_requests_per_lane": 4, "lanes": [1, 2, 3, 4, 5],
+        "external_limit": 10, "queue_limit": 0,
+    }
+    committed = []
+    attempts = {}
+    records = []
+    costs = []
+    for lane in (1, 2, 3, 4, 5):
+        for start, size in ((1, 3), (4, 1)):
+            cell_id = f"main-c3-n{lane}-start{start:04d}"
+            committed.append(cell_id)
+            attempts[cell_id] = "a1"
+            for sequence in range(size):
+                records.append({
+                    "record_type": "request", "experiment": "benefit", "cell_id": cell_id,
+                    "attempt_id": "a1", "concurrency": 3, "lanes": lane, "block": 1,
+                    "rep": start, "sequence": sequence, "status": 200 if lane > 1 else 503,
+                    "done": lane > 1, "ttft_ms": float(lane * 10 + sequence) if lane > 1 else None,
+                    "total_ms": float(lane * 100 + sequence), "error": None, "sse_errors": [],
+                    "error_body": "" if lane > 1 else '{"error":{"code":"upstream_capacity"}}',
+                    "started_monotonic": float(start + sequence),
+                    "ended_monotonic": float(start + sequence + 1),
+                })
+            costs.append({
+                "record_type": "cost", "experiment": "benefit", "cell_id": cell_id,
+                "attempt_id": "a1", "concurrency": 3, "lanes": lane, "block": 1,
+                "rep": start, "request_count": size, "cost_delta": {
+                    "attempts_total": size * lane if lane > 1 else 0,
+                    "winner_selected_total": size if lane > 1 else 0,
+                    "losers_cancelled_total": size * (lane - 1) if lane > 1 else 0,
+                },
+            })
+    JsonlStore._append(tmp_path / "requests.jsonl", records)
+    JsonlStore._append(tmp_path / "costs.jsonl", costs)
+    JsonlStore._append(tmp_path / "events.jsonl", [{"event": "benchmark_finished" if finished else "cell_finished"}])
+    checkpoint = {
+        "completed_cells": committed, "committed_attempts": attempts, "updated_at": "now",
+    }
+    analysis = analyze(records + costs, [], bootstrap_samples=0)
+    analysis["export"] = {
+        "checkpoint_updated_at": "now", "committed_attempts": attempts,
+        "request_records": len(records), "cost_records": len(costs), "snapshots": 0,
+    }
+    environment = {"base_url": "http://127.0.0.1:18011", "production_metrics_url": "http://127.0.0.1:8011"}
+    return config, checkpoint, analysis, environment
+
+
+def test_schema2_main_report_complete_distribution_taxonomy_and_reproduction(tmp_path: Path) -> None:
+    config, checkpoint, analysis, environment = main_matrix_fixture(tmp_path, finished=True)
+    report, complete = render_report(tmp_path, config, checkpoint, analysis, environment)
+    assert complete is True
+    assert "COMPLETE_WITH_ERRORS" in report
+    assert "主矩阵（disabled + N2/3/4/5） | 10 / 10" in report
+    assert "主矩阵分布（disabled + N2/3/4/5）" in report
+    assert "groups.benefit" in report
+    assert "| 3 | disabled | 0 / 4 | 0.0% |" in report
+    assert "| 3 | 2 | 4 / 4 | 100.0% | 20.5 | 21.9 | 22.0 | 200.5 | 201.8 | 202.0 | 2.000 |" in report
+    assert "| 3 | 5 | 4 / 4 | 100.0% | 50.5 | 51.9 | 52.0 | 500.5 | 501.9 | 502.0 | 5.000 |" in report
+    assert "upstream_capacity" in report
+    assert "scope / admission / canary | canary / degraded / True" in report
+    assert "--scope canary --main-requests 4" in report
+    assert "--benefit-concurrency" not in report
+
+
+def test_schema2_main_report_is_running_without_finished_event(tmp_path: Path) -> None:
+    config, checkpoint, analysis, environment = main_matrix_fixture(tmp_path, finished=False)
+    report, complete = render_report(tmp_path, config, checkpoint, analysis, environment)
+    assert complete is False
+    assert "RUNNING" in report
+
+
+def test_legacy_schema_report_behavior_remains_supported(tmp_path: Path) -> None:
+    config = {
+        "benefit_concurrency": 3, "benefit_blocks": 1, "stability_reps": 1,
+        "concurrencies": [3], "lanes": [1, 2, 3, 4, 5], "max_tokens": 300,
+        "request_timeout_s": 600, "external_limit": 10, "queue_limit": 0,
+    }
+    benefit = {f"benefit-c3-b01-p{phase}-n{lane}" for phase, lane in enumerate((1, 2, 3, 4, 5, 1))}
+    stability = {f"stability-c3-n{lane}-r01" for lane in (1, 2, 3, 4, 5)}
+    committed = sorted(benefit | stability)
+    attempts = {cell: "legacy" for cell in committed}
+    checkpoint = {"completed_cells": committed, "committed_attempts": attempts, "updated_at": "now"}
+    analysis = {
+        "export": {"checkpoint_updated_at": "now", "committed_attempts": attempts},
+        "overall": {"benefit": {"error_count": 0}, "stability": {"error_count": 0}},
+    }
+    report, complete = render_report(tmp_path, config, checkpoint, analysis, {})
+    assert complete is True
+    assert "**COMPLETE**" in report
+    assert "--benefit-concurrency 3 --benefit-blocks 1 --stability-reps 1" in report
 
 
 class FakeReader:
