@@ -2447,6 +2447,11 @@ def test_nebula_status_classifies_controller_and_unknown_chunk(dash) -> None:
     }) == {"status": "ok", "reason": "Nebula 回调为 0",
            "chunk": "chunks/1-6pvhbnk6lq-.js"}
     assert dash.classify_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 4, "chunkSource": "chunks/42fbteaand2v2.js",
+    }) == {"status": "ok", "reason": "Nebula 回调为 0",
+           "chunk": "chunks/42fbteaand2v2.js"}
+    assert dash.classify_nebula({
         "installed": False, "chunkEvidence": "chunks/unknown.js",
     })["status"] == "unknown_chunk"
     assert dash.classify_nebula({"installed": False})["status"] == "missing"
@@ -2649,7 +2654,14 @@ def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
 
 def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, monkeypatch) -> None:
     dash._nebula_cdp_ports["kimi-k3.1-pro-hk05"] = 9341
-    evidence = iter(["chunks/1-6pvhbnk6lq-.js", "chunks/future-unknown.js", None])
+    evidence = iter([
+        "chunks/1-6pvhbnk6lq-.js", "chunks/42fbteaand2v2.js",
+        "chunks/future-unknown.js", None,
+    ])
+    sources = iter([
+        "chunks/1-6pvhbnk6lq-.js", "chunks/42fbteaand2v2.js",
+        "chunks/future-unknown.js", "chunks/42fbteaand2v2.js",
+    ])
 
     class FakePageCDP:
         def __init__(self, url, *, deadline=None):
@@ -2658,7 +2670,7 @@ def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, mo
             assert expression == dash.NEBULA_RAF_STATE_JS
             return {"value": {"installed": True, "paused": True,
                               "nebulaCallbacks": 0, "nebulaRequests": 2,
-                              "chunkSource": "chunks/1-6pvhbnk6lq-.js"}}
+                              "chunkSource": next(sources)}}
         def chunk_evidence(self):
             chunk = next(evidence)
             if chunk and not any(chunk == known for known in dash.NEBULA_KNOWN_CHUNKS):
@@ -2675,6 +2687,11 @@ def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, mo
     cfg = {"name": "kimi-k3.1-pro-hk05", "port": "8008"}
     result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
     assert result["chunkSource"] == "chunks/1-6pvhbnk6lq-.js"
+    assert "chunkEvidence" not in result
+    assert dash.classify_nebula(result)["status"] == "ok"
+
+    result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
+    assert result["chunkSource"] == "chunks/42fbteaand2v2.js"
     assert "chunkEvidence" not in result
     assert dash.classify_nebula(result)["status"] == "ok"
 
