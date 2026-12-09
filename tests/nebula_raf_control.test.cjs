@@ -46,6 +46,11 @@ function requestCurrent(callback) {
   try { return context.requestAnimationFrame(callback); }
   finally { context.requestSource = ''; }
 }
+function requestHk05(callback) {
+  context.requestSource = 'at https://build.nvidia.com/_next/static/chunks/1-6pvhbnk6lq-.js:1:8000';
+  try { return context.requestAnimationFrame(callback); }
+  finally { context.requestSource = ''; }
+}
 function requestOther(callback) {
   context.requestSource = 'at https://example.invalid/other.js:1:1';
   try { return context.requestAnimationFrame(callback); }
@@ -131,6 +136,16 @@ assert.equal(state().legacyNebulaRequests, 1);
 requestOther(() => {});
 for (const id of [...native.keys()]) step(id);
 assert(state().otherCallbacks > beforeCurrentPause);
+context.__nebulaRafControl.resume();
+
+// The observed hk05 site update is compatible: pause its callbacks just like
+// the other known builds, while retaining the new source in health evidence.
+let hk05Frames = 0;
+requestHk05(() => { hk05Frames++; });
+context.__nebulaRafControl.pause();
+for (const id of [...native.keys()]) step(id);
+assert.equal(hk05Frames, 0);
+assert.equal(state().chunkSource, 'chunks/1-6pvhbnk6lq-.js');
 context.__nebulaRafControl.resume();
 
 // Unknown chunks fail open and are never retained by the targeted pause.

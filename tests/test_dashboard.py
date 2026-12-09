@@ -2442,6 +2442,11 @@ def test_nebula_status_classifies_controller_and_unknown_chunk(dash) -> None:
         "nebulaRequests": 4, "chunkSource": "chunks/2byb0u2k1gvgd.js",
     })["status"] == "ok"
     assert dash.classify_nebula({
+        "installed": True, "paused": True, "nebulaCallbacks": 0,
+        "nebulaRequests": 4, "chunkSource": "chunks/1-6pvhbnk6lq-.js",
+    }) == {"status": "ok", "reason": "Nebula 回调为 0",
+           "chunk": "chunks/1-6pvhbnk6lq-.js"}
+    assert dash.classify_nebula({
         "installed": False, "chunkEvidence": "chunks/unknown.js",
     })["status"] == "unknown_chunk"
     assert dash.classify_nebula({"installed": False})["status"] == "missing"
@@ -2640,6 +2645,46 @@ def test_nebula_opt_out_and_stepfun_have_independent_status(dash) -> None:
     leaf = stats["providers"][0]["models"][0]["leaves"][0]
     assert leaf["nebula"]["status"] == "missing"
     assert dash.nebula_state[("alpha", step)]["status"] == "ok"
+
+
+def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, monkeypatch) -> None:
+    dash._nebula_cdp_ports["kimi-k3.1-pro-hk05"] = 9341
+    evidence = iter(["chunks/1-6pvhbnk6lq-.js", "chunks/future-unknown.js", None])
+
+    class FakePageCDP:
+        def __init__(self, url, *, deadline=None):
+            assert deadline is not None
+        def evaluate(self, expression):
+            assert expression == dash.NEBULA_RAF_STATE_JS
+            return {"value": {"installed": True, "paused": True,
+                              "nebulaCallbacks": 0, "nebulaRequests": 2,
+                              "chunkSource": "chunks/1-6pvhbnk6lq-.js"}}
+        def chunk_evidence(self):
+            chunk = next(evidence)
+            if chunk and not any(chunk == known for known in dash.NEBULA_KNOWN_CHUNKS):
+                return chunk
+            return None
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dash, "NebulaPageCDP", FakePageCDP)
+    monkeypatch.setattr(dash, "_fetch_json", lambda url, timeout=2.0: [
+        {"type": "page", "url": dash.model_by_public_id(dash.DEFAULT_MODEL).page_url_substr,
+         "webSocketDebuggerUrl": "ws://127.0.0.1:9341/devtools/page/hk05"},
+    ])
+    cfg = {"name": "kimi-k3.1-pro-hk05", "port": "8008"}
+    result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
+    assert result["chunkSource"] == "chunks/1-6pvhbnk6lq-.js"
+    assert "chunkEvidence" not in result
+    assert dash.classify_nebula(result)["status"] == "ok"
+
+    result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
+    assert result["chunkEvidence"] == "chunks/future-unknown.js"
+    assert dash.classify_nebula(result)["status"] == "unknown_chunk"
+
+    result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
+    assert "chunkEvidence" not in result
+    assert dash.classify_nebula(result)["status"] == "ok"
 
 
 def test_nebula_read_uses_shared_chrome_page_endpoint(dash, monkeypatch) -> None:
