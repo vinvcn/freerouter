@@ -51,6 +51,11 @@ function requestHk05(callback) {
   try { return context.requestAnimationFrame(callback); }
   finally { context.requestSource = ''; }
 }
+function requestHk05Current(callback) {
+  context.requestSource = 'at https://build.nvidia.com/_next/static/chunks/42fbteaand2v2.js:1:6046';
+  try { return context.requestAnimationFrame(callback); }
+  finally { context.requestSource = ''; }
+}
 function requestOther(callback) {
   context.requestSource = 'at https://example.invalid/other.js:1:1';
   try { return context.requestAnimationFrame(callback); }
@@ -146,6 +151,16 @@ context.__nebulaRafControl.pause();
 for (const id of [...native.keys()]) step(id);
 assert.equal(hk05Frames, 0);
 assert.equal(state().chunkSource, 'chunks/1-6pvhbnk6lq-.js');
+context.__nebulaRafControl.resume();
+
+// The reloaded hk05 page has the same rAF ownership as the known compact
+// build, verified from its mounted script source. Preserve legacy support too.
+let hk05CurrentFrames = 0;
+requestHk05Current(() => { hk05CurrentFrames++; });
+context.__nebulaRafControl.pause();
+for (const id of [...native.keys()]) step(id);
+assert.equal(hk05CurrentFrames, 0);
+assert.equal(state().chunkSource, 'chunks/42fbteaand2v2.js');
 context.__nebulaRafControl.resume();
 
 // Unknown chunks fail open and are never retained by the targeted pause.
