@@ -72,6 +72,7 @@ NEBULA_VERIFIED_MAX_AGE_S = float(os.environ.get(
 NEBULA_KNOWN_CHUNKS = (
     "chunks/2byb0u2k1gvgd.js",
     "chunks/0zm327vdmyxvy.js",
+    "chunks/1-6pvhbnk6lq-.js",
     "chunks/2pu-5ges11duc.js",
 )
 

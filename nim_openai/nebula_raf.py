@@ -21,6 +21,7 @@ NEBULA_RAF_INSTALL_JS = r"""(() => {
   const chunkSources = [
     'chunks/2byb0u2k1gvgd.js',
     'chunks/0zm327vdmyxvy.js',
+    'chunks/1-6pvhbnk6lq-.js',
     'chunks/2pu-5ges11duc.js',
   ];
   let chunkSource = null;
