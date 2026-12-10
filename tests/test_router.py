@@ -2417,27 +2417,35 @@ async def test_released_reservations_never_lower_observed_wrapper_use(
         }),
     }
     router = healthy_router(tmp_path, monkeypatch, responses)
-    router._inflight["kimi-k3.1-pro-ph01"] = 5
-    router._health_cache = {name: (True, 0.0) for name in router.instances}
+    node = "kimi-k3.1-pro-ph01"
+    router._instance_states = {
+        name: {"queue": {"max_concurrency": 5, "in_use": 0, "queued": 0}}
+        for name in router.instances
+    }
+    for index in range(5):
+        assert router._choose_free(
+            [node], (KIMI, f"released-{index}"), time.monotonic(),
+        ) == node
+    router._health_cache = {}
     await router._healthy_instances(sorted(router.instances))
-    assert router._wrapper_baseline["kimi-k3.1-pro-ph01"] == 5
-    assert router._load("kimi-k3.1-pro-ph01") == 5
+    assert router._sample_mark[node] == 5
+    assert router._load(node) == 5
     for _ in range(5):
         router._release("kimi-k3.1-pro-ph01")
-    assert router._inflight["kimi-k3.1-pro-ph01"] == 0
+    assert router._inflight[node] == 0
     # No fresh sample has arrived: the wrapper may still hold those slots, so
     # a local release must not lower the observed occupancy.
-    assert router._load("kimi-k3.1-pro-ph01") == 5
-    assert not router._slot_free("kimi-k3.1-pro-ph01")
+    assert router._load(node) == 5
+    assert not router._slot_free(node)
     # A fresh sample that reports empty clears it.
     responses[ph01] = FakeHTTPResponse(200, {
         "ok": True,
         "queue": {"max_concurrency": 5, "in_use": 0, "queued": 0},
     })
-    router._health_cache = {name: (True, 0.0) for name in router.instances}
+    router._health_cache = {}
     await router._healthy_instances(sorted(router.instances))
-    assert router._load("kimi-k3.1-pro-ph01") == 0
-    assert router._slot_free("kimi-k3.1-pro-ph01")
+    assert router._load(node) == 0
+    assert router._slot_free(node)
 
 
 @pytest.mark.asyncio
@@ -2472,15 +2480,18 @@ async def test_slow_sibling_probe_does_not_hide_new_reservations(
     task = asyncio.create_task(
         router._healthy_instances(sorted(router.instances))
     )
-    await entered.wait()  # probe dispatched, per-node baselines snapshotted
-    # A reservation lands while the sibling probe is still in flight. The
-    # wrapper answered 4 before it, so the new lane makes five.
-    router._inflight["kimi-k3.1-pro-ph01"] = 1
+    await entered.wait()  # probe dispatched, per-node marks snapshotted
+    # A real reservation lands while the sibling probe is still in flight.
+    # The wrapper answered 4 before it, so the new lane makes five.
+    node = "kimi-k3.1-pro-ph01"
+    assert router._choose_free(
+        [node], (KIMI, "sibling"), time.monotonic(),
+    ) == node
     release.set()
     await task
-    assert router._wrapper_baseline["kimi-k3.1-pro-ph01"] == 0
-    assert router._load("kimi-k3.1-pro-ph01") == 5
-    assert not router._slot_free("kimi-k3.1-pro-ph01")
+    assert router._sample_mark[node] == 0
+    assert router._load(node) == 5
+    assert not router._slot_free(node)
 
 
 @pytest.mark.asyncio
@@ -2531,7 +2542,15 @@ async def test_stale_health_gather_cannot_overwrite_a_newer_sample(
     while client.ph01_calls < 1:
         assert time.monotonic() < deadline
         await asyncio.sleep(0)
-    router._inflight["kimi-k3.1-pro-ph01"] = 5
+    node = "kimi-k3.1-pro-ph01"
+    router._instance_states[node] = {
+        "queue": {"max_concurrency": 5, "in_use": 0, "queued": 0}
+    }
+    for index in range(5):
+        assert router._choose_free(
+            [node], (KIMI, f"stale-{index}"), time.monotonic(),
+        ) == node
+    assert router._reserve_seq[node] == 5
     second = asyncio.create_task(
         router._healthy_instances(sorted(router.instances))
     )
@@ -2545,10 +2564,128 @@ async def test_stale_health_gather_cannot_overwrite_a_newer_sample(
     # The late, older answer must not replace the newer sample or its
     # baseline: after the reservations drain, the last wrapper report stands.
     for _ in range(5):
-        router._release("kimi-k3.1-pro-ph01")
-    assert router._instance_states["kimi-k3.1-pro-ph01"]["queue"]["in_use"] == 5
-    assert router._load("kimi-k3.1-pro-ph01") == 5
-    assert not router._slot_free("kimi-k3.1-pro-ph01")
+        router._release(node)
+    assert router._sample_mark[node] == 5
+    assert router._instance_states[node]["queue"]["in_use"] == 5
+    assert router._load(node) == 5
+    assert not router._slot_free(node)
+
+
+@pytest.mark.asyncio
+async def test_released_lanes_keep_counting_until_a_fresh_sample(
+    tmp_path, monkeypatch,
+) -> None:
+    """Regression for the 21:16 incident: 2 in use, 2 released, 1 new lane."""
+    ph01 = "http://127.0.0.1:8000/health"
+    responses = {
+        ph01: FakeHTTPResponse(200, {
+            "ok": True,
+            "queue": {"max_concurrency": 5, "in_use": 2, "queued": 0},
+        }),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
+            "ok": True,
+            "queue": {"max_concurrency": 5, "in_use": 0, "queued": 0},
+        }),
+    }
+    router = healthy_router(tmp_path, monkeypatch, responses)
+    node = "kimi-k3.1-pro-ph01"
+    # Two lanes accepted before the sample (the wrapper runs them).
+    for index in range(2):
+        assert router._choose_free(
+            [node], (KIMI, f"pre-{index}"), time.monotonic(),
+        ) == node
+    await router._healthy_instances(sorted(router.instances))
+    assert router._sample_mark[node] == 2
+    assert router._load(node) == 2
+    # Their races win: the router releases both, the wrapper still holds them.
+    router._release(node)
+    router._release(node)
+    assert router._reserve_seq[node] == 2
+    assert router._load(node) == 2
+    # One post-sample lane stays live (the 13.556 race in the incident).
+    assert router._choose_free(
+        [node], (KIMI, "post"), time.monotonic(),
+    ) == node
+    assert router._load(node) == 3
+    # A 5-slot wrapper already holds 2 released + 1 live: only two more fit.
+    admitted = 0
+    while router._choose_free(
+        [node], (KIMI, f"new-{admitted}"), time.monotonic(),
+    ) is not None:
+        admitted += 1
+    assert admitted == 2
+    assert 2 + 1 + admitted == 5
+    assert router._load(node) == 5
+    assert not router._slot_free(node)
+    # A fresh sample that covers the drained wrapper clears the debt.
+    responses[ph01] = FakeHTTPResponse(200, {
+        "ok": True,
+        "queue": {"max_concurrency": 5, "in_use": 3, "queued": 0},
+    })
+    router._health_cache = {}
+    await router._healthy_instances(sorted(router.instances))
+    assert router._load(node) == 3
+    assert router._slot_free(node)
+
+
+@pytest.mark.asyncio
+async def test_probe_reservation_advances_the_reservation_sequence(
+    tmp_path, monkeypatch,
+) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    body = {"model": KIMI, "messages": [{"role": "user", "content": "probe"}]}
+    chosen, _ = await router._select(body, monitor_probe=True)
+    assert chosen == "kimi-k3.1-pro-ph01"
+    assert router._reserve_seq[chosen] == 1
+    assert router._probe_inflight[chosen] == 1
+    router._release_probe(chosen)
+    assert router._reserve_seq[chosen] == 1
+
+
+@pytest.mark.asyncio
+async def test_pinned_request_advances_the_reservation_sequence(
+    tmp_path, monkeypatch,
+) -> None:
+    backend, client, _fake = make_two_node_router(tmp_path, monkeypatch, {
+        URL: FakeStreamResponse(200, OK_SSE),
+        URL2: FakeStreamResponse(200, OK_SSE),
+    })
+    body = {
+        "model": f"{KIMI}@ph01",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    response = await client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    node = "kimi-k3.1-pro-ph01"
+    assert backend._reserve_seq[node] == 1
+    assert backend._inflight[node] == 0
+    await client.aclose()
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_race_rollback_does_not_advance_the_reservation_sequence(
+    tmp_path, monkeypatch,
+) -> None:
+    router = healthy_router(tmp_path, monkeypatch, {
+        "http://127.0.0.1:8000/health": FakeHTTPResponse(200, {"ok": True}),
+        "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {"ok": True}),
+    })
+    node = "kimi-k3.1-pro-ph01"
+    assert router._choose_free(
+        [node], (KIMI, "tentative"), time.monotonic(),
+    ) == node
+    assert router._reserve_seq[node] == 1
+    before = (
+        dict(router._affinity), router._routes_total,
+        router._sticky_routes, router._overflow_routes,
+    )
+    router._race_rollback_selection(before, [node])
+    assert router._inflight[node] == 0
+    assert router._reserve_seq[node] == 0
 
 
 @pytest.mark.asyncio
