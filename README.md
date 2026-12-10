@@ -754,20 +754,29 @@ There is no Dashboard racing UI or race-history view.
 
 ##### Admission, winners, and cleanup
 
-- In `degraded` admission (the default), H healthy nodes admit `min(N, H)`
-  lanes, including one lane when H=1; actual attempts reflect that target.
-  `strict` admission requires at least N healthy, selectable Playground nodes
-  and preserves the HTTP 503 `race_nodes_unavailable` response otherwise.
+- In `degraded` admission (the default), the race uses
+  `k = min(N, H, D)` distinct lanes, where H is the healthy-node count and D
+  the distinct nodes that currently have a free slot and no wrapper waiter.
+  A short fleet therefore races fewer distinct lanes (one lane when k=1)
+  instead of queueing for N or stacking lanes on one wrapper. `strict`
+  admission requires at least N healthy nodes, preserves the HTTP 503
+  `race_nodes_unavailable` response otherwise, and starts only a full N-lane
+  race on N distinct nodes: when fewer are selectable it waits in the FIFO.
   With no healthy nodes, either mode returns the normal `no_healthy_instances`
   error.
-- Lane selection follows the existing least-loaded/active/sticky ordering and
-  may select the same node more than once. Repeated selections remain bounded
-  by that wrapper's `max_concurrency`. Every selection observes reservations
-  made by preceding lanes.
-- The router reserves the effective target's inflight slots atomically before
-  starting any upstream lane. If fewer target slots are free, the whole request uses the
-  existing per-model FIFO, queue limit, and timeout. Releasing only some slots
-  never starts a partial race.
+- Lane selection follows the existing least-loaded/active/sticky ordering, but
+  one race never places two lanes on the same node. Repeated lanes would share
+  that wrapper's page, captcha broker and egress, paying for another upstream
+  call without adding an independent attempt. Every selection observes
+  reservations made by preceding lanes and the wrapper's published
+  `queue.in_use`/`queue.queued`.
+- The router reserves the effective lane count atomically on distinct nodes
+  before starting any upstream lane. `degraded` reserves `k` lanes as soon as
+  `k >= 1` distinct nodes are selectable and starts that `k`-lane race;
+  `strict` reserves all N lanes or keeps the whole request in the existing
+  per-model FIFO, queue limit, and timeout. A reservation that cannot be
+  completed is rolled back, never partially started, and N is never faked by
+  stacking lanes.
 - The winner is the first lane with a nonempty `delta.content`, a nonempty
   `delta.reasoning_content` or `delta.reasoning`, or a nonempty
   `delta.tool_calls`. Role-only events, usage, heartbeats, finish events, and
@@ -775,11 +784,13 @@ There is no Dashboard racing UI or race-history view.
   transport chunks.
 - Every raw upstream byte received before the winner's first token is buffered.
   The response then replays that exact prefix and continues the same winning
-  stream; losing bytes are never mixed in. Expected losers are cancelled and
-  their HTTP contexts and router slots are closed/released exactly once.
-  Downstream cancellation closes all lanes. Expected loser cancellation is
-  health-neutral; genuine transport/upstream failures use normal health
-  reporting.
+  stream; losing bytes are never mixed in. Expected losers are cancelled as
+  soon as the winner is selected — for streaming clients this happens while
+  the winner's body is still being delivered, so a raced request holds one
+  wrapper slot, not N, for the rest of its generation. Losing HTTP contexts
+  and router slots are closed/released exactly once. Downstream cancellation
+  closes all lanes. Expected loser cancellation is health-neutral; genuine
+  transport/upstream failures use normal health reporting.
 - A failed lane does not prevent a sibling from winning. There is no additional
   whole-race round, but each lane retains the existing single capacity failover
   to a different node where capacity permits. If all lanes fail, a capacity
@@ -974,11 +985,13 @@ There is no Dashboard racing UI or race-history view.
   form a SHA-256 session key; the router stores only that hash and a node name.
   Repeated turns prefer the same node for prefix-cache locality while spare
   active capacity remains. Automatic routing selects the active node with
-  the least business traffic and a free slot (5 local in-flight requests); it wakes one
-  healthy frozen node only when no active free slot remains, never in a batch.
-  There is no round-robin distribution. A full active node spills to another
-  active free node before considering frozen capacity. Affinity expires after
-  5 minutes, so frozen/idle nodes lose old stickiness
+  the least business traffic and a free slot (5 local in-flight requests).
+  A single request wakes a healthy frozen node only when no active free slot
+  remains. A raced request needs one slot per lane on distinct nodes, so when
+  the active pool cannot host every lane it wakes one frozen node per
+  remaining lane. There is no round-robin distribution. A full active node
+  spills to another active free node before considering frozen capacity.
+  Affinity expires after 5 minutes, so frozen/idle nodes lose old stickiness
   naturally; no keepalive or special frozen health check is needed.
   Before automatic selection, the router probes candidate `/health`
   endpoints in parallel (2 s timeout), caching only successful results for
@@ -1016,13 +1029,29 @@ There is no Dashboard racing UI or race-history view.
   slots for both business traffic and its own monitor probes: a running probe
   holds one of the shared wrapper slots, so business admission counts it and
   sends the next request to another free node or to the router queue instead
-  of overfilling that wrapper. Direct wrapper clients still use the local
-  semaphore, so cross-process admission is not a hard guarantee. Waiting
-  averages count only completed or cancelled waits. `排队 N` therefore means
-  those waiters inside that wrapper — in practice pinned `@node` or direct
-  wrapper clients; probe-driven business queueing should no longer occur.
-  The dashboard shows `排队 N` beside a full node and a queue card on the
-  instance detail page.
+  of overfilling that wrapper. It also reads the published `in_use` and
+  `queued`: a node whose wrapper reports any waiter is treated as saturated,
+  and the reported in-use count raises effective occupancy while reservations
+  the wrapper had already accepted are not counted twice. A sample is at most
+  one health-cache interval stale (5 s), so admission stays conservative for
+  that window after a release: a local release never lowers the last reported
+  occupancy, and the baseline is snapshotted before a probe is dispatched so
+  reservations made while another probe is still in flight are counted as
+  new. Older wrappers without a queue block keep the router-local counters
+  and the historical capacity of 2. Direct wrapper
+  clients still use the local semaphore, so cross-process admission is not a
+  hard guarantee. Waiting averages count only completed or cancelled waits.
+  `排队 N` therefore means those waiters inside that wrapper — pinned `@node`
+  or direct wrapper clients, or the brief window while cancelled race lanes
+  are torn down; because the router refuses to add a lane while the wrapper
+  reports waiters, such queues stay transient. The dashboard shows `排队 N`
+  beside a full node and a queue card on the instance detail page.
+  `GET /metrics` exposes `routing.wrapper_queue` (per node: `in_use`,
+  `queued`, `max_concurrency`, `queue_waits_total`, `queue_wait_ms_avg`) and
+  `routing.wrapper_queue_totals` (`in_use`, `queued`, `nodes`, `nodes_queued`,
+  `queue_waits_total`). The Dashboard aggregate shows `节点排队 N` next to
+  `router 排队 N`, and `scripts/race_guard.py` disables racing after 60 s of
+  sustained wrapper queueing, not only after a sustained router FIFO.
   `active_streams` still counts
   accepted requests, so `6 / 5` means one request is waiting inside that
   wrapper (typically a pinned or direct client).

@@ -9,9 +9,10 @@ from typing import Any
 
 import httpx
 import pytest
+from starlette.responses import StreamingResponse
 
 from nim_openai.config import Config
-from nim_openai.playground_race import Lane
+from nim_openai.playground_race import Lane, race_playground
 from nim_openai.router import RouterBackend, session_key
 from nim_openai.server import create_app
 
@@ -19,7 +20,18 @@ from nim_openai.server import create_app
 KIMI = "playground/moonshotai/kimi-k3.1-pro"
 SETTINGS = "/control/playground-race/settings"
 CHAT = "/v1/chat/completions"
-NAMES = ("kimi-k3.1-pro-ph01", "kimi-k3.1-pro-vietnam01", "kimi-k3.1-pro-thailand01")
+NAMES = (
+    "kimi-k3.1-pro-ph01",
+    "kimi-k3.1-pro-vietnam01",
+    "kimi-k3.1-pro-thailand01",
+    "kimi-k3.1-pro-malaysia01",
+    "kimi-k3.1-pro-hk01",
+    "kimi-k3.1-pro-hk02",
+    "kimi-k3.1-pro-hk03",
+    "kimi-k3.1-pro-hk04",
+    "kimi-k3.1-pro-hk05",
+    "kimi-k3.1-pro-jp01",
+)
 
 
 def event(delta: dict[str, Any] | None = None, **extra: Any) -> bytes:
@@ -50,6 +62,9 @@ class LanePlan:
     error: dict[str, Any] | None = None
     entered: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
+    # Optional gate between the first and second upstream chunk, so a test can
+    # observe the race while the winning stream is still being delivered.
+    hold: asyncio.Event | None = None
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     read_index: int = 0
     prefix_complete: asyncio.Event = field(default_factory=asyncio.Event)
@@ -72,6 +87,12 @@ class FakeUpstream:
             return
         while self.plan.read_index < len(self.plan.events):
             raw = self.plan.events[self.plan.read_index]
+            if self.plan.hold is not None and self.plan.read_index > 0:
+                try:
+                    await self.plan.hold.wait()
+                except asyncio.CancelledError:
+                    self.plan.cancelled.set()
+                    raise
             if not self.plan.release.is_set():
                 try:
                     await self.plan.release.wait()
@@ -229,7 +250,7 @@ async def make_race_app(
     for index, name in enumerate(NAMES[:nodes]):
         directory = root / name
         directory.mkdir(parents=True)
-        node_id = ("ph01", "vietnam01", "thailand01")[index]
+        node_id = name.removeprefix("kimi-k3.1-pro-")
         (directory / "env").write_text(
             f"NIM_INSTANCE={name}\nNIM_PORT={8000 + index}\nNIM_NODE_LABEL={node_id}\n"
         )
@@ -735,26 +756,167 @@ async def test_degraded_race_without_healthy_nodes_returns_normal_health_error(t
 
 
 @pytest.mark.asyncio
-async def test_n_greater_than_healthy_count_may_repeat_nodes_with_capacity_bound(tmp_path, monkeypatch) -> None:
+async def test_degraded_race_uses_the_distinct_lanes_available(
+    tmp_path, monkeypatch,
+) -> None:
     transport = LaneTransport()
     transport.add(LanePlan("slow", [content("slow")]))
-    transport.add(LanePlan("middle", [content("middle")]))
     winner = transport.add(LanePlan("winner", [content("winner"), DONE]))
     winner.release.set()
     app = await make_race_app(tmp_path, monkeypatch, transport, nodes=3)
     try:
         await app.enable(lanes=3)
+        # Only two distinct nodes have a free slot: degraded admission races
+        # exactly those two instead of stacking a third lane on a wrapper or
+        # queueing for the configured N.
         app.backend._inflight[NAMES[2]] = 2
-        response = await app.request(canary="1")
+        response = await app.request(marker="distinct", canary="1")
         assert response.status_code == 200
         assert b"winner" in response.content
-        assert len(transport.calls) == 3
-        assert [url for url, _, _ in transport.calls].count("http://127.0.0.1:8000/v1/chat/completions") == 2
-        assert max(app.backend._inflight.values()) <= 2
+        targets = [url for url, _, _ in transport.calls]
+        assert len(targets) == 2
+        assert len(set(targets)) == 2
         race = app.backend.routing_metrics()["playground_race"]
-        assert race["attempts_total"] == 3
-        assert race["winner_selected_total"] == 1
-        assert race["models"][KIMI]["nodes"]["kimi-k3.1-pro-ph01"]["attempts_total"] == 2
+        assert race["attempts_total"] == 2
+        assert app.backend._queued_now == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_strict_race_waits_for_all_n_distinct_nodes(
+    tmp_path, monkeypatch,
+) -> None:
+    transport = LaneTransport()
+    for index in range(3):
+        plan = transport.add(LanePlan(f"lane-{index}", [content(f"lane-{index}")]))
+        if index == 0:
+            plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport, nodes=3)
+    try:
+        await app.enable(lanes=3, admission="strict")
+        app.backend._inflight[NAMES[2]] = 2
+        task = asyncio.create_task(app.request(marker="strict", canary="1"))
+        await eventually(lambda: app.backend._queued_now == 1)
+        assert not task.done()
+        assert transport.calls == []
+        app.backend._release(NAMES[2])
+        response = await asyncio.wait_for(task, 1)
+        assert response.status_code == 200
+        targets = [url for url, _, _ in transport.calls]
+        assert len(targets) == 3
+        assert len(set(targets)) == 3
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_race_places_each_lane_on_a_distinct_node(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    for index in range(3):
+        plan = transport.add(LanePlan(f"lane-{index}", [content(f"lane-{index}")]))
+        if index == 0:
+            plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport, nodes=10)
+    try:
+        await app.enable(lanes=3)
+        # One active keeper and nine frozen healthy wrappers: the race uses the
+        # active node first and then distinct frozen nodes instead of stacking.
+        for name in app.backend.instances:
+            app.backend._instance_states[name] = {
+                "queue": {"max_concurrency": 5, "in_use": 0, "queued": 0},
+                "idle_freezer": {
+                    "state": "active" if name == NAMES[0] else "frozen",
+                },
+            }
+        response = await app.request(canary="1")
+        assert response.status_code == 200
+        targets = [url for url, _, _ in transport.calls]
+        assert len(targets) == 3
+        assert len(set(targets)) == 3
+        assert "http://127.0.0.1:8000/v1/chat/completions" in targets
+        await eventually(
+            lambda: sum(app.backend._inflight.values()) == 0
+        )
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_winner_releases_losing_lanes_before_delivery_ends(
+    tmp_path, monkeypatch,
+) -> None:
+    transport = LaneTransport()
+    loser = transport.add(LanePlan("loser", [content("loser")]))
+    winner = transport.add(
+        LanePlan("winner", [content("winner"), content("tail"), DONE])
+    )
+    winner.release.set()
+    winner.hold = asyncio.Event()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        body = {
+            "model": KIMI,
+            "messages": [{"role": "user", "content": "streaming"}],
+            "stream": True,
+        }
+        selected = await app.backend._select_race_lanes(
+            body, 2, admission="degraded",
+        )
+        response = await race_playground(
+            app.backend, body, selected, started=None,
+        )
+        assert isinstance(response, StreamingResponse)
+        iterator = response.body_iterator
+        first = await anext(iterator)
+        assert b"winner" in first
+        # The losing lane is closed at winner selection, not when the winning
+        # stream ends: its HTTP context and router slot are gone while the
+        # winner is still being delivered.
+        await eventually(lambda: transport.contexts()[0].closed == 1)
+        assert loser.cancelled.is_set()
+        assert transport.contexts()[1].closed == 0
+        assert sum(app.backend._inflight.values()) == 1
+        winner.hold.set()
+        rest = b"".join([chunk async for chunk in iterator])
+        assert b"tail" in rest and rest.endswith(DONE)
+        assert b"loser" not in first + rest
+        await eventually(lambda: transport.contexts()[1].closed == 1)
+        assert sum(app.backend._inflight.values()) == 0
+        metrics = app.backend.playground_race_metrics()
+        assert metrics["losers_cancelled_total"] == 1
+        assert metrics["models"][KIMI]["active_lanes"] == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_race_avoids_a_wrapper_that_reports_itself_full(
+    tmp_path, monkeypatch,
+) -> None:
+    transport = LaneTransport()
+    transport.add(LanePlan("loser", [content("loser")]))
+    winner = transport.add(LanePlan("winner", [content("winner"), DONE]))
+    winner.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport, nodes=3)
+    try:
+        await app.enable(lanes=2)
+        app.backend._instance_states[NAMES[0]] = {
+            "queue": {"max_concurrency": 2, "in_use": 2, "queued": 0},
+        }
+        response = await app.request(canary="1")
+        assert response.status_code == 200
+        targets = [url for url, _, _ in transport.calls]
+        assert len(targets) == 2
+        assert set(targets) == {
+            "http://127.0.0.1:8001/v1/chat/completions",
+            "http://127.0.0.1:8002/v1/chat/completions",
+        }
+        assert app.backend._queued_now == 0
     finally:
         await app.close()
 
@@ -766,14 +928,15 @@ async def test_atomic_race_admission_queues_until_all_n_slots_are_free(tmp_path,
     transport.add(LanePlan(NAMES[1]))
     app = await make_race_app(tmp_path, monkeypatch, transport)
     try:
-        await app.enable(lanes=2)
+        await app.enable(lanes=2, admission="strict")
         app.backend._inflight["kimi-k3.1-pro-ph01"] = 2
         app.backend._inflight["kimi-k3.1-pro-vietnam01"] = 2
         task = asyncio.create_task(app.request(marker="atomic", canary="1"))
         await eventually(lambda: app.backend._queued_now == 1)
         assert not task.done()
         assert transport.calls == []
-        # Releasing just one slot cannot start a partial two-lane race.
+        # Strict admission keeps the all-or-nothing two-lane contract: one
+        # freed slot must not start a partial race.
         app.backend._release("kimi-k3.1-pro-ph01")
         await asyncio.sleep(0.02)
         assert not task.done()
@@ -797,10 +960,11 @@ async def test_atomic_race_admission_queues_until_all_n_slots_are_free(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_degraded_race_queues_for_effective_capacity(tmp_path, monkeypatch) -> None:
+async def test_degraded_race_uses_one_lane_when_only_one_is_free(
+    tmp_path, monkeypatch,
+) -> None:
     transport = LaneTransport()
-    transport.add(LanePlan("degraded-capacity-loser", [content("degraded-capacity-loser")]))
-    winner = transport.add(LanePlan("degraded-capacity", [content("degraded-capacity"), DONE]))
+    transport.add(LanePlan("only", [content("only"), DONE]))
     app = await make_race_app(tmp_path, monkeypatch, transport, nodes=3, healthy=2)
     try:
         app.backend._health_cache = {
@@ -811,29 +975,24 @@ async def test_degraded_race_queues_for_effective_capacity(tmp_path, monkeypatch
         await app.enable(lanes=3)
         app.backend._inflight[NAMES[0]] = 2
         app.backend._inflight[NAMES[1]] = 2
-        task = asyncio.create_task(app.request(marker="degraded-capacity", canary="1"))
+        task = asyncio.create_task(app.request(marker="degraded", canary="1"))
         await eventually(lambda: app.backend._queued_now == 1)
         assert not task.done()
         assert transport.calls == []
-        assert sum(app.backend._inflight.values()) == 4
+        # One freed slot is a usable distinct lane: degraded races k=1 rather
+        # than waiting for all three configured lanes.
         app.backend._release(NAMES[0])
-        await asyncio.sleep(0.02)
-        assert not task.done()
-        assert transport.calls == []
-        app.backend._release(NAMES[0])
-        app.backend._release(NAMES[1])
-        app.backend._release(NAMES[1])
-        await asyncio.sleep(0)
-        await eventually(lambda: len(transport.calls) == 2)
-        assert len(transport.calls) == 2
-        assert sum(app.backend._inflight.values()) == 2
-        winner.release.set()
+        await eventually(lambda: len(transport.calls) == 1)
+        assert app.backend._queued_now == 0
+        assert app.backend._inflight[NAMES[0]] == 2
+        transport.plans[0].release.set()
         response = await asyncio.wait_for(task, 1)
         assert response.status_code == 200
-        assert response.content == content("degraded-capacity") + DONE
+        assert response.content == content("only") + DONE
         race = app.backend.routing_metrics()["playground_race"]
-        assert race["attempts_total"] == 2
-        await eventually(lambda: sum(app.backend._inflight.values()) == 0)
+        assert race["attempts_total"] == 1
+        await eventually(lambda: app.backend._inflight[NAMES[0]] == 1)
+        assert app.backend._inflight[NAMES[1]] == 2
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
