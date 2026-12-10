@@ -36,14 +36,18 @@ def metrics(**changes: Any) -> dict[str, Any]:
         "error_counts": {"internal_error": 0},
     }
     model.update(changes.pop("model", {}))
+    routing: dict[str, Any] = {
+        "queued_now": changes.pop("queued_now", 0),
+        "queue_timeouts_total": 1000,
+        "playground_race": {"models": {MODEL: model}},
+    }
+    wrapper_queue = changes.pop("wrapper_queue", None)
+    if wrapper_queue is not None:
+        routing["wrapper_queue_totals"] = wrapper_queue
     return {
         "requests_total": 0,
         "errors_total": 1000,  # Global errors must never be used for this model.
-        "routing": {
-            "queued_now": changes.pop("queued_now", 0),
-            "queue_timeouts_total": 1000,
-            "playground_race": {"models": {MODEL: model}},
-        },
+        "routing": routing,
     }
 
 
@@ -67,12 +71,21 @@ def snapshot(
     queued_now: int = 0,
     queue_since: float | None = None,
     settings_value: dict[str, Any] | None = None,
+    wrapper_queue: dict[str, Any] | None = None,
+    wrapper_queue_since: float | None = None,
 ) -> dict[str, Any]:
-    telemetry = adapt_telemetry(metrics(model=model or {}, queued_now=queued_now))
+    telemetry = adapt_telemetry(metrics(
+        model=model or {},
+        queued_now=queued_now,
+        **({"wrapper_queue": wrapper_queue} if wrapper_queue is not None else {}),
+    ))
     return {
         **telemetry,
         "settings": settings_value or settings()["models"][MODEL],
-        "evaluation": {"queue_since": queue_since},
+        "evaluation": {
+            "queue_since": queue_since,
+            "wrapper_queue_since": wrapper_queue_since,
+        },
     }
 
 
@@ -153,6 +166,78 @@ def test_queue_timer_restarts_after_queue_drains() -> None:
     result = evaluate_guard(current(queued_now=1), settings()["models"][MODEL], previous=previous, now=100)
     assert not result["triggers"]
     assert result["queue_since"] == 100
+
+
+def test_wrapper_queue_requires_sustained_observation() -> None:
+    wrapper = {"in_use": 5, "queued": 2, "nodes": 2, "nodes_queued": 1}
+    first = snapshot(wrapper_queue=wrapper)
+    assert first["counters"]["wrapper_queued_now"] == 2
+    assert first["counters"]["wrapper_in_use"] == 5
+    assert "wrapper_queue:unavailable" not in first["telemetry_gaps"]
+    evaluation = evaluate_guard(
+        first, settings()["models"][MODEL], previous=first, now=100.0,
+    )
+    assert evaluation["triggers"] == []
+    assert evaluation["wrapper_queue_since"] == 100.0
+    later = snapshot(
+        wrapper_queue=wrapper, wrapper_queue_since=evaluation["wrapper_queue_since"],
+    )
+    evaluation = evaluate_guard(
+        later, settings()["models"][MODEL], previous=later, now=161.0,
+    )
+    assert evaluation["triggers"] == [{
+        "rule": "sustained_wrapper_queue",
+        "duration_s": 61.0,
+        "threshold_s": 60,
+        "queued": 2,
+        "nodes_queued": 1,
+    }]
+    assert evaluation["wrapper_queue_duration_s"] == 61.0
+
+
+def test_wrapper_queue_timer_restarts_after_drain() -> None:
+    wrapper = {"in_use": 5, "queued": 1, "nodes": 1, "nodes_queued": 1}
+    queued = snapshot(wrapper_queue=wrapper, wrapper_queue_since=100.0)
+    drained = snapshot(wrapper_queue={**wrapper, "queued": 0})
+    evaluation = evaluate_guard(
+        drained, settings()["models"][MODEL], previous=queued, now=110.0,
+    )
+    assert evaluation["wrapper_queue_since"] is None
+    refilled = snapshot(
+        wrapper_queue=wrapper, wrapper_queue_since=evaluation["wrapper_queue_since"],
+    )
+    evaluation = evaluate_guard(
+        refilled, settings()["models"][MODEL], previous=refilled, now=200.0,
+    )
+    assert evaluation["wrapper_queue_since"] == 200.0
+    assert evaluation["triggers"] == []
+
+
+def test_missing_wrapper_queue_is_unavailable_without_trigger() -> None:
+    result = adapt_telemetry(metrics())
+    assert result["counters"]["wrapper_queued_now"] is None
+    assert "wrapper_queue:unavailable" in result["telemetry_gaps"]
+    evaluation = evaluate_guard(
+        result, settings()["models"][MODEL], previous=result, now=200.0,
+    )
+    assert evaluation["triggers"] == []
+    assert evaluation["wrapper_queue_since"] is None
+
+
+def test_old_snapshot_without_wrapper_queue_schema_stays_compatible() -> None:
+    legacy = snapshot()
+    legacy["evaluation"].pop("wrapper_queue_since")
+    legacy["counters"].pop("wrapper_queued_now", None)
+    current = snapshot(
+        wrapper_queue={"in_use": 5, "queued": 3, "nodes": 2, "nodes_queued": 1},
+    )
+    evaluation = evaluate_guard(
+        current, settings()["models"][MODEL], previous=legacy, now=200.0,
+    )
+    # The legacy snapshot cannot prove how long the wrapper queue existed, so
+    # the timer starts now instead of firing on the first observation.
+    assert evaluation["wrapper_queue_since"] == 200.0
+    assert evaluation["triggers"] == []
 
 
 @pytest.mark.parametrize("lanes", [2, 3, 4, 5])

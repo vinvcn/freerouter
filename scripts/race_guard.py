@@ -129,10 +129,21 @@ def adapt_telemetry(metrics: Mapping[str, Any], model: str = MODEL) -> dict[str,
     if not isinstance(error_counts, Mapping):
         raise GuardError("target model error_counts must be an object")
 
+    wrapper = routing.get("wrapper_queue_totals")
+    wrapper_queued = wrapper_in_use = wrapper_nodes = None
+    if isinstance(wrapper, Mapping):
+        wrapper_queued = _number(wrapper, "queued")
+        wrapper_in_use = _number(wrapper, "in_use")
+        wrapper_nodes = _number(wrapper, "nodes_queued")
+
     counters = {
         "requests_total": _number(raw, "requests_total", required=True),
         "attempts_total": _number(raw, "attempts_total", required=True),
         "queued_now": _number(routing, "queued_now", required=True),
+        # Optional: routers without the wrapper queue aggregate keep working.
+        "wrapper_in_use": wrapper_in_use,
+        "wrapper_queued_now": wrapper_queued,
+        "wrapper_nodes_queued": wrapper_nodes,
         "active_races": _number(raw, "active_races"),
         "active_lanes": _number(raw, "active_lanes"),
         "accepted_total": _number(raw, "accepted_total"),
@@ -144,6 +155,8 @@ def adapt_telemetry(metrics: Mapping[str, Any], model: str = MODEL) -> dict[str,
         "error_counts": dict(error_counts),
     }
     gaps = [f"{field}:unavailable" for field in OPTIONAL_MODEL_FIELDS if counters[field] is None]
+    if wrapper_queued is None:
+        gaps.append("wrapper_queue:unavailable")
     if model_absent:
         gaps.append("target_model_counters:not_initialized_zero_baseline")
     if counters["internal_errors_total"] is None:
@@ -202,9 +215,50 @@ def evaluate_guard(
         queue_since = None
     queue_duration = max(0.0, now - queue_since) if queue_since is not None else 0.0
 
+    # Wrapper-local queues are separate from the router FIFO: a wrapper can
+    # hold waiters while routing.queued_now stays zero. Track the same
+    # sustained-pressure signal so racing is disabled before slots are wasted.
+    wrapper_queued = counters.get("wrapper_queued_now")
+    previous_evaluation = (previous or {}).get("evaluation") or {}
+    previous_wrapper_since = previous_evaluation.get("wrapper_queue_since")
+    previous_wrapper_queued = (
+        previous_counters.get("wrapper_queued_now")
+        if isinstance(previous_counters, Mapping) else None
+    )
+    if (
+        isinstance(wrapper_queued, (int, float))
+        and not isinstance(wrapper_queued, bool)
+        and wrapper_queued > 0
+    ):
+        wrapper_queue_since = (
+            previous_wrapper_since
+            if (
+                isinstance(previous_wrapper_queued, (int, float))
+                and not isinstance(previous_wrapper_queued, bool)
+                and previous_wrapper_queued > 0
+                and isinstance(previous_wrapper_since, (int, float))
+                and not isinstance(previous_wrapper_since, bool)
+            )
+            else now
+        )
+    else:
+        wrapper_queue_since = None
+    wrapper_queue_duration = (
+        max(0.0, now - wrapper_queue_since)
+        if wrapper_queue_since is not None else 0.0
+    )
+
     triggers: list[dict[str, Any]] = []
     if queued_now > 0 and queue_duration >= 60:
         triggers.append({"rule": "sustained_queue", "duration_s": queue_duration, "threshold_s": 60})
+    if wrapper_queue_duration >= 60:
+        triggers.append({
+            "rule": "sustained_wrapper_queue",
+            "duration_s": wrapper_queue_duration,
+            "threshold_s": 60,
+            "queued": wrapper_queued,
+            "nodes_queued": counters.get("wrapper_nodes_queued"),
+        })
     if comparable:
         for field, rule in (
             ("cleanup_failures_total", "cleanup_failure"),
@@ -256,6 +310,8 @@ def evaluate_guard(
         "deltas": deltas if comparable else {},
         "queue_since": queue_since,
         "queue_duration_s": queue_duration,
+        "wrapper_queue_since": wrapper_queue_since,
+        "wrapper_queue_duration_s": wrapper_queue_duration,
     }
 
 

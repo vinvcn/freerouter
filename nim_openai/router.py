@@ -169,6 +169,9 @@ class RouterBackend:
         self._last_scan = time.time() - 15
         self._health_cache: dict[str, tuple[bool, float]] = {}
         self._instance_states: dict[str, dict[str, Any]] = {}
+        # Router reservations already reflected in a wrapper's reported
+        # queue.in_use sample, used to avoid counting the same slot twice.
+        self._wrapper_baseline: dict[str, int] = {}
         self._probe_dispatch: dict[str, float] = {}
         self._probe_attempts: dict[str, asyncio.Task[None]] = {}
         self._probes: dict[str, dict[str, Any]] = {}
@@ -900,9 +903,17 @@ class RouterBackend:
                 if ok:
                     self._health_cache[name] = (True, now)
                     self._instance_states[name] = payload
+                    queue = payload.get("queue")
+                    if isinstance(queue, dict):
+                        # Any reservation made after this answer is new work
+                        # on top of the reported in_use.
+                        self._wrapper_baseline[name] = self._reserved(name)
+                    else:
+                        self._wrapper_baseline.pop(name, None)
                 else:
                     self._health_cache.pop(name, None)
                     self._instance_states.pop(name, None)
+                    self._wrapper_baseline.pop(name, None)
         return {name for name in names if self._health_cache.get(name, (False, 0))[0]}
 
     def _is_active(self, name: str) -> bool:
@@ -910,11 +921,54 @@ class RouterBackend:
         idle = self._instance_states.get(name, {}).get("idle_freezer")
         return not isinstance(idle, dict) or idle.get("state") != "frozen"
 
+    def _reserved(self, name: str) -> int:
+        return self._inflight.get(name, 0) + self._probe_inflight.get(name, 0)
+
+    def _wrapper_queue(self, name: str) -> dict[str, Any] | None:
+        """The wrapper's own admission block, when it publishes one."""
+        queue = self._instance_states.get(name, {}).get("queue")
+        return queue if isinstance(queue, dict) else None
+
+    @staticmethod
+    def _queue_count(queue: dict[str, Any] | None, key: str) -> int:
+        if queue is None:
+            return 0
+        try:
+            return max(0, int(queue.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _wrapper_queued(self, name: str) -> int:
+        return self._queue_count(self._wrapper_queue(name), "queued")
+
     def _load(self, name: str) -> int:
+        """Slots occupied on a wrapper, for admission.
+
+        The wrapper publishes its own ``queue.in_use`` in the same ``/health``
+        payload the router already probes. It includes the requests this
+        router sent, so the two counters overlap: only reservations made after
+        that sample are added on top. A node whose wrapper reports waiters is
+        full regardless of the arithmetic (see ``_slot_free``); an older
+        wrapper without a queue block keeps the historical router counters.
+        """
         if name.startswith("opencode-go/"):
             leaf = self.opencode_go._leaves.get(name)
             return leaf.inflight if leaf is not None else 0
-        return self._inflight.get(name, 0) + self._probe_inflight.get(name, 0)
+        reserved = self._reserved(name)
+        queue = self._wrapper_queue(name)
+        if queue is None:
+            return reserved
+        in_use = self._queue_count(queue, "in_use")
+        baseline = self._wrapper_baseline.get(name)
+        if baseline is None:
+            return max(reserved, in_use)
+        return max(reserved, max(0, in_use + reserved - baseline))
+
+    def _slot_free(self, name: str) -> bool:
+        """True when a new lane may be reserved without overfilling the wrapper."""
+        if self._wrapper_queued(name) > 0:
+            return False
+        return self._load(name) < self._capacity(name)
 
     def _least_loaded(self, names: list[str]) -> str:
         return min(names, key=lambda name: (self._load(name), name))
@@ -936,6 +990,7 @@ class RouterBackend:
         now: float,
         *,
         race_lane: bool = False,
+        avoid: set[str] | None = None,
     ) -> str | None:
         """Reserve one business slot; None means every candidate is full.
 
@@ -943,12 +998,13 @@ class RouterBackend:
         overfilled by admitting business traffic on top of a running probe.
         Business selection ordering uses business inflight, so probes do not
         skew where business is balanced; overflow accounting uses ``_load``.
+        ``avoid`` skips nodes a race already placed a lane on.
         """
         sticky = self._affinity.get(key, (None, 0.0))[0]
-        free = [
-            name for name in candidates
-            if self._load(name) < self._capacity(name)
+        pool = [
+            name for name in candidates if not avoid or name not in avoid
         ]
+        free = [name for name in pool if self._slot_free(name)]
         if not free:
             return None
         active_free = [name for name in free if self._is_active(name)]
@@ -1086,7 +1142,7 @@ class RouterBackend:
                         # never affects business counters or affinity.
                         free = [
                             name for name in candidates
-                            if self._load(name) < self._capacity(name)
+                            if self._slot_free(name)
                         ]
                         active_free = [
                             name for name in free if self._is_active(name)
@@ -1560,7 +1616,44 @@ class RouterBackend:
             self._record_usage(payload)
         return error
 
+    def _wrapper_queue_snapshot(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Per-node wrapper admission plus a stable fleet aggregate."""
+        per_node: dict[str, Any] = {}
+        totals: dict[str, int] = {
+            "in_use": 0, "queued": 0, "nodes": 0,
+            "nodes_queued": 0, "queue_waits_total": 0,
+        }
+        for name in sorted(self.instances):
+            queue = self._wrapper_queue(name)
+            if queue is None:
+                continue
+            in_use = self._queue_count(queue, "in_use")
+            queued = self._queue_count(queue, "queued")
+            waits = self._queue_count(queue, "queue_waits_total")
+            try:
+                average = max(
+                    0.0, round(float(queue.get("queue_wait_ms_avg") or 0.0), 1),
+                )
+            except (TypeError, ValueError):
+                average = 0.0
+            per_node[name] = {
+                "in_use": in_use,
+                "queued": queued,
+                "max_concurrency": self._capacity(name),
+                "queue_waits_total": waits,
+                "queue_wait_ms_avg": average,
+            }
+            totals["in_use"] += in_use
+            totals["queued"] += queued
+            totals["nodes"] += 1
+            totals["nodes_queued"] += 1 if queued else 0
+            totals["queue_waits_total"] += waits
+        return per_node, totals
+
     def routing_metrics(self) -> dict[str, Any]:
+        wrapper_queue, wrapper_queue_totals = self._wrapper_queue_snapshot()
         return {
             "affinity_entries": len(self._affinity),
             "routes_total": self._routes_total,
@@ -1597,6 +1690,10 @@ class RouterBackend:
                 for name, count in self._probe_inflight.items()
                 if count
             },
+            # Wrapper-local admission, reported by each wrapper's /health. The
+            # router gauge above counts only its own FIFO.
+            "wrapper_queue": wrapper_queue,
+            "wrapper_queue_totals": wrapper_queue_totals,
             "lifecycle": self.lifecycle_snapshot(),
             "maintenance": self.maintenance.snapshot(),
             "instance_failures": self._failure_snapshot(),
@@ -1885,7 +1982,15 @@ class RouterBackend:
     async def _select_race_lanes(
         self, body: dict[str, Any], count: int, *, admission: str,
     ) -> list[tuple[str, dict[str, str]]]:
-        """Reserve all effective lanes at the FIFO head, without partial admission."""
+        """Reserve all effective lanes at the FIFO head, on distinct nodes.
+
+        One race never places two lanes on the same wrapper: repeated lanes
+        share that wrapper's page, captcha broker and egress, so they add cost
+        without adding an independent attempt. Degraded admission races
+        ``min(N, healthy, distinct selectable)`` lanes, so a short fleet starts
+        a smaller race instead of queueing for N or stacking lanes; strict
+        admission keeps its all-N contract and waits for N distinct nodes.
+        """
         await self.refresh()
         model = str(body.get("model") or "")
         self._assert_model_available(model)
@@ -1946,41 +2051,55 @@ class RouterBackend:
                     if queue and (queued_at is None or queue[0] is not waiter):
                         self._wake_waiter(model)
                     else:
-                        before = (
-                            dict(self._affinity), self._routes_total,
-                            self._sticky_routes, self._overflow_routes,
-                        )
-                        selected: list[str] = []
-                        classifications: list[tuple[bool, bool]] = []
-                        for _ in range(target):
-                            sticky_before = self._sticky_routes
-                            overflow_before = self._overflow_routes
-                            chosen = self._choose_free(
-                                candidates, key, now, race_lane=bool(selected),
+                        eligible = [
+                            name for name in candidates if self._slot_free(name)
+                        ]
+                        # Lanes go to distinct nodes only. Degraded admission
+                        # races the distinct lanes it can actually use; strict
+                        # keeps its all-N contract and waits for N nodes.
+                        if admission != "strict":
+                            target = min(target, len(eligible))
+                        if target and len(eligible) >= target:
+                            before = (
+                                dict(self._affinity), self._routes_total,
+                                self._sticky_routes, self._overflow_routes,
                             )
-                            if chosen is None:
-                                break
-                            selected.append(chosen)
-                            classifications.append((
-                                self._sticky_routes > sticky_before,
-                                self._overflow_routes > overflow_before,
-                            ))
-                        if len(selected) == target:
-                            if waiter is not None:
-                                assert queue is not None
-                                queue.remove(waiter)
-                                if not queue:
-                                    self._waiters.pop(model, None)
-                                self._wake_waiter(model)
-                            log.info(
-                                "playground race route model=%s instances=%s lanes=%d",
-                                model, selected, target,
-                            )
-                            return [
-                                (name, self.instances[name], *classification)
-                                for name, classification in zip(selected, classifications)
-                            ]
-                        self._race_rollback_selection(before, selected)
+                            selected: list[str] = []
+                            used: set[str] = set()
+                            classifications: list[tuple[bool, bool]] = []
+                            for _ in range(target):
+                                sticky_before = self._sticky_routes
+                                overflow_before = self._overflow_routes
+                                chosen = self._choose_free(
+                                    candidates, key, now,
+                                    race_lane=bool(selected), avoid=used,
+                                )
+                                if chosen is None:
+                                    break
+                                selected.append(chosen)
+                                used.add(chosen)
+                                classifications.append((
+                                    self._sticky_routes > sticky_before,
+                                    self._overflow_routes > overflow_before,
+                                ))
+                            if len(selected) == target:
+                                if waiter is not None:
+                                    assert queue is not None
+                                    queue.remove(waiter)
+                                    if not queue:
+                                        self._waiters.pop(model, None)
+                                    self._wake_waiter(model)
+                                log.info(
+                                    "playground race route model=%s "
+                                    "instances=%s lanes=%d",
+                                    model, selected, target,
+                                )
+                                return [
+                                    (name, self.instances[name], *classification)
+                                    for name, classification
+                                    in zip(selected, classifications)
+                                ]
+                            self._race_rollback_selection(before, selected)
                     if queued_at is None:
                         limit = self.cfg.router_queue_max
                         if limit > 0 and self._queued_now >= limit:
@@ -2056,7 +2175,7 @@ class RouterBackend:
             and self._route_allowed(model, name)
             and self._health_cache.get(name, (False, 0))[0]
         )
-        free = [name for name in candidates if self._load(name) < self._capacity(name)]
+        free = [name for name in candidates if self._slot_free(name)]
         active = [name for name in free if self._is_active(name)]
         if not (active or free):
             return None

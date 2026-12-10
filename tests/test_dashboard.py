@@ -364,6 +364,7 @@ def test_compact_metrics_feed_every_chart_builder(dash) -> None:
         ("const seriesOf =", "const state ="),
         ("function legendHTML(", "\nfunction cellHTML("),
         ("function nimCells(", "\nfunction drawCells("),
+        ("function wrapperQueueState(", "\nfunction probeOf("),
     ):
         begin = page.index(start)
         parts.append(page[begin:page.index(end, begin)])
@@ -2063,6 +2064,8 @@ def test_http_routes(dash) -> None:
             assert "nodeIdlePresentation" in html and "nodeStatusHTML" in html
             assert "queueOf" in html and "queueBadge" in html
             assert "effectiveOccupancy" in html and "probeBadge" in html
+            assert "wrapperQueueState" in html and "wrapperQueueBadge" in html
+            assert "节点排队" in html
             assert "全满时在 router 排队" in html
             assert "已冻结" in html and "冻结未启用" in html
             assert "冻结功能已停用" in html and "状态未上报" in html
@@ -2250,9 +2253,23 @@ def test_node_status_shows_wrapper_queue(dash) -> None:
     page = dash.PAGE
     begin = page.index("function queueOf(")
     end = page.index("const NEBULA_LABELS", begin)
-    script = page[begin:end] + r"""
+    script = "const DATA = {};\n" + page[begin:end] + r"""
 function esc(s) { return String(s); }
 function nodeIdlePresentation() { return {kind: "active", label: "活动", title: ""}; }
+if (typeof wrapperQueueState !== "function" || typeof wrapperQueueBadge !== "function") {
+  throw new Error("wrapper queue helpers missing");
+}
+DATA.router = {wrapper_queue_totals: {queued: 3, in_use: 7, nodes_queued: 2}};
+if (!wrapperQueueBadge().includes("节点排队 3")) throw new Error(wrapperQueueBadge());
+if (wrapperQueueState().nodes !== 2 || wrapperQueueState().inUse !== 7) {
+  throw new Error(JSON.stringify(wrapperQueueState()));
+}
+DATA.router = {wrapper_queue_totals: {queued: 0}};
+if (wrapperQueueBadge() !== "") throw new Error(wrapperQueueBadge());
+DATA.router = {};
+if (wrapperQueueBadge() !== "") throw new Error("missing totals must stay silent");
+DATA.router = null;
+if (wrapperQueueBadge() !== "") throw new Error("null router must stay silent");
 if (typeof effectiveOccupancy !== "function") {
   throw new Error("effectiveOccupancy helper missing");
 }
@@ -2303,6 +2320,7 @@ def test_global_probe_chart_has_only_global_series(dash) -> None:
         ("function aggRow(", "\nfunction cellHeadline("),
         ("function cellHeadline(", "\nfunction renderAggregate("),
         ("function renderAggregate(", "\nfunction fillProviderSummary("),
+        ("function wrapperQueueState(", "\nfunction probeOf("),
     ):
         begin = page.index(start)
         parts.append(page[begin:page.index(end, begin)])

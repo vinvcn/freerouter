@@ -3820,7 +3820,8 @@ function pgCells(m, level) {
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
     {label: "正在处理 · 实时", value: fmtInt(m.inflight),
-     sub: queued > 0 ? `条请求 · router 全局排队 ${queued}` : "条请求 · 全满时在 router 排队",
+     sub: (queued > 0 ? `条请求 · router 全局排队 ${queued}` : "条请求 · 全满时在 router 排队")
+       + wrapperQueueBadge(),
      points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
      points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
@@ -4253,7 +4254,8 @@ function renderAggregate(data) {
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
     {label: "正在处理", value: cellHeadline("active", g, providers),
      sub: providerPath + (((data.router || {}).queued_now || 0) > 0
-       ? ` · router 排队 ${data.router.queued_now}` : ""),
+       ? ` · router 排队 ${data.router.queued_now}` : "")
+       + wrapperQueueBadge(data.router),
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: cellHeadline("cache", g, providers), sub: "全局按缓存输入量加权",
@@ -4350,6 +4352,21 @@ function nodeIdlePresentation(leaf) {
   return {kind: "unknown", label: "状态未知", title: `无法识别的冻结状态${suffix}`};
 }
 function queueOf(leaf) { return leaf.queue || {}; }
+function wrapperQueueState(router) {
+  const source = router !== undefined && router !== null
+    ? router
+    : (typeof DATA === "undefined" ? null : DATA.router);
+  const totals = (source || {}).wrapper_queue_totals || {};
+  return {
+    queued: totals.queued || 0,
+    inUse: totals.in_use || 0,
+    nodes: totals.nodes_queued || 0,
+  };
+}
+function wrapperQueueBadge(router) {
+  const state = wrapperQueueState(router);
+  return state.queued > 0 ? ` · 节点排队 ${state.queued}` : "";
+}
 function probeOf(leaf) { return leaf.probe_inflight || 0; }
 function effectiveOccupancy(leaf) {
   return ((leaf.metrics || {}).inflight || 0) + probeOf(leaf);

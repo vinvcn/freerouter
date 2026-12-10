@@ -165,6 +165,9 @@ class PlaygroundRace:
         self.winner: Lane | None = None
         self.committed = False
         self.cancelled = False
+        # Winning a streaming race starts loser cancellation immediately;
+        # _deliver_winner awaits it so every cleanup exception is observed.
+        self._loser_cleanup: asyncio.Task[None] | None = None
         self.payload = dict(body)
         if self.aggregate:
             self.payload["stream"] = True
@@ -431,15 +434,22 @@ class PlaygroundRace:
                     self.router._race_rollback_attempt(loser)
         self.router._race_commit(self.model, self.lanes, lane)
         self.router._race_winner(self.model, lane, elapsed_ms)
+        losers = [loser for loser in self.lanes if loser is not lane]
         if self.aggregate:
-            losers = [loser for loser in self.lanes if loser is not lane]
             cancellation = asyncio.gather(
                 *(loser.cancel() for loser in losers), return_exceptions=True,
             )
             lane.task = asyncio.create_task(self._collect_winner(lane))
             await cancellation
             return await self._await_aggregate(lane)
-        # Loser cleanup is gathered by _deliver_winner so every exception is observed.
+        # Streaming clients get the winner immediately, but losing wrapper
+        # slots are not part of the response: release them now instead of
+        # holding N slots for the whole generation. The task is awaited by
+        # _deliver_winner's finally so cleanup exceptions stay observable,
+        # including downstream cancellation and never-iterated responses.
+        self._loser_cleanup = asyncio.create_task(
+            self._cancel_lanes(exclude=lane)
+        )
         return StreamingResponse(
             self._deliver_winner(lane), media_type="text/event-stream"
         )
@@ -553,6 +563,8 @@ class PlaygroundRace:
                 elif completed and not client_cancelled:
                     self.router._note_route_result(lane.name, True, stage="stream")
         finally:
+            if self._loser_cleanup is not None:
+                await asyncio.shield(self._loser_cleanup)
             await asyncio.shield(self._cancel_lanes(exclude=lane))
 
     async def _all_finished(self) -> JSONResponse | StreamingResponse:
