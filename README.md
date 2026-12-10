@@ -1034,8 +1034,11 @@ There is no Dashboard racing UI or race-history view.
   and the reported in-use count raises effective occupancy while reservations
   the wrapper had already accepted are not counted twice. A sample is at most
   one health-cache interval stale (5 s), so admission stays conservative for
-  that window after a release; older wrappers without a queue block keep the
-  router-local counters and the historical capacity of 2. Direct wrapper
+  that window after a release: a local release never lowers the last reported
+  occupancy, and the baseline is snapshotted before a probe is dispatched so
+  reservations made while another probe is still in flight are counted as
+  new. Older wrappers without a queue block keep the router-local counters
+  and the historical capacity of 2. Direct wrapper
   clients still use the local semaphore, so cross-process admission is not a
   hard guarantee. Waiting averages count only completed or cancelled waits.
   `排队 N` therefore means those waiters inside that wrapper — pinned `@node`

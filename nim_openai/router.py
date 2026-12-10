@@ -171,7 +171,11 @@ class RouterBackend:
         self._instance_states: dict[str, dict[str, Any]] = {}
         # Router reservations already reflected in a wrapper's reported
         # queue.in_use sample, used to avoid counting the same slot twice.
+        # The baseline is snapshotted before a probe is dispatched; the
+        # per-node generation drops older concurrent probe results.
         self._wrapper_baseline: dict[str, int] = {}
+        self._health_generation = 0
+        self._wrapper_probe_generation: dict[str, int] = {}
         self._probe_dispatch: dict[str, float] = {}
         self._probe_attempts: dict[str, asyncio.Task[None]] = {}
         self._probes: dict[str, dict[str, Any]] = {}
@@ -877,7 +881,13 @@ class RouterBackend:
         return result
 
     async def _healthy_instances(self, names: list[str]) -> set[str]:
-        """Probe candidates in parallel; cache successes, not failures."""
+        """Probe candidates in parallel; cache successes, not failures.
+
+        A wrapper's answer can only reflect reservations made before the
+        probe was dispatched, so the per-node reservation count is snapshotted
+        first and stored with the payload. Concurrent gathers are ordered by a
+        generation counter: an older probe never overwrites a newer sample.
+        """
         now = time.monotonic()
         due = [
             name for name in names
@@ -885,6 +895,10 @@ class RouterBackend:
             or now - self._health_cache[name][1] >= 5
         ]
         if due:
+            self._health_generation += 1
+            generation = self._health_generation
+            baselines = {name: self._reserved(name) for name in due}
+
             async def probe(name: str) -> tuple[str, bool, dict[str, Any]]:
                 inst = self.instances[name]
                 try:
@@ -900,14 +914,17 @@ class RouterBackend:
 
             checked = await asyncio.gather(*(probe(name) for name in due))
             for name, ok, payload in checked:
+                if generation < self._wrapper_probe_generation.get(name, 0):
+                    # A newer gather already published this node's sample and
+                    # its matching reservation baseline.
+                    continue
+                self._wrapper_probe_generation[name] = generation
                 if ok:
                     self._health_cache[name] = (True, now)
                     self._instance_states[name] = payload
                     queue = payload.get("queue")
                     if isinstance(queue, dict):
-                        # Any reservation made after this answer is new work
-                        # on top of the reported in_use.
-                        self._wrapper_baseline[name] = self._reserved(name)
+                        self._wrapper_baseline[name] = baselines[name]
                     else:
                         self._wrapper_baseline.pop(name, None)
                 else:
@@ -947,9 +964,12 @@ class RouterBackend:
         The wrapper publishes its own ``queue.in_use`` in the same ``/health``
         payload the router already probes. It includes the requests this
         router sent, so the two counters overlap: only reservations made after
-        that sample are added on top. A node whose wrapper reports waiters is
-        full regardless of the arithmetic (see ``_slot_free``); an older
-        wrapper without a queue block keeps the historical router counters.
+        that sample are added on top. The observed occupancy is never lowered
+        by a local release: the wrapper frees its slot on its own schedule, so
+        until a fresh sample arrives the last reported in_use still stands. A
+        node whose wrapper reports waiters is full regardless of the
+        arithmetic (see ``_slot_free``); an older wrapper without a queue
+        block keeps the historical router counters.
         """
         if name.startswith("opencode-go/"):
             leaf = self.opencode_go._leaves.get(name)
@@ -962,7 +982,7 @@ class RouterBackend:
         baseline = self._wrapper_baseline.get(name)
         if baseline is None:
             return max(reserved, in_use)
-        return max(reserved, max(0, in_use + reserved - baseline))
+        return max(reserved, in_use + max(0, reserved - baseline))
 
     def _slot_free(self, name: str) -> bool:
         """True when a new lane may be reserved without overfilling the wrapper."""
@@ -1780,6 +1800,15 @@ class RouterBackend:
             self.instances = discover_instances(self.cfg.router_instances_dir)
             self._health_cache = {
                 name: value for name, value in self._health_cache.items()
+                if name in self.instances
+            }
+            self._wrapper_baseline = {
+                name: value for name, value in self._wrapper_baseline.items()
+                if name in self.instances
+            }
+            self._wrapper_probe_generation = {
+                name: value
+                for name, value in self._wrapper_probe_generation.items()
                 if name in self.instances
             }
             for name in self.instances:
