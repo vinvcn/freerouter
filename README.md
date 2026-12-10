@@ -1031,14 +1031,19 @@ There is no Dashboard racing UI or race-history view.
   sends the next request to another free node or to the router queue instead
   of overfilling that wrapper. It also reads the published `in_use` and
   `queued`: a node whose wrapper reports any waiter is treated as saturated,
-  and the reported in-use count raises effective occupancy while reservations
-  the wrapper had already accepted are not counted twice. A sample is at most
-  one health-cache interval stale (5 s), so admission stays conservative for
-  that window after a release: a local release never lowers the last reported
-  occupancy, and the baseline is snapshotted before a probe is dispatched so
-  reservations made while another probe is still in flight are counted as
-  new. Older wrappers without a queue block keep the router-local counters
-  and the historical capacity of 2. Direct wrapper
+  and the reported in-use count raises effective occupancy. Effective
+  occupancy is the wrapper's last reported `in_use` plus every slot
+  reservation the router made after that `/health` probe was dispatched —
+  live or already released. Released reservations keep counting because a
+  cancelled race lane stays in the wrapper's semaphore until the wrapper
+  observes the disconnect (and while it retries upstream capacity errors),
+  which can outlast the next selection. A local release never lowers the
+  last reported occupancy, and each node's reservation mark is snapshotted
+  before the probe is dispatched, so lanes admitted while another probe is
+  still in flight are counted as new. The cost is conservative admission for
+  at most one health-cache interval (5 s) after a lane completes. Older
+  wrappers without a queue block keep the router-local counters and the
+  historical capacity of 2. Direct wrapper
   clients still use the local semaphore, so cross-process admission is not a
   hard guarantee. Waiting averages count only completed or cancelled waits.
   `排队 N` therefore means those waiters inside that wrapper — pinned `@node`
