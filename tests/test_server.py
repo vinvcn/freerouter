@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 
 import httpx
 import pytest
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
@@ -976,3 +977,33 @@ async def test_chat_rejects_untrusted_request_id_shape() -> None:
     request_id = response.headers["x-request-id"]
     assert request_id != "req-../../forged log line"
     assert request_id.startswith("req-") and len(request_id) == 16
+
+
+@pytest.mark.asyncio
+async def test_router_ignores_client_supplied_request_id() -> None:
+    class CapturingRouter(FakeBackend):
+        is_router = True
+        request_id: str | None = None
+
+        async def proxy_chat(
+            self, body, *, started=None, session=None, race_canary=False,
+            request_id=None,
+        ):
+            self.request_id = request_id
+            return JSONResponse({"id": "chatcmpl-test", "choices": []})
+
+    backend = CapturingRouter()
+    client, _ = make_client(backend=backend)
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"x-request-id": "req-abcdef123456"},
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    assert backend.request_id is not None
+    assert backend.request_id != "req-abcdef123456"
+    assert re.fullmatch(r"req-[0-9a-f]{12}", backend.request_id)

@@ -40,6 +40,11 @@ _REQUEST_ID_RE = re.compile(r"^req-[0-9a-f]{6,32}$")
 
 
 def _request_id(request: Request) -> str:
+    # The Router terminates external traffic: a client must never choose the
+    # id used for its race/log correlation. Only a wrapper may adopt the id
+    # the Router put on an internal lane request.
+    if getattr(request.app.state.backend, "is_router", False):
+        return f"req-{uuid.uuid4().hex[:12]}"
     incoming = request.headers.get("x-request-id", "")
     if _REQUEST_ID_RE.fullmatch(incoming):
         return incoming

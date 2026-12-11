@@ -1515,3 +1515,22 @@ async def test_unexpected_lane_fault_increments_internal_error(tmp_path, monkeyp
         await eventually(lambda: sum(app.backend._inflight.values()) == 0)
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_upstream_sse_is_not_internal_error(tmp_path, monkeypatch) -> None:
+    malformed = b'data: {"choices":\n\n'
+    transport = LaneTransport()
+    for label in ("first", "second"):
+        plan = transport.add(LanePlan(label, [malformed, DONE]))
+        plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(canary="1")
+        assert response.status_code == 502
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["error_counts"]["upstream_error"] == 1
+    finally:
+        await app.close()

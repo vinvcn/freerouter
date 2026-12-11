@@ -71,7 +71,13 @@ def _is_internal_fault(exc: BaseException) -> bool:
     """
     return not isinstance(
         exc,
-        (asyncio.CancelledError, httpx.HTTPError, OpenAIError, OSError, TimeoutError),
+        (
+            asyncio.CancelledError, httpx.HTTPError, OpenAIError, OSError,
+            TimeoutError,
+            # Expected upstream data faults: malformed JSON/UTF-8 is an
+            # upstream failure, not a race bug, so it must not trip race_guard.
+            json.JSONDecodeError, UnicodeDecodeError,
+        ),
     )
 
 
