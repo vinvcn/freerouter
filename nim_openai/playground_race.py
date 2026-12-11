@@ -654,9 +654,9 @@ class PlaygroundRace:
                 self.router._race_client_cancelled(self.model)
                 raise
             except Exception as exc:
+                # This exception is re-raised into _race_track_stream, which
+                # classifies it exactly once. Counting here would double count.
                 error_text = f"{type(exc).__name__}: {exc}"
-                if _is_internal_fault(exc):
-                    self.router._race_internal_error(self.model)
                 raise
             finally:
                 close = lane.close_after_success if completed and not client_cancelled and error_text is None else lane.close_http

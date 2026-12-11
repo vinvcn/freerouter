@@ -146,10 +146,17 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         details = usage.get("completion_tokens_details") or {}
         if not isinstance(details, dict):
             details = {}
+
+        def count(value: Any) -> int:
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
         return (
-            int(usage.get("prompt_tokens") or 0),
-            int(usage.get("completion_tokens") or 0),
-            int(details.get("reasoning_tokens") or 0),
+            count(usage.get("prompt_tokens")),
+            count(usage.get("completion_tokens")),
+            count(details.get("reasoning_tokens")),
         )
 
     def _log_release(
@@ -167,24 +174,24 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             return
         try:
             queue = snapshot()
+            completion_tokens = None
+            if isinstance(usage, dict):
+                completion_tokens = _usage_tokens(usage)[1]
+            log.info(
+                "wrapper request complete request_id=%s model=%s status=%s "
+                "duration_ms=%.1f queue_wait_ms=%s in_use=%s releases_total=%s "
+                "completion_tokens=%s",
+                request_id,
+                request_model or "-",
+                status,
+                (time.perf_counter() - started) * 1000,
+                round(queue_wait_ms, 1) if queue_wait_ms is not None else "-",
+                queue.get("in_use", "-"),
+                queue.get("releases_total", "-"),
+                completion_tokens if completion_tokens is not None else "-",
+            )
         except Exception:  # noqa: BLE001 - logging must never fail a request
-            queue = {}
-        completion_tokens = None
-        if isinstance(usage, dict):
-            completion_tokens = _usage_tokens(usage)[1]
-        log.info(
-            "wrapper request complete request_id=%s model=%s status=%s "
-            "duration_ms=%.1f queue_wait_ms=%s in_use=%s releases_total=%s "
-            "completion_tokens=%s",
-            request_id,
-            request_model or "-",
-            status,
-            (time.perf_counter() - started) * 1000,
-            round(queue_wait_ms, 1) if queue_wait_ms is not None else "-",
-            queue.get("in_use", "-"),
-            queue.get("releases_total", "-"),
-            completion_tokens if completion_tokens is not None else "-",
-        )
+            return
 
     def _finish(
         status: str,

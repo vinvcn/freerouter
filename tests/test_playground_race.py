@@ -1534,3 +1534,56 @@ async def test_malformed_upstream_sse_is_not_internal_error(tmp_path, monkeypatc
         assert metrics["error_counts"]["upstream_error"] == 1
     finally:
         await app.close()
+
+
+BAD_USAGE = event(usage={
+    "prompt_tokens": 1, "completion_tokens": "bad", "total_tokens": 2,
+})
+
+
+@pytest.mark.asyncio
+async def test_streaming_malformed_usage_is_not_internal_error(
+    tmp_path, monkeypatch,
+) -> None:
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), BAD_USAGE, DONE]))
+    winner.release.set()
+    transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(canary="1")
+        assert response.status_code == 200
+        assert response.content == content("winner") + BAD_USAGE + DONE
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["completed_total"] == 1
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 1
+        assert routing["completion_tokens_total"] == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_non_stream_malformed_usage_is_not_internal_error(
+    tmp_path, monkeypatch,
+) -> None:
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), BAD_USAGE, DONE]))
+    winner.release.set()
+    transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(stream=False, canary="1")
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "winner"
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["completed_total"] == 1
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 1
+        assert routing["completion_tokens_total"] == 0
+    finally:
+        await app.close()

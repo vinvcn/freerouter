@@ -2776,6 +2776,8 @@ async def test_routing_metrics_expose_wrapper_queue_state(
             "queue": {
                 "max_concurrency": 5, "in_use": 3, "queued": 2,
                 "queue_waits_total": 7, "queue_wait_ms_avg": 12.5,
+                "releases_total": 4, "slot_hold_samples_total": 3,
+                "slot_hold_ms_avg": 12.5,
             },
         }),
         "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
@@ -2788,6 +2790,7 @@ async def test_routing_metrics_expose_wrapper_queue_state(
     assert router.routing_metrics()["wrapper_queue_totals"] == {
         "in_use": 0, "queued": 0, "nodes": 0, "nodes_queued": 0,
         "queue_waits_total": 0, "releases_total": 0,
+        "slot_hold_samples_total": 0, "slot_hold_ms_avg": 0.0,
     }
     router._health_cache = {name: (True, 0.0) for name in router.instances}
     await router._healthy_instances(sorted(router.instances))
@@ -2795,12 +2798,17 @@ async def test_routing_metrics_expose_wrapper_queue_state(
     assert metrics["wrapper_queue"]["kimi-k3.1-pro-ph01"] == {
         "in_use": 3, "queued": 2, "max_concurrency": 5,
         "queue_waits_total": 7, "queue_wait_ms_avg": 12.5,
-        "releases_total": 0,
+        "releases_total": 4, "slot_hold_samples_total": 3,
+        "slot_hold_ms_avg": 12.5,
     }
     assert metrics["wrapper_queue"]["kimi-k3.1-pro-vietnam01"]["queued"] == 0
+    assert metrics["wrapper_queue"]["kimi-k3.1-pro-vietnam01"][
+        "slot_hold_samples_total"
+    ] == 0
     assert metrics["wrapper_queue_totals"] == {
         "in_use": 3, "queued": 2, "nodes": 2, "nodes_queued": 1,
-        "queue_waits_total": 7, "releases_total": 0,
+        "queue_waits_total": 7, "releases_total": 4,
+        "slot_hold_samples_total": 3, "slot_hold_ms_avg": 12.5,
     }
 
 
