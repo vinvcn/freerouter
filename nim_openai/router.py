@@ -1630,14 +1630,32 @@ class RouterBackend:
                 self._probe_loop(), name="nim-model-probes"
             )
 
+    @staticmethod
+    def _token_count(value: Any) -> int:
+        """Coerce an upstream token field without trusting its type.
+
+        Usage is upstream-controlled data: a malformed value must not raise
+        into the race (where it would look like an internal fault) or crash an
+        otherwise valid completion.
+        """
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def _record_usage(self, payload: Any) -> None:
         usage = payload.get("usage") if isinstance(payload, dict) else None
         if not isinstance(usage, dict):
             return
-        self._prompt_tokens_total += int(usage.get("prompt_tokens") or 0)
-        self._completion_tokens_total += int(usage.get("completion_tokens") or 0)
-        details = usage.get("prompt_tokens_details") or {}
-        self._cached_tokens_total += int(details.get("cached_tokens") or 0)
+        self._prompt_tokens_total += self._token_count(usage.get("prompt_tokens"))
+        self._completion_tokens_total += self._token_count(
+            usage.get("completion_tokens")
+        )
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            self._cached_tokens_total += self._token_count(
+                details.get("cached_tokens")
+            )
 
     def _observe_sse(self, chunk: bytes) -> str | None:
         error: str | None = None
@@ -1661,10 +1679,12 @@ class RouterBackend:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Per-node wrapper admission plus a stable fleet aggregate."""
         per_node: dict[str, Any] = {}
-        totals: dict[str, int] = {
+        totals: dict[str, Any] = {
             "in_use": 0, "queued": 0, "nodes": 0,
-            "nodes_queued": 0, "queue_waits_total": 0,
+            "nodes_queued": 0, "queue_waits_total": 0, "releases_total": 0,
+            "slot_hold_samples_total": 0, "slot_hold_ms_avg": 0.0,
         }
+        hold_ms_total = 0.0
         for name in sorted(self.instances):
             queue = self._wrapper_queue(name)
             if queue is None:
@@ -1672,24 +1692,42 @@ class RouterBackend:
             in_use = self._queue_count(queue, "in_use")
             queued = self._queue_count(queue, "queued")
             waits = self._queue_count(queue, "queue_waits_total")
+            releases = self._queue_count(queue, "releases_total")
+            hold_samples = self._queue_count(queue, "slot_hold_samples_total")
             try:
                 average = max(
                     0.0, round(float(queue.get("queue_wait_ms_avg") or 0.0), 1),
                 )
             except (TypeError, ValueError):
                 average = 0.0
+            try:
+                hold_average = max(
+                    0.0, float(queue.get("slot_hold_ms_avg") or 0.0),
+                )
+            except (TypeError, ValueError):
+                hold_average = 0.0
             per_node[name] = {
                 "in_use": in_use,
                 "queued": queued,
                 "max_concurrency": self._capacity(name),
                 "queue_waits_total": waits,
                 "queue_wait_ms_avg": average,
+                "releases_total": releases,
+                "slot_hold_samples_total": hold_samples,
+                "slot_hold_ms_avg": round(hold_average, 1),
             }
             totals["in_use"] += in_use
             totals["queued"] += queued
             totals["nodes"] += 1
             totals["nodes_queued"] += 1 if queued else 0
             totals["queue_waits_total"] += waits
+            totals["releases_total"] += releases
+            totals["slot_hold_samples_total"] += hold_samples
+            hold_ms_total += hold_average * hold_samples
+        if totals["slot_hold_samples_total"]:
+            totals["slot_hold_ms_avg"] = round(
+                hold_ms_total / totals["slot_hold_samples_total"], 1,
+            )
         return per_node, totals
 
     def routing_metrics(self) -> dict[str, Any]:
@@ -1849,6 +1887,7 @@ class RouterBackend:
         started: float | None = None,
         session: str | None = None,
         race_canary: bool | None = False,
+        request_id: str | None = None,
     ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
@@ -1873,7 +1912,10 @@ class RouterBackend:
                 selected = await self._select_race_lanes(
                     body, race_lanes, admission=race_admission,
                 )
-                response = await race_playground(self, body, selected, started=started)
+                response = await race_playground(
+                    self, body, selected, started=started,
+                    request_id=request_id,
+                )
                 if isinstance(response, StreamingResponse):
                     response.body_iterator = self._race_track_stream(
                         model, response.body_iterator, response.status_code,
@@ -2304,6 +2346,14 @@ class RouterBackend:
         metrics = self._race_model_metrics(model)
         metrics["error_counts"][category] = metrics["error_counts"].get(category, 0) + 1
 
+    def _race_internal_error(self, model: str) -> None:
+        """Count a race-internal fault that a lane otherwise swallows.
+
+        Expected cancellation, loser cleanup, and upstream transport failures
+        must not call this; race_guard watches the resulting counter.
+        """
+        self._race_record_error(model, "internal_error")
+
     def _race_record_cleanup_failure(self, model: str) -> None:
         self._race_model_metrics(model)["cleanup_failures_total"] += 1
 
@@ -2311,7 +2361,7 @@ class RouterBackend:
         return self._playground_race_models.setdefault(model, {
             "active_races": 0, "active_lanes": 0, "cleanup_failures_total": 0,
             "accepted_total": 0, "completed_total": 0, "errors_total": 0,
-            "queue_timeouts_total": 0, "error_counts": {},
+            "queue_timeouts_total": 0, "error_counts": {"internal_error": 0},
             "requests_total": 0, "attempts_total": 0,
             "winner_selected_total": 0, "losers_cancelled_total": 0,
             "all_failed_total": 0, "client_cancelled_total": 0,

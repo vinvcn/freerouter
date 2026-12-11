@@ -28,7 +28,7 @@ class FakeBackend:
     async def open_stream(self, req):  # pragma: no cover - not used here
         raise AssertionError("not used")
 
-    async def complete(self, req):  # pragma: no cover - not used here
+    async def complete(self, req, *, timings=None):  # pragma: no cover - not used here
         raise AssertionError("not used")
 
     async def close(self) -> None:

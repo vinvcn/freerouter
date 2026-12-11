@@ -59,6 +59,26 @@ class RaceRouter(Protocol):
     def _race_client_cancelled(self, model: str) -> None: ...
     def _race_lane_closed(self, model: str) -> None: ...
     def _race_record_cleanup_failure(self, model: str) -> None: ...
+    def _race_internal_error(self, model: str) -> None: ...
+
+
+def _is_internal_fault(exc: BaseException) -> bool:
+    """True for race faults that are not expected transport/cancel outcomes.
+
+    Upstream HTTP and timeout errors surface as ``httpx.HTTPError`` or
+    ``OpenAIError``; client disconnects are ``CancelledError``. Anything else
+    escaping a lane is a race-internal bug worth counting for race_guard.
+    """
+    return not isinstance(
+        exc,
+        (
+            asyncio.CancelledError, httpx.HTTPError, OpenAIError, OSError,
+            TimeoutError,
+            # Expected upstream data faults: malformed JSON/UTF-8 is an
+            # upstream failure, not a race bug, so it must not trip race_guard.
+            json.JSONDecodeError, UnicodeDecodeError,
+        ),
+    )
 
 
 @dataclass
@@ -96,6 +116,8 @@ class Lane:
     route_counted: bool = True
     cancel_requested: bool = False
     active: bool = False
+    request_id: str = ""
+    cancel_logged: bool = False
 
     def release(self) -> None:
         if self.reserved:
@@ -122,10 +144,15 @@ class Lane:
         finally:
             self.release()
 
-    async def cancel(self) -> None:
+    async def cancel(self, *, reason: str = "loser") -> None:
         """Cancellation is expected for losers and must not affect health."""
         if self.task is None and not self.reserved and self.closed:
             return
+        status = ""
+        if self.failed and self.error is not None:
+            status = f"{type(self.error).__name__}"
+            if isinstance(self.error, JSONResponse):
+                status = f"HTTP {self.error.status_code}"
         self.response = None
         self.error = None
         self.cancel_requested = True
@@ -137,6 +164,14 @@ class Lane:
         await self.close_http()
         self.release()
         self.task = None
+        if not self.cancel_logged:
+            self.cancel_logged = True
+            log.info(
+                "playground race loser cancelled request_id=%s model=%s "
+                "node=%s reason=%s status=%s",
+                self.request_id or "-", self.model, self.name, reason,
+                status or "-",
+            )
 
     async def close_after_success(self) -> None:
         try:
@@ -155,16 +190,20 @@ class PlaygroundRace:
         lanes: list[Lane],
         *,
         started: float,
+        request_id: str | None = None,
     ) -> None:
         self.router = router
         self.body = body
         self.lanes = lanes
         self.started = started
+        self.request_id = request_id or ""
         self.model = str(body.get("model") or "")
         self.aggregate = not body.get("stream")
         self.winner: Lane | None = None
         self.committed = False
         self.cancelled = False
+        self.usage: dict[str, Any] | None = None
+        self._finished = False
         # Winning a streaming race starts loser cancellation immediately;
         # _deliver_winner awaits it so every cleanup exception is observed.
         self._loser_cleanup: asyncio.Task[None] | None = None
@@ -176,6 +215,11 @@ class PlaygroundRace:
             self.payload["stream_options"] = options
 
     async def run(self) -> JSONResponse | StreamingResponse:
+        log.info(
+            "playground race start request_id=%s model=%s lanes=%d nodes=%s",
+            self.request_id or "-", self.model, len(self.lanes),
+            [lane.name for lane in self.lanes],
+        )
         try:
             for lane in self.lanes:
                 lane.task = asyncio.create_task(
@@ -219,12 +263,14 @@ class PlaygroundRace:
             if not self.cancelled:
                 self.cancelled = True
                 self.router._race_client_cancelled(self.model)
-            await self._cancel_lanes()
+            self._finish("client_cancel")
+            await self._cancel_lanes(reason="client_cancel")
             if not self.committed:
                 self.router._race_rollback(self.lanes)
             raise
-        except BaseException:
-            await self._cancel_lanes()
+        except BaseException as exc:
+            self._finish("error", error=type(exc).__name__)
+            await self._cancel_lanes(reason="race_aborted")
             if not self.committed:
                 self.router._race_rollback(self.lanes)
             raise
@@ -232,13 +278,45 @@ class PlaygroundRace:
     def _lane_index(self, task: asyncio.Task[Any]) -> int:
         return next(lane.index for lane in self.lanes if lane.task is task)
 
+    def _observe_usage(self, usage: Any) -> None:
+        if isinstance(usage, dict):
+            self.usage = usage
+
+    def _completion_tokens(self) -> int | None:
+        if not isinstance(self.usage, dict):
+            return None
+        try:
+            return int(self.usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _finish(self, status: str, *, error: str | None = None) -> None:
+        """Emit exactly one terminal race line for this request."""
+        if self._finished:
+            return
+        self._finished = True
+        tokens = self._completion_tokens()
+        log.info(
+            "playground race finish request_id=%s model=%s status=%s "
+            "duration_ms=%.1f completion_tokens=%s%s",
+            self.request_id or "-", self.model, status,
+            (time.perf_counter() - self.started) * 1000,
+            tokens if tokens is not None else "-",
+            f" error={error}" if error else "",
+        )
+
     async def _run_lane(self, lane: Lane) -> None:
         while True:
             lane.attempts += 1
             self.router._race_record_attempt(self.model, lane.name)
             lane.active = True
             lane.cm = self.router._get_client().stream(
-                "POST", lane.inst["url"] + "/v1/chat/completions", json=self.payload
+                "POST", lane.inst["url"] + "/v1/chat/completions",
+                json=self.payload,
+                headers=(
+                    {"x-request-id": self.request_id}
+                    if self.request_id else None
+                ),
             )
             lane.closed = False
             try:
@@ -247,6 +325,8 @@ class PlaygroundRace:
                 if isinstance(exc, asyncio.CancelledError):
                     await lane.close_http()
                     raise
+                if _is_internal_fault(exc):
+                    self.router._race_internal_error(self.model)
                 if isinstance(exc, httpx.TimeoutException):
                     error = upstream_timeout_error(
                         exc,
@@ -294,7 +374,15 @@ class PlaygroundRace:
                             self.body, excluded
                         )
                     if replacement is not None:
+                        original_node = lane.name
                         lane.name, lane.inst = replacement
+                        log.info(
+                            "playground race replacement request_id=%s "
+                            "model=%s original_node=%s replacement_node=%s "
+                            "reason=upstream_capacity",
+                            self.request_id or "-", self.model,
+                            original_node, lane.name,
+                        )
                         lane.reserved = True
                         lane.response = None
                         lane.error = None
@@ -371,6 +459,8 @@ class PlaygroundRace:
                         connect_timeout=self.router.cfg.connect_timeout,
                         stage="stream response",
                     )
+                if _is_internal_fault(exc):
+                    self.router._race_internal_error(self.model)
                 lane.active_error = True
                 lane.failed = True
                 lane.error = exc
@@ -435,6 +525,12 @@ class PlaygroundRace:
         self.router._race_commit(self.model, self.lanes, lane)
         self.router._race_winner(self.model, lane, elapsed_ms)
         losers = [loser for loser in self.lanes if loser is not lane]
+        log.info(
+            "playground race winner request_id=%s model=%s node=%s "
+            "ttft_ms=%.1f losers=%s",
+            self.request_id or "-", self.model, lane.name, elapsed_ms,
+            [loser.name for loser in losers],
+        )
         if self.aggregate:
             cancellation = asyncio.gather(
                 *(loser.cancel() for loser in losers), return_exceptions=True,
@@ -463,6 +559,7 @@ class PlaygroundRace:
                 pass
             result = collector.finish()
             self.router._record_usage(result)
+            self._observe_usage(result.get("usage"))
             self.router._note_route_result(lane.name, True, stage="request")
             lane.aggregate_result = JSONResponse(result)
         except Exception as exc:
@@ -473,6 +570,8 @@ class PlaygroundRace:
                     connect_timeout=self.router.cfg.connect_timeout,
                     stage="non-streaming response",
                 )
+            if _is_internal_fault(exc):
+                self.router._race_internal_error(self.model)
             self.router._note_route_result(
                 lane.name, False, error=str(exc), stage="request"
             )
@@ -492,7 +591,8 @@ class PlaygroundRace:
             if not self.cancelled:
                 self.cancelled = True
                 self.router._race_client_cancelled(self.model)
-            await self._cancel_lanes()
+            self._finish("client_cancel")
+            await self._cancel_lanes(reason="client_cancel")
             raise
         finally:
             await asyncio.gather(
@@ -500,10 +600,12 @@ class PlaygroundRace:
                 return_exceptions=True,
             )
         if lane.aggregate_result is not None:
+            self._finish("ok")
             return lane.aggregate_result
         error = lane.error
         if isinstance(error, BaseException) and not isinstance(error, Exception):
             raise error
+        self._finish("error", error=type(error).__name__ if error else None)
         if isinstance(error, OpenAIError):
             return JSONResponse(error.to_dict(), status_code=error.status_code)
         return JSONResponse(
@@ -526,6 +628,7 @@ class PlaygroundRace:
             for event in events:
                 sse_error, usage = observe_sse_event(event)
                 if usage is not None:
+                    self._observe_usage(usage)
                     self.router._record_usage({"usage": usage})
                 if sse_error and error_text is None:
                     error_text = sse_error
@@ -551,6 +654,8 @@ class PlaygroundRace:
                 self.router._race_client_cancelled(self.model)
                 raise
             except Exception as exc:
+                # This exception is re-raised into _race_track_stream, which
+                # classifies it exactly once. Counting here would double count.
                 error_text = f"{type(exc).__name__}: {exc}"
                 raise
             finally:
@@ -565,7 +670,18 @@ class PlaygroundRace:
         finally:
             if self._loser_cleanup is not None:
                 await asyncio.shield(self._loser_cleanup)
-            await asyncio.shield(self._cancel_lanes(exclude=lane))
+            await asyncio.shield(
+                self._cancel_lanes(
+                    exclude=lane,
+                    reason="client_cancel" if client_cancelled else "loser",
+                )
+            )
+            if client_cancelled:
+                self._finish("client_cancel")
+            elif error_text is not None or not completed:
+                self._finish("error", error=error_text)
+            else:
+                self._finish("ok")
 
     async def _all_finished(self) -> JSONResponse | StreamingResponse:
         await asyncio.gather(
@@ -580,6 +696,12 @@ class PlaygroundRace:
                     self.router._race_rollback_attempt(lane)
             self.router._race_empty_fallback(self.model, first)
             self.router._race_commit(self.model, self.lanes, first)
+            log.info(
+                "playground race winner request_id=%s model=%s node=%s "
+                "ttft_ms=- losers=%s reason=empty_fallback",
+                self.request_id or "-", self.model, first.name,
+                [lane.name for lane in self.lanes if lane is not first],
+            )
             for lane in self.lanes:
                 if lane is not first:
                     await lane.close_http()
@@ -589,6 +711,7 @@ class PlaygroundRace:
             return StreamingResponse(
                 self._deliver_winner(first), media_type="text/event-stream"
             )
+        self._finish("all_failed")
         return self._failed_response()
 
     async def _aggregate_empty(self, lane: Lane) -> JSONResponse:
@@ -598,9 +721,14 @@ class PlaygroundRace:
                 pass
             result = collector.finish()
             self.router._record_usage(result)
+            self._observe_usage(result.get("usage"))
             self.router._note_route_result(lane.name, True, stage="request")
+            self._finish("ok")
             return JSONResponse(result)
         except Exception as exc:
+            if _is_internal_fault(exc):
+                self.router._race_internal_error(self.model)
+            self._finish("error", error=type(exc).__name__)
             self.router._note_route_result(
                 lane.name, False, error=str(exc), stage="request"
             )
@@ -633,12 +761,15 @@ class PlaygroundRace:
             status_code=502,
         )
 
-    async def _cancel_lanes(self, *, exclude: Lane | None = None) -> None:
+    async def _cancel_lanes(
+        self, *, exclude: Lane | None = None, reason: str = "loser",
+    ) -> None:
+        lanes = [lane for lane in self.lanes if lane is not exclude]
         results = await asyncio.gather(
-            *(lane.cancel() for lane in self.lanes if lane is not exclude),
+            *(lane.cancel(reason=reason) for lane in lanes),
             return_exceptions=True,
         )
-        for lane, result in zip((lane for lane in self.lanes if lane is not exclude), results):
+        for lane, result in zip(lanes, results):
             if isinstance(result, Exception):
                 log.error(
                     "Playground race loser cleanup failed model=%s node=%s: %s",
@@ -652,14 +783,18 @@ async def race_playground(
     lanes: list[tuple[str, dict[str, str], bool, bool]],
     *,
     started: float | None,
+    request_id: str | None = None,
 ) -> JSONResponse | StreamingResponse:
     """Public entry point; reservations were made atomically by the router."""
     request_started = time.perf_counter() if started is None else started
+    model = str(body.get("model") or "")
     objects = [
         Lane(
-            name, inst, str(body.get("model") or ""), router, body, index,
-            sticky=sticky, overflow=overflow,
+            name, inst, model, router, body, index,
+            sticky=sticky, overflow=overflow, request_id=request_id or "",
         )
         for index, (name, inst, sticky, overflow) in enumerate(lanes)
     ]
-    return await PlaygroundRace(router, body, objects, started=request_started).run()
+    return await PlaygroundRace(
+        router, body, objects, started=request_started, request_id=request_id,
+    ).run()

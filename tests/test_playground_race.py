@@ -67,6 +67,7 @@ class LanePlan:
     hold: asyncio.Event | None = None
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     read_index: int = 0
+    crash: BaseException | None = None
     prefix_complete: asyncio.Event = field(default_factory=asyncio.Event)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     context: FakeContext | None = None
@@ -83,6 +84,8 @@ class FakeUpstream:
             raise httpx.StreamConsumed()
         if self.plan.context is not None:
             self.plan.context.read_started = True
+        if self.plan.crash is not None:
+            raise self.plan.crash
         if self.status_code >= 400:
             return
         while self.plan.read_index < len(self.plan.events):
@@ -139,6 +142,7 @@ class LaneTransport:
     def __init__(self, *, close_error: Exception | None = None) -> None:
         self.plans: list[LanePlan] = []
         self.calls: list[tuple[str, dict[str, Any], LanePlan]] = []
+        self.headers: list[dict[str, Any] | None] = []
         self.health: dict[str, bool] = {}
         self.close_error = close_error
 
@@ -149,6 +153,7 @@ class LaneTransport:
     def stream(self, method: str, url: str, json: dict[str, Any], **kwargs: Any):
         plan = self.plans[len(self.calls)]
         self.calls.append((url, json, plan))
+        self.headers.append(kwargs.get("headers"))
         context = FakeContext(plan)
         if len(self.calls) == 1 and self.close_error is not None:
             context.close_error = self.close_error
@@ -1201,7 +1206,9 @@ async def test_all_fail_prefers_capacity_over_last_real_error(tmp_path, monkeypa
         assert metrics["accepted_total"] == 1
         assert metrics["completed_total"] == 1
         assert metrics["errors_total"] == 1
-        assert metrics["error_counts"] == {"upstream_capacity": 1}
+        assert metrics["error_counts"] == {
+            "internal_error": 0, "upstream_capacity": 1,
+        }
         assert metrics["active_races"] == 0
         assert metrics["active_lanes"] == 0
         assert sum(app.backend._inflight.values()) == 0
@@ -1460,5 +1467,139 @@ async def test_winner_only_affinity_normal_routes_and_isolated_race_metrics(tmp_
         await eventually(lambda: app.backend.routing_metrics()["playground_race"]["losers_cancelled_total"] == 1)
         assert loser.context is not None and loser.context.closed == 1
         assert sum(app.backend._inflight.values()) == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_race_lanes_forward_the_router_request_id(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), USAGE, DONE]))
+    winner.release.set()
+    transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.backend.proxy_chat(
+            {
+                "model": KIMI,
+                "messages": [{"role": "user", "content": "one"}],
+                "stream": False,
+            },
+            race_canary=True,
+            request_id="req-abcdef123456",
+        )
+        assert response.status_code == 200
+        assert len(transport.headers) == len(transport.calls) == 2
+        assert all(
+            headers == {"x-request-id": "req-abcdef123456"}
+            for headers in transport.headers
+        )
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_lane_fault_increments_internal_error(tmp_path, monkeypatch) -> None:
+    transport = LaneTransport()
+    transport.add(LanePlan("first", crash=RuntimeError("race bug")))
+    transport.add(LanePlan("second", crash=RuntimeError("race bug")))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(canary="1")
+        assert response.status_code == 502
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"]["internal_error"] == 2
+        assert metrics["completed_total"] == 1
+        await eventually(lambda: sum(app.backend._inflight.values()) == 0)
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_upstream_sse_is_not_internal_error(tmp_path, monkeypatch) -> None:
+    malformed = b'data: {"choices":\n\n'
+    transport = LaneTransport()
+    for label in ("first", "second"):
+        plan = transport.add(LanePlan(label, [malformed, DONE]))
+        plan.release.set()
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(canary="1")
+        assert response.status_code == 502
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["error_counts"]["upstream_error"] == 1
+    finally:
+        await app.close()
+
+
+def bad_usage(completion_tokens: Any) -> bytes:
+    return event(usage={
+        "prompt_tokens": 1,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 2,
+    })
+
+
+BAD_COMPLETION_TOKENS = [
+    pytest.param("bad", id="string"),
+    pytest.param(float("inf"), id="non-finite"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_tokens", BAD_COMPLETION_TOKENS)
+async def test_streaming_malformed_usage_is_not_internal_error(
+    tmp_path, monkeypatch, completion_tokens,
+) -> None:
+    usage = bad_usage(completion_tokens)
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), usage, DONE]))
+    winner.release.set()
+    transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(canary="1")
+        assert response.status_code == 200
+        assert response.content == content("winner") + usage + DONE
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["completed_total"] == 1
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 1
+        assert routing["completion_tokens_total"] == 0
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_tokens", BAD_COMPLETION_TOKENS)
+async def test_non_stream_malformed_usage_is_not_internal_error(
+    tmp_path, monkeypatch, completion_tokens,
+) -> None:
+    usage = bad_usage(completion_tokens)
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), usage, DONE]))
+    winner.release.set()
+    transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        await app.enable()
+        response = await app.request(stream=False, canary="1")
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "winner"
+        if isinstance(completion_tokens, float):
+            # JSON cannot serialize infinity (allow_nan=False); sanitized to 0.
+            assert response.json()["usage"]["completion_tokens"] == 0
+        metrics = app.backend.playground_race_metrics()["models"][KIMI]
+        assert metrics["error_counts"].get("internal_error", 0) == 0
+        assert metrics["completed_total"] == 1
+        routing = (await app.metrics())["routing"]
+        assert routing["prompt_tokens_total"] == 1
+        assert routing["completion_tokens_total"] == 0
     finally:
         await app.close()
