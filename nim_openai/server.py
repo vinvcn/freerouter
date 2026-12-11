@@ -150,7 +150,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         def count(value: Any) -> int:
             try:
                 return int(value or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
 
         return (

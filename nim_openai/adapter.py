@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 
@@ -187,6 +188,21 @@ def _merge_tool_call(
         slot["function"]["arguments"] += function["arguments"]
 
 
+def _finite_value(value: Any) -> Any:
+    """Replace non-finite JSON numbers so a response can always serialize.
+
+    Upstream usage is untrusted; ``1e309`` parses as infinity, which
+    ``json.dumps(allow_nan=False)`` refuses even though the HTTP body parsed.
+    """
+    if isinstance(value, dict):
+        return {key: _finite_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_value(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    return value
+
+
 def aggregate_chunks(
     chunks: list[dict[str, Any]],
     *,
@@ -244,7 +260,7 @@ def aggregate_chunks(
         ],
     }
     if usage:
-        result["usage"] = usage
+        result["usage"] = _finite_value(usage)
     return result
 
 

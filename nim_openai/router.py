@@ -1640,7 +1640,7 @@ class RouterBackend:
         """
         try:
             return int(value or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
     def _record_usage(self, payload: Any) -> None:

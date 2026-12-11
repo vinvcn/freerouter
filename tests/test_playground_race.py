@@ -1536,17 +1536,28 @@ async def test_malformed_upstream_sse_is_not_internal_error(tmp_path, monkeypatc
         await app.close()
 
 
-BAD_USAGE = event(usage={
-    "prompt_tokens": 1, "completion_tokens": "bad", "total_tokens": 2,
-})
+def bad_usage(completion_tokens: Any) -> bytes:
+    return event(usage={
+        "prompt_tokens": 1,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 2,
+    })
+
+
+BAD_COMPLETION_TOKENS = [
+    pytest.param("bad", id="string"),
+    pytest.param(float("inf"), id="non-finite"),
+]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("completion_tokens", BAD_COMPLETION_TOKENS)
 async def test_streaming_malformed_usage_is_not_internal_error(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, completion_tokens,
 ) -> None:
+    usage = bad_usage(completion_tokens)
     transport = LaneTransport()
-    winner = transport.add(LanePlan("winner", [content("winner"), BAD_USAGE, DONE]))
+    winner = transport.add(LanePlan("winner", [content("winner"), usage, DONE]))
     winner.release.set()
     transport.add(LanePlan("loser", [content("loser")]))
     app = await make_race_app(tmp_path, monkeypatch, transport)
@@ -1554,7 +1565,7 @@ async def test_streaming_malformed_usage_is_not_internal_error(
         await app.enable()
         response = await app.request(canary="1")
         assert response.status_code == 200
-        assert response.content == content("winner") + BAD_USAGE + DONE
+        assert response.content == content("winner") + usage + DONE
         metrics = app.backend.playground_race_metrics()["models"][KIMI]
         assert metrics["error_counts"].get("internal_error", 0) == 0
         assert metrics["completed_total"] == 1
@@ -1566,11 +1577,13 @@ async def test_streaming_malformed_usage_is_not_internal_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("completion_tokens", BAD_COMPLETION_TOKENS)
 async def test_non_stream_malformed_usage_is_not_internal_error(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, completion_tokens,
 ) -> None:
+    usage = bad_usage(completion_tokens)
     transport = LaneTransport()
-    winner = transport.add(LanePlan("winner", [content("winner"), BAD_USAGE, DONE]))
+    winner = transport.add(LanePlan("winner", [content("winner"), usage, DONE]))
     winner.release.set()
     transport.add(LanePlan("loser", [content("loser")]))
     app = await make_race_app(tmp_path, monkeypatch, transport)
@@ -1579,6 +1592,9 @@ async def test_non_stream_malformed_usage_is_not_internal_error(
         response = await app.request(stream=False, canary="1")
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "winner"
+        if isinstance(completion_tokens, float):
+            # JSON cannot serialize infinity (allow_nan=False); sanitized to 0.
+            assert response.json()["usage"]["completion_tokens"] == 0
         metrics = app.backend.playground_race_metrics()["models"][KIMI]
         assert metrics["error_counts"].get("internal_error", 0) == 0
         assert metrics["completed_total"] == 1

@@ -2782,7 +2782,11 @@ async def test_routing_metrics_expose_wrapper_queue_state(
         }),
         "http://127.0.0.1:8001/health": FakeHTTPResponse(200, {
             "ok": True,
-            "queue": {"max_concurrency": 5, "in_use": 0, "queued": 0},
+            "queue": {
+                "max_concurrency": 5, "in_use": 0, "queued": 0,
+                "releases_total": 2, "slot_hold_samples_total": 2,
+                "slot_hold_ms_avg": 5.0,
+            },
         }),
     }
     router = healthy_router(tmp_path, monkeypatch, responses)
@@ -2804,11 +2808,13 @@ async def test_routing_metrics_expose_wrapper_queue_state(
     assert metrics["wrapper_queue"]["kimi-k3.1-pro-vietnam01"]["queued"] == 0
     assert metrics["wrapper_queue"]["kimi-k3.1-pro-vietnam01"][
         "slot_hold_samples_total"
-    ] == 0
+    ] == 2
     assert metrics["wrapper_queue_totals"] == {
         "in_use": 3, "queued": 2, "nodes": 2, "nodes_queued": 1,
-        "queue_waits_total": 7, "releases_total": 4,
-        "slot_hold_samples_total": 3, "slot_hold_ms_avg": 12.5,
+        "queue_waits_total": 7, "releases_total": 6,
+        "slot_hold_samples_total": 5,
+        # Sample-weighted: (12.5 * 3 + 5.0 * 2) / 5.
+        "slot_hold_ms_avg": 9.5,
     }
 
 

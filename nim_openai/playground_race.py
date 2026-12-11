@@ -287,7 +287,7 @@ class PlaygroundRace:
             return None
         try:
             return int(self.usage.get("completion_tokens") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _finish(self, status: str, *, error: str | None = None) -> None:
