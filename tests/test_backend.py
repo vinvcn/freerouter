@@ -195,6 +195,9 @@ async def test_queue_snapshot_tracks_waiting_and_released_slot() -> None:
     await second.close()
     snapshot = backend.queue_snapshot()
     assert snapshot["in_use"] == 0 and snapshot["free"] == 1
+    assert snapshot["releases_total"] == 2
+    assert snapshot["slot_hold_samples_total"] == 2
+    assert snapshot["slot_hold_ms_avg"] >= 0.0
 
 
 @pytest.mark.asyncio
@@ -278,6 +281,9 @@ async def test_health_reports_queue_snapshot() -> None:
         "queue_waits_total": 0,
         "queue_wait_samples_total": 0,
         "queue_wait_ms_avg": 0.0,
+        "releases_total": 0,
+        "slot_hold_samples_total": 0,
+        "slot_hold_ms_avg": 0.0,
     }
 
 

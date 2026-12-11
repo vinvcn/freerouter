@@ -106,7 +106,9 @@ class Backend(Protocol):
     async def open_stream(
         self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
     ) -> StreamHandle: ...
-    async def complete(self, req: ChatRequest) -> dict[str, Any]: ...
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
 
@@ -133,6 +135,12 @@ class PlaygroundBackend:
         self._queue_waits_total = 0
         self._queue_wait_samples_total = 0
         self._queue_wait_ms_total = 0.0
+        # Slot releases are cumulative: the router can prove a wrapper frees
+        # capacity instead of inferring it from an in_use gauge that may be
+        # sampled before or after the release.
+        self._releases_total = 0
+        self._slot_hold_ms_total = 0.0
+        self._slot_hold_samples_total = 0
         self._freezer: IdleFreezer | None = None
         if cfg.freeze_idle:
             self._freezer = IdleFreezer(
@@ -178,9 +186,20 @@ class PlaygroundBackend:
             self._queue_wait_samples_total += 1
         return waited_ms
 
-    def _release_slot(self) -> None:
-        """Return one local in-flight slot to the semaphore."""
+    def _release_slot(self, *, held_since: float | None = None) -> None:
+        """Return one local in-flight slot to the semaphore.
+
+        ``held_since`` is the monotonic acquisition time when the caller owns
+        it; without it the release is still counted but contributes no hold
+        sample.
+        """
         self._slots_in_use = max(0, self._slots_in_use - 1)
+        self._releases_total += 1
+        if held_since is not None:
+            self._slot_hold_ms_total += (
+                time.perf_counter() - held_since
+            ) * 1000
+            self._slot_hold_samples_total += 1
         self._semaphore.release()
 
     def queue_snapshot(self) -> dict[str, Any]:
@@ -198,6 +217,15 @@ class PlaygroundBackend:
                     1,
                 )
                 if self._queue_wait_samples_total else 0.0
+            ),
+            "releases_total": self._releases_total,
+            "slot_hold_samples_total": self._slot_hold_samples_total,
+            "slot_hold_ms_avg": (
+                round(
+                    self._slot_hold_ms_total / self._slot_hold_samples_total,
+                    1,
+                )
+                if self._slot_hold_samples_total else 0.0
             ),
         }
 
@@ -285,7 +313,9 @@ class PlaygroundBackend:
                         include_usage=include_usage,
                         expose_reasoning=self.cfg.expose_reasoning,
                         model=req.model,
-                        release=self._release_slot,
+                        release=lambda: self._release_slot(
+                            held_since=acquired_slot,
+                        ),
                         timings={
                             key: value for key, value in stage_timings.items()
                             if isinstance(value, (int, float))
@@ -298,14 +328,16 @@ class PlaygroundBackend:
                 raise last_error
             raise RuntimeError("unreachable")
         except BaseException:
-            self._release_slot()
+            self._release_slot(held_since=acquired_slot)
             raise
         finally:
             if self._freezer is not None and handle is None:
                 await self._freezer.done()
 
-    async def complete(self, req: ChatRequest) -> dict[str, Any]:
-        handle = await self.open_stream(req)
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        handle = await self.open_stream(req, timings=timings)
         chunks: list[dict[str, Any]] = []
         async for chunk in handle.chunks():
             chunks.append(chunk)
@@ -373,8 +405,10 @@ class NimBackend:
             model=req.model,
         )
 
-    async def complete(self, req: ChatRequest) -> dict[str, Any]:
-        handle = await self.open_stream(req)
+    async def complete(
+        self, req: ChatRequest, *, timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        handle = await self.open_stream(req, timings=timings)
         chunks: list[dict[str, Any]] = []
         async for chunk in handle.chunks():
             chunks.append(chunk)

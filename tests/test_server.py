@@ -86,7 +86,7 @@ class FakeBackend:
         self.handle = FakeHandle()
         return self.handle
 
-    async def complete(self, req):
+    async def complete(self, req, *, timings=None):
         return {
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -347,7 +347,7 @@ async def test_metrics_records_stream_incrementally() -> None:
 @pytest.mark.asyncio
 async def test_metrics_records_non_stream_reasoning_usage() -> None:
     class ReasoningBackend(FakeBackend):
-        async def complete(self, req):
+        async def complete(self, req, *, timings=None):
             result = await super().complete(req)
             result["usage"] = {
                 "prompt_tokens": 11,
@@ -376,7 +376,7 @@ async def test_metrics_records_non_stream_reasoning_usage() -> None:
 @pytest.mark.asyncio
 async def test_non_stream_without_usage_is_not_a_zero_token_sample() -> None:
     class NoUsageBackend(FakeBackend):
-        async def complete(self, req):
+        async def complete(self, req, *, timings=None):
             result = await super().complete(req)
             result.pop("usage")
             return result
@@ -455,7 +455,7 @@ class SuccessfulStreamingRouter(FakeBackend):
         super().__init__()
         self.chunks = chunks
 
-    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
+    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False, request_id=None):
         async def original_stream():
             for chunk in self.chunks:
                 yield chunk
@@ -624,7 +624,7 @@ async def test_metrics_counts_stream_when_received_not_when_headers_arrive() -> 
             self.slow_started = asyncio.Event()
             self.slow_release = asyncio.Event()
 
-        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
+        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False, request_id=None):
             async def stream():
                 self.slow_started.set()
                 await self.slow_release.wait()
@@ -754,7 +754,7 @@ async def test_client_cannot_spoof_monitor_probe_metrics_bypass() -> None:
 class FakeRouterBackend(FakeBackend):
     is_router = True
 
-    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
+    async def proxy_chat(self, body, *, started=None, session=None, race_canary=False, request_id=None):
         from starlette.responses import JSONResponse
 
         return JSONResponse(
@@ -863,7 +863,7 @@ async def test_cancelled_tracked_stream_is_not_a_completed_request() -> None:
     class StreamingRouter(FakeBackend):
         is_router = True
 
-        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False):
+        async def proxy_chat(self, body, *, started=None, session=None, race_canary=False, request_id=None):
             async def original_stream():
                 yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
                 yield b"data: [DONE]\n\n"
@@ -942,3 +942,37 @@ async def test_router_non_stream_error_counts_as_error() -> None:
     assert snapshot["requests_total"] == 1
     assert snapshot["errors_total"] == 1
     assert "model_disabled" in (snapshot["last_error"] or "")
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_router_supplied_request_id_when_valid() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"x-request-id": "req-abcdef123456"},
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    assert response.headers["x-request-id"] == "req-abcdef123456"
+
+
+@pytest.mark.asyncio
+async def test_chat_rejects_untrusted_request_id_shape() -> None:
+    client, _ = make_client()
+    async with client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"x-request-id": "req-../../forged log line"},
+            json={
+                "model": "playground/moonshotai/kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    request_id = response.headers["x-request-id"]
+    assert request_id != "req-../../forged log line"
+    assert request_id.startswith("req-") and len(request_id) == 16

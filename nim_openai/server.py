@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -30,6 +31,19 @@ from .sse import (
 
 
 log = logging.getLogger(__name__)
+
+
+# Router lanes pass their request id through so wrapper logs can be joined to
+# one race. Only accept the id shape this service generates; anything else
+# gets a fresh local id instead of becoming a log-forging vector.
+_REQUEST_ID_RE = re.compile(r"^req-[0-9a-f]{6,32}$")
+
+
+def _request_id(request: Request) -> str:
+    incoming = request.headers.get("x-request-id", "")
+    if _REQUEST_ID_RE.fullmatch(incoming):
+        return incoming
+    return f"req-{uuid.uuid4().hex[:12]}"
 
 
 def _status(exc: OpenAIError) -> int:
@@ -112,13 +126,14 @@ def backend_probe(request: Request) -> bool:
 
 
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
-    request_id = f"req-{uuid.uuid4().hex[:12]}"
+    request_id = _request_id(request)
     metrics: Metrics = request.app.state.metrics
     started = time.perf_counter()
     first_token_s: float | None = None
     is_stream = False
     monitor_probe = False
     request_counted = False
+    request_model = ""
 
     def _usage_tokens(usage: Any) -> tuple[int, int, int]:
         if not isinstance(usage, dict):
@@ -132,16 +147,57 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             int(details.get("reasoning_tokens") or 0),
         )
 
+    def _log_release(
+        status: str,
+        usage: dict[str, Any] | None,
+        queue_wait_ms: float | None,
+    ) -> None:
+        """One wrapper-local completion line per counted request.
+
+        The router joins it by request_id; it carries no prompt or tool data.
+        ``in_use`` is read after the slot has been returned.
+        """
+        snapshot = getattr(request.app.state.backend, "queue_snapshot", None)
+        if snapshot is None:
+            return
+        try:
+            queue = snapshot()
+        except Exception:  # noqa: BLE001 - logging must never fail a request
+            queue = {}
+        completion_tokens = None
+        if isinstance(usage, dict):
+            completion_tokens = _usage_tokens(usage)[1]
+        log.info(
+            "wrapper request complete request_id=%s model=%s status=%s "
+            "duration_ms=%.1f queue_wait_ms=%s in_use=%s releases_total=%s "
+            "completion_tokens=%s",
+            request_id,
+            request_model or "-",
+            status,
+            (time.perf_counter() - started) * 1000,
+            round(queue_wait_ms, 1) if queue_wait_ms is not None else "-",
+            queue.get("in_use", "-"),
+            queue.get("releases_total", "-"),
+            completion_tokens if completion_tokens is not None else "-",
+        )
+
     def _finish(
         status: str,
         usage: dict[str, Any] | None = None,
         error: str | None = None,
         *,
         completed: bool = True,
+        queue_wait_ms: float | None = None,
     ) -> None:
         if monitor_probe or not request_counted:
             return
-        if status == "cancelled" or status == "ok" and not completed:
+        final_status = (
+            "cancelled"
+            if status == "cancelled" or status == "ok" and not completed
+            else status
+        )
+        _log_release(final_status, usage, queue_wait_ms)
+        if final_status == "cancelled":
             metrics.record_cancel(
                 stream=is_stream,
                 duration_s=time.perf_counter() - started,
@@ -194,6 +250,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         except ValidationError as exc:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
         validate_request(req)
+        request_model = req.model
         monitor_probe = backend_probe(request)
         is_stream = bool(req.stream)
         backend: Backend = request.app.state.backend
@@ -227,6 +284,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 session=request.headers.get("x-opencode-session"),
                 race_canary=None if monitor_probe
                 else request.headers.get("x-nim-race-canary") == "1",
+                request_id=request_id,
             )
             if is_stream:
                 if isinstance(response, StreamingResponse):
@@ -306,8 +364,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             return response
 
         if not req.stream:
-            result = await backend.complete(req)
-            _finish("ok", usage=result.get("usage"))
+            timings: dict[str, Any] = {}
+            result = await backend.complete(req, timings=timings)
+            _finish(
+                "ok", usage=result.get("usage"),
+                queue_wait_ms=timings.get("queue_ms"),
+            )
             return JSONResponse(result, headers={"x-request-id": request_id})
 
         probe_timing: dict[str, Any] | None = None
@@ -321,6 +383,14 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 # Keep aborted/failed stages briefly: the router times out
                 # before receiving headers and then reads /metrics.
                 probe_timing["_expires_ts"] = time.time() + 10
+
+        handle_timings = getattr(handle, "timings", None)
+        stream_queue_ms: float | None = None
+        if isinstance(handle_timings, dict) and handle_timings.get("queue_ms") is not None:
+            try:
+                stream_queue_ms = float(handle_timings["queue_ms"])
+            except (TypeError, ValueError):
+                stream_queue_ms = None
 
         async def event_stream():
             nonlocal first_token_s
@@ -365,6 +435,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     usage=handle.usage,
                     error=error_text,
                     completed=completed and not cancelled,
+                    queue_wait_ms=stream_queue_ms,
                 )
 
         response_headers = {
