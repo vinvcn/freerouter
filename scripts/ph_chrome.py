@@ -43,6 +43,7 @@ from nim_openai.nebula_raf import (  # noqa: E402
     navigate_with_nebula_control,
     nebula_control,
 )
+from nim_openai.proxy import DIRECT as DIRECT_MODE, is_direct  # noqa: E402
 from nim_openai.tokens import STATE_JS  # noqa: E402
 
 CHROME_BIN = (
@@ -76,11 +77,12 @@ PROFILE_DIR = Path(
 ).expanduser()
 DATA_DIR = PROFILE_DIR.parent
 DEBUG_PORT = int(os.environ.get("NIM_PH_CHROME_PORT", "9333"))
-PROXY_URL = os.environ.get(
-    "NIM_PH_PROXY", "http://127.0.0.1:17897"
-)
+PROXY_URL = os.environ.get("NIM_PH_PROXY", "direct").strip()
+DIRECT = is_direct(PROXY_URL)
+if DIRECT:
+    PROXY_URL = ""
 PROXY_HOST = "127.0.0.1"
-PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1])
+PROXY_PORT = int(PROXY_URL.rsplit(":", 1)[-1]) if PROXY_URL else None
 INSTANCE_LABEL = os.environ.get("NIM_INSTANCE_LABEL", "unknown")
 NODE_LABEL = os.environ.get("NIM_NODE_LABEL", "unknown")
 HEADLESS = os.environ.get("NIM_CHROME_HEADLESS", "0").lower() in ("1", "true", "yes")
@@ -170,7 +172,9 @@ def chrome_pids() -> list[int]:
     return pids
 
 
-def port_open(port: int) -> bool:
+def port_open(port: int | None) -> bool:
+    if port is None:
+        return False
     try:
         with socket.create_connection((PROXY_HOST, port), timeout=2):
             return True
@@ -220,6 +224,8 @@ def wait_for_ws(timeout: float = 30.0) -> str:
 
 
 def check_proxy_listener() -> None:
+    if DIRECT:
+        return
     if not port_open(PROXY_PORT):
         raise RuntimeError(
             f"Clash listener {PROXY_URL} is not reachable. "
@@ -241,7 +247,12 @@ def launch_chrome() -> None:
         CHROME_BIN,
         f"--user-data-dir={PROFILE_DIR}",
         f"--remote-debugging-port={DEBUG_PORT}",
-        f"--proxy-server={PROXY_URL}",
+    ]
+    if PROXY_URL:
+        cmd.append(f"--proxy-server={PROXY_URL}")
+    else:
+        cmd.append("--no-proxy-server")
+    cmd += [
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -250,6 +261,14 @@ def launch_chrome() -> None:
         "--disable-background-networking",
         "--disable-renderer-backgrounding",
     ]
+    if DIRECT:
+        # Chrome should ignore these anyway, but a direct launch must not
+        # depend on the browser's interpretation of inherited proxy env.
+        for key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        ):
+            env.pop(key, None)
     if HEADLESS:
         cmd += ["--headless=new", "--disable-gpu"]
     else:
@@ -429,7 +448,10 @@ def cmd_start() -> None:
             f"{DEBUG_PORT} is closed. Run `stop` first."
         )
     if not pids:
-        print(f"launching Chrome with proxy {PROXY_URL} ...")
+        if DIRECT:
+            print("launching Chrome directly (no proxy) ...")
+        else:
+            print(f"launching Chrome with proxy {PROXY_URL} ...")
         launch_chrome()
     else:
         # Adopt an already-running Chrome when migrating to systemd.
@@ -454,7 +476,7 @@ def cmd_start() -> None:
         json.dumps(
             {
                 "ws": ws_url,
-                "proxy": PROXY_URL,
+                "proxy": PROXY_URL or DIRECT_MODE,
                 "node": NODE_LABEL,
                 "debug_port": DEBUG_PORT,
                 "profile": str(PROFILE_DIR),
@@ -470,14 +492,20 @@ def cmd_start() -> None:
     print(f"WS URL saved to {WS_FILE}")
     print()
     print("Start the wrapper with:")
-    print(f"  --cdp-transport ws --cdp-ws {ws_url} --proxy {PROXY_URL}")
+    if DIRECT:
+        print(f"  --cdp-transport ws --cdp-ws {ws_url} --no-proxy")
+    else:
+        print(f"  --cdp-transport ws --cdp-ws {ws_url} --proxy {PROXY_URL}")
 
 
 def cmd_status() -> None:
     pids = chrome_pids()
     print(f"chrome pids: {pids or 'none'}")
     print(f"debug port {DEBUG_PORT}: {'open' if port_open(DEBUG_PORT) else 'closed'}")
-    print(f"proxy {PROXY_URL}: {'open' if port_open(PROXY_PORT) else 'closed'}")
+    if DIRECT:
+        print("proxy: direct (--no-proxy-server)")
+    else:
+        print(f"proxy {PROXY_URL}: {'open' if port_open(PROXY_PORT) else 'closed'}")
     if STATE_FILE.exists():
         print(STATE_FILE.read_text(encoding="utf-8").strip())
     else:

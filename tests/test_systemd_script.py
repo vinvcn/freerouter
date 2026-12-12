@@ -77,7 +77,6 @@ def run_script(
 
 def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
     for name in (
-        "nim-openai.service",
         "nim-openai@.service",
         "nim-playground@.service",
     ):
@@ -86,6 +85,11 @@ def test_playground_units_enable_idle_freeze_and_keeper_by_default() -> None:
         assert '${NIM_FREEZE_IDLE:-1}' in text
         assert "--no-freeze-idle" in text
         assert "--max-concurrency 5" in text
+        assert 'set -- --no-proxy' in text
+        assert 'case "${NIM_PH_PROXY:-}"' in text
+        assert '--max-concurrency 5 "$@"' in text
+    legacy = (ROOT / "systemd" / "nim-openai.service").read_text(encoding="utf-8")
+    assert "--max-concurrency 5 --no-proxy" in legacy
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")

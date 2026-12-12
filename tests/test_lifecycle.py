@@ -556,6 +556,64 @@ def test_load_config_rejects_duplicate_node_resources(
         load_config(path)
 
 
+def test_load_config_allows_shared_direct_egress(tmp_path) -> None:
+    node_ids = ("ph01", "hk01")
+    raw = {
+        "runtime": "local",
+        "data_root": str(tmp_path / "data"),
+        "nodes": [
+            {
+                "id": node,
+                "label": node,
+                "chrome_instance": f"kimi-{node}",
+                "cdp_port": 9333 + index,
+                "proxy": "direct",
+            }
+            for index, node in enumerate(node_ids)
+        ],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi",
+            "page_url": "https://example/playground", "page_url_substr": "example",
+            "ports": {"ph01": 8000, "hk01": 8001},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    config = load_config(path)
+
+    assert [node.proxy for node in config.nodes] == ["direct", "direct"]
+    assert config.env_for(config.models[0], config.nodes[0])["NIM_PH_PROXY"] == "direct"
+
+
+def test_load_config_treats_missing_proxy_as_direct(tmp_path) -> None:
+    node_ids = ("ph01", "hk01")
+    raw = {
+        "runtime": "local",
+        "data_root": str(tmp_path / "data"),
+        "nodes": [
+            {
+                "id": node,
+                "label": node,
+                "chrome_instance": f"kimi-{node}",
+                "cdp_port": 9333 + index,
+            }
+            for index, node in enumerate(node_ids)
+        ],
+        "models": [{
+            "public_id": KIMI, "instance_slug": "kimi",
+            "page_url": "https://example/playground", "page_url_substr": "example",
+            "ports": {"ph01": 8000, "hk01": 8001},
+        }],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    config = load_config(path)
+
+    assert [node.proxy for node in config.nodes] == ["direct", "direct"]
+
+
 def test_load_config_rejects_wrapper_port_shared_between_models(tmp_path) -> None:
     raw = {
         "runtime": "local", "data_root": str(tmp_path / "data"),

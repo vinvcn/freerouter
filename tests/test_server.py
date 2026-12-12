@@ -232,6 +232,15 @@ async def test_health_reports_explicit_proxy() -> None:
 
 
 @pytest.mark.asyncio
+async def test_health_reports_direct_egress() -> None:
+    client, _ = make_client(Config(direct=True))
+    async with client:
+        response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json()["proxy"] == "direct"
+
+
+@pytest.mark.asyncio
 async def test_metrics_exposes_inflight_probe_stage_timings() -> None:
     app = create_app(Config(), backend=FakeBackend())
     app.state.probe_timings["req-probe"] = {

@@ -456,6 +456,7 @@ def build_backend(cfg: Config) -> Backend:
             connect_timeout=cfg.connect_timeout,
             read_timeout=cfg.read_timeout,
             proxy=cfg.proxy,
+            trust_env=not cfg.direct,
         )
         return PlaygroundBackend(cfg, broker=broker, upstream=upstream)
 
@@ -475,6 +476,7 @@ def build_backend(cfg: Config) -> Backend:
             connect_timeout=cfg.connect_timeout,
             read_timeout=cfg.read_timeout,
             proxy=cfg.proxy,
+            trust_env=not cfg.direct,
         )
         return NimBackend(cfg, upstream=upstream, api_key=api_key)
 

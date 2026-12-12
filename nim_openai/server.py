@@ -108,7 +108,7 @@ async def health_endpoint(request: Request) -> JSONResponse:
     freezer = getattr(backend, "_freezer", None)
     if freezer is not None:
         health["idle_freezer"] = freezer.snapshot()
-    health["proxy"] = cfg.proxy or "env"
+    health["proxy"] = "direct" if cfg.direct else (cfg.proxy or "env")
     status = 200 if health.get("ok") else 503
     return JSONResponse(health, status_code=status)
 

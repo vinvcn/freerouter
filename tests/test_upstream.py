@@ -51,8 +51,34 @@ async def test_no_proxy_keeps_environment_behaviour(monkeypatch) -> None:
     await client.close()
 
 
+@pytest.mark.asyncio
+async def test_direct_ignores_environment(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def factory(**kwargs: object) -> FakeAsyncClient:
+        captured.update(kwargs)
+        return FakeAsyncClient(**kwargs)
+
+    monkeypatch.setattr(upstream.httpx, "AsyncClient", factory)
+    client = UpstreamClient(
+        "https://example.test",
+        function_id=None,
+        trust_env=False,
+    )
+    await client.start()
+    assert "proxy" not in captured
+    assert captured["trust_env"] is False
+    await client.close()
+
+
 def test_config_proxy_defaults_to_none() -> None:
     assert Config().proxy is None
+
+
+def test_config_direct_sentinel_sets_direct_mode() -> None:
+    config = Config(proxy="direct")
+    assert config.proxy is None
+    assert config.direct is True
 
 
 def test_cli_proxy_argument() -> None:
@@ -62,3 +88,12 @@ def test_cli_proxy_argument() -> None:
         ["--proxy", "http://127.0.0.1:17897"]
     )
     assert args.proxy == "http://127.0.0.1:17897"
+    assert args.no_proxy is False
+
+
+def test_cli_no_proxy_argument() -> None:
+    from nim_openai.__main__ import build_parser
+
+    args = build_parser().parse_args(["--no-proxy"])
+    assert args.proxy is None
+    assert args.no_proxy is True

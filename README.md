@@ -241,6 +241,24 @@ The listener is profile-specific, so switching away from this subscription
 disables it. If the subscription renames the PH node, update `proxy:` too.
 Reloading Clash briefly drops active proxy connections.
 
+### Direct egress (no proxy)
+
+Use `direct` as the proxy setting to bypass every mihomo/Clash listener:
+
+- `NIM_PH_PROXY=direct` (an empty value is equivalent) makes
+  `scripts/ph_chrome.py` start Chrome with `--no-proxy-server` and skip the
+  listener readiness check.
+- The wrapper units pass `--no-proxy`, which ignores
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` instead of silently using the
+  systemd user manager's inherited proxy environment.
+- A lifecycle node uses `"proxy": "direct"`; a missing `proxy` field is also
+  direct. Any number of nodes may be direct, while explicit proxy endpoints
+  must still be unique.
+- `/health` reports `"proxy": "direct"` for direct egress.
+
+Direct and proxied nodes may coexist. Keep the explicit URL for any node that
+must retain a pinned egress.
+
 ### Dedicated Chrome
 
 ```bash
@@ -312,8 +330,9 @@ python3 -m nim_openai --backend playground --port 8000 \
   --cdp-transport ws --cdp-ws "$WS"
 ```
 
-`/health` now includes `"proxy": "http://127.0.0.1:17897"`. Without `--proxy`,
-the wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
+`/health` now includes `"proxy": "http://127.0.0.1:17897"` (or `"direct"`
+when `--no-proxy`/`--proxy direct` is used). Without an explicit setting, the
+wrapper keeps using `HTTPS_PROXY`/`ALL_PROXY` as before.
 
 ### Hidden production display (Xvfb)
 
@@ -350,7 +369,7 @@ lives in `~/.local/share/nim-openai/instances/<name>/env`:
 | `NIM_INSTANCE` | instance name, `<model>-<proxy-node>` |
 | `NIM_PORT` | wrapper listen port (`8000`, `8001`, …) |
 | `NIM_PH_CHROME_PORT` | Chrome CDP port (`9333`, `9334`, …) |
-| `NIM_PH_PROXY` | proxy URL for this instance's Chrome and wrapper |
+| `NIM_PH_PROXY` | proxy URL for this instance's Chrome and wrapper; `direct` (or empty) forces direct egress |
 | `NIM_NODE_LABEL` | proxy node display name (tab title, health) |
 | `NIM_TAB_LABEL` | Playground tab title |
 | `NIM_CHROME_HEADLESS` | `0` (headed, default) or `1` (headless probe) |

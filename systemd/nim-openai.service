@@ -9,7 +9,7 @@ Type=simple
 WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
 Environment=PYTHONUNBUFFERED=1
 ExecStartPre=/bin/sh -c 'test -s %h/.local/share/nim-openai/ph-chrome.ws'
-ExecStart=/bin/sh -c 'FREEZE_ARGS="--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}"; if [ "${NIM_FREEZE_IDLE:-1}" = "0" ]; then FREEZE_ARGS="--no-freeze-idle"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port 8000 --max-concurrency 5 --proxy http://127.0.0.1:17897 --cdp-transport ws --cdp-ws "$(cat "$HOME/.local/share/nim-openai/ph-chrome.ws")" $FREEZE_ARGS'
+ExecStart=/bin/sh -c 'FREEZE_ARGS="--freeze-idle --idle-freeze-after-s ${NIM_IDLE_FREEZE_AFTER_S:-300}"; if [ "${NIM_FREEZE_IDLE:-1}" = "0" ]; then FREEZE_ARGS="--no-freeze-idle"; fi; exec /home/pc/.pyenv/versions/3.13.14/bin/python3 -m nim_openai --backend playground --host 127.0.0.1 --port 8000 --max-concurrency 5 --no-proxy --cdp-transport ws --cdp-ws "$(cat "$HOME/.local/share/nim-openai/ph-chrome.ws")" $FREEZE_ARGS'
 # StandardError follows stdout's append target so both land in one log.
 StandardOutput=append:/home/pc/.local/share/nim-openai/wrapper.log
 StandardError=append:/home/pc/.local/share/nim-openai/wrapper.log

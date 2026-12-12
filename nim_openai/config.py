@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .proxy import is_direct
+
 
 BUILDAPI_URL = (
     "https://buildapi.ngc.nvidia.com/v2/predict/models/"
@@ -57,6 +59,8 @@ class Config:
     )
     max_concurrency: int = 5
     proxy: str | None = None
+    # Explicit direct egress: ignore HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
+    direct: bool = False
     connect_timeout: float = 15.0
     read_timeout: float = 300.0
     mint_timeout: float = 30.0
@@ -142,6 +146,12 @@ class Config:
     def __post_init__(self) -> None:
         if not self.model_aliases:
             self.model_aliases = (self.public_model,)
+        if self.proxy is not None:
+            if is_direct(self.proxy):
+                self.proxy = None
+                self.direct = True
+            else:
+                self.proxy = self.proxy.strip()
 
     def resolved_cdp_ws(self) -> str:
         if self.cdp_ws:
