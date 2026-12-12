@@ -27,3 +27,6 @@ reports/ttft-lab/raw/
 # Worktrees (managed by wt — see /home/pc/projects/environments/worktrees/WORKTREE.md)
 .worktree/
 .worktree_registry
+
+# Acceptance screenshots are local-only (see reports/acceptance/playground-race-ui-smoke/EVIDENCE.md)
+reports/acceptance/playground-race-ui-smoke/*.png

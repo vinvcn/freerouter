@@ -783,7 +783,10 @@ not a production observation. Its committed router fixture simplifies
 lane-per-node accounting (for N=3 it charges one attempt to each of three
 distinct nodes per request; other lane counts are approximate). The attribution
 conditions above are unchanged and are tested against a separate fixture that
-increments per-model `requests_total` like the real race branch.
+increments per-model `requests_total` like the real race branch. The tracked
+acceptance files are `EVIDENCE.md`, the fixture, its run script and the marked
+JSON artifacts; browser screenshots are local-only and ignored in that
+directory.
 
 ##### Admission, winners, and cleanup
 
