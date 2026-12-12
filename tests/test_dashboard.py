@@ -2040,7 +2040,10 @@ def test_http_routes(dash) -> None:
             assert "toggleProvider(provider.dataset.provider)" in html
             # One global selector controls every summary and trend.
             assert 'id="window-selector" aria-label="统一统计窗口"' in html
-            assert html.count("<option value=") == 12
+            window_options = html.split(
+                'id="window-selector"', 1
+            )[1].split("</select>", 1)[0]
+            assert window_options.count("<option value=") == 12
             assert '<option value="300" selected>5min</option>' in html
             assert '<option value="600">10min</option>' in html
             assert '<option value="172800">48h</option>' in html

@@ -45,6 +45,7 @@ from nim_openai.request_metrics import (  # noqa: E402
 )
 from nim_openai.nebula_raf import NEBULA_RAF_STATE_JS  # noqa: E402
 from nim_openai.opencode_go_settings import OPENCODE_GO_MODEL_LABELS  # noqa: E402
+from nim_openai.smoke_job import SmokeJobError, SmokeJobManager  # noqa: E402
 from context7_mcp.dashboard import api as context7_cache_api  # noqa: E402
 
 INSTANCES_DIR = os.path.expanduser(
@@ -86,6 +87,17 @@ DEFAULT_MODEL = os.environ.get(
 )
 DEFAULT_INSTANCE = os.environ.get(
     "NIM_ROUTER_DEFAULT_INSTANCE", "playground/moonshotai/kimi-k3.1-pro@ph01"
+)
+SMOKE_RUNS_DIR = os.environ.get(
+    "NIM_SMOKE_RUNS_DIR",
+    os.path.join(os.path.expanduser("~/.local/share/nim-openai"), "smoke-runs"),
+)
+SMOKE_TARGET_V1 = os.environ.get("NIM_SMOKE_TARGET_V1", ROUTER_V1)
+smoke_manager = SmokeJobManager(
+    runs_dir=SMOKE_RUNS_DIR,
+    chat_url=f"{SMOKE_TARGET_V1.rstrip('/')}/chat/completions",
+    settings_url=f"{ROUTER_BASE}/control/playground-race/settings",
+    metrics_url=f"{ROUTER_BASE}/metrics",
 )
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
@@ -159,6 +171,9 @@ _pollers: dict[str, threading.Thread] = {}
 # api_stats treating the router entry as a wrapper instance.
 router_state: dict = {"routing": None, "updated": 0.0}
 control_state: dict = {"ok": False, "models": [], "updated": 0.0, "error": None}
+race_settings_state: dict = {
+    "ok": False, "snapshot": None, "updated": 0.0, "error": None,
+}
 # (instance, public model) -> read-only controller check. Kept separate from
 # wrapper health: an animation failure never changes the request route.
 nebula_state: dict[tuple[str, str], dict] = {}
@@ -1528,6 +1543,31 @@ def control_poll_loop() -> None:
         time.sleep(2)
 
 
+def race_poll_loop() -> None:
+    """Mirror Playground race settings for every tab without mutating them."""
+    while True:
+        status, result = _router_settings_action(
+            None, "/control/playground-race/settings", 2,
+        )
+        snapshot = (
+            result
+            if status == 200 and isinstance(result, dict)
+            and isinstance(result.get("models"), dict) else None
+        )
+        error = None if snapshot is not None else (
+            (result.get("error") or {}).get("message")
+            if isinstance(result, dict)
+            and isinstance(result.get("error"), dict)
+            else f"router HTTP {status}"
+        )
+        with _lock:
+            race_settings_state["ok"] = snapshot is not None
+            race_settings_state["snapshot"] = snapshot
+            race_settings_state["error"] = error
+            race_settings_state["updated"] = time.time()
+        time.sleep(2)
+
+
 def image_poll_loop() -> None:
     """Poll only passive Images endpoints; /health can wake frozen Chrome pages."""
     while True:
@@ -2171,6 +2211,12 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "error": control_state["error"],
             "models": list(control_state["models"]),
         }
+        race_settings = {
+            "ok": race_settings_state["ok"],
+            "error": race_settings_state["error"],
+            "snapshot": race_settings_state["snapshot"],
+            "updated": race_settings_state["updated"],
+        }
         images = {
             "ok": image_state["ok"],
             "error": image_state["error"],
@@ -2516,6 +2562,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     global_probe_metrics = aggregate_probe_metrics([
         provider["probe_metrics"] for provider in providers
     ])
+    smoke_model_ids = [
+        model["id"] for provider in providers for model in provider["models"]
+    ]
 
     result = {
         "ok": True,
@@ -2540,6 +2589,8 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         "global_tps_history": global_tps_history(instances, now),
         "router": routing,
         "control": control,
+        "race_settings": race_settings,
+        "smoke": smoke_manager.dashboard_snapshot(smoke_model_ids),
         "usage_events": usage_event_health(),
         "images": images,
         # Keep legacy live views bounded; window trends use the compact series.
@@ -2774,6 +2825,35 @@ PAGE = """
   .control-toggle:disabled { opacity: .45; cursor: wait; }
   .control-error { margin: 0; padding: 0 18px 12px; color: #f85149; font-size: 12px; }
   .model-lifecycle .control-error { padding: 6px 0 0; }
+  .model-race { padding: 0 18px 10px; }
+  .race-row { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap;
+              padding: 8px 12px; background: #0d1117; border: 1px solid #21262d;
+              border-radius: 7px; font-size: 12px; color: #c9d1d9; }
+  .race-row label { display: inline-flex; align-items: center; gap: 6px; }
+  .race-row input[type=checkbox] { accent-color: #2f81f7; width: 15px; height: 15px; }
+  .race-row select { background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+                     border-radius: 5px; padding: 3px 6px; font: inherit; }
+  .race-row input:disabled, .race-row select:disabled { opacity: .5; cursor: not-allowed; }
+  .race-note { color: #8b949e; }
+  .race-note.race-on { color: #3fb950; }
+  .race-note.race-guard { color: #d29922; }
+  .race-error { color: #f85149; padding: 5px 0 0; margin: 0; }
+  .smoke-block { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+                 justify-content: flex-end; }
+  .smoke-button { min-width: 76px; padding: 5px 10px; border-radius: 6px;
+                  border: 1px solid #30363d; background: #161b22; color: #79c0ff;
+                  font: inherit; font-size: 12px; cursor: pointer; }
+  .smoke-button:hover:not(:disabled) { border-color: #58a6ff; color: #58a6ff; }
+  .smoke-button:disabled { opacity: .5; cursor: not-allowed; }
+  .smoke-cancel { color: #ff7b72; border-color: #6e2a2a; }
+  .smoke-status { font-size: 11px; color: #8b949e; text-align: right; max-width: 340px; }
+  .smoke-status strong { color: #e6edf3; font-weight: 600; }
+  .smoke-status .smoke-error { color: #f85149; }
+  .smoke-bar { width: 120px; height: 5px; background: #21262d; border-radius: 999px;
+               overflow: hidden; }
+  .smoke-bar > i { display: block; height: 100%; background: #2f81f7; }
+  .smoke-link { color: #79c0ff; text-decoration: none; }
+  .smoke-link:hover { text-decoration: underline; }
   .nebula-alert { margin:0 18px 10px; padding:9px 12px; border:1px solid #a44040;
     border-left:3px solid #f85149; border-radius:6px; background:#2d1418; color:#ffa198; }
   .nebula-alert strong { display:block; font-size:13px; }
@@ -3934,7 +4014,7 @@ function providerHTML(p) {
                 data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
       </div>
     </div>
-    <div class="provider-body">${p.models.map(modelHTML).join("")}</div>
+    <div class="provider-body">${p.models.map(m => modelHTML(m, p.id)).join("")}</div>
   </article>`;
 }
 function modelHealthHTML(m) {
@@ -3962,7 +4042,7 @@ function modelHealthHTML(m) {
     <span class="dot ok"></span>${h.total_accounts} 个账号全部可用
   </div>`;
 }
-function modelHTML(m) {
+function modelHTML(m, providerId) {
   const isNode = m.leaves.length && m.leaves[0].kind === "node";
   const accountWord = m.account_kind === "credential" ? "凭据" : "账号";
   const metricsOpen = state.openModelMetrics.has(m.scope);
@@ -3972,6 +4052,8 @@ function modelHTML(m) {
     <div class="model-header">
       <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : `个${accountWord}`}` : "受管模型"}</p></div>
       <div>
+        <div class="model-smoke" data-model-smoke="${esc(m.id)}"
+             data-smoke-provider="${esc(providerId || "")}"></div>
         ${hasLeaves ? `<button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
                 data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
         <button class="expand accounts-toggle" type="button" aria-expanded="${!accountsCollapsed}"
@@ -3981,6 +4063,7 @@ function modelHTML(m) {
     <div class="model-health" data-model-health="${m.scope}">${modelHealthHTML(m)}</div>
     <div class="model-lifecycle" data-model-lifecycle="${m.scope}"></div>
     ${isNode ? `<div data-nebula-alert="${esc(m.scope)}">${nebulaAlertHTML(m)}</div>` : ""}
+    ${providerId === "playground" ? `<div class="model-race" data-model-race="${esc(m.id)}"></div>` : ""}
     ${hasLeaves ? `<div class="metrics ${metricsOpen ? "" : "is-collapsed"}" data-metrics="${m.scope}"></div>
     <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
       <table class="account-table">
@@ -4139,6 +4222,217 @@ function renderControl(control) {
     }
   }
 }
+// -- Playground race settings ---------------------------------------------
+const raceBusy = new Set();
+const raceErrors = new Map();
+const smokeErrors = new Map();
+function raceEntry(model) {
+  const settings = DATA && DATA.race_settings;
+  const snapshot = settings && settings.snapshot;
+  return snapshot && snapshot.models ? (snapshot.models[model] || null) : null;
+}
+function resultError(result, fallback) {
+  if (!result) return fallback;
+  if (typeof result.error === "string") return result.error;
+  if (result.error && typeof result.error.message === "string") return result.error.message;
+  if (typeof result.message === "string") return result.message;
+  return fallback;
+}
+function raceControlHTML(model) {
+  const settings = (DATA && DATA.race_settings) || {};
+  const entry = raceEntry(model);
+  const error = raceErrors.get(model) || (settings.ok === false ? settings.error : null);
+  if (!entry) {
+    const why = settings.ok === false
+      ? `竞速设置不可用：${esc(settings.error || "无法读取")}`
+      : "该模型没有竞速设置项";
+    return `<div class="race-row"><span class="race-note">${why}</span></div>`;
+  }
+  const job = (DATA && DATA.smoke && DATA.smoke.job) || {};
+  const locked = Boolean(
+    DATA && DATA.smoke && DATA.smoke.running &&
+    job.provider === "playground" && job.model === model
+  );
+  const busy = raceBusy.has(model);
+  const guard = Boolean(entry.disabled_by_guard);
+  const guardReason = entry.guard_disabled_reason || "未提供原因";
+  const disabled = guard || locked || busy;
+  const note = guard
+    ? `<span class="race-note race-guard">Guard 已禁用竞速：${esc(guardReason)} · 不会自动启用</span>`
+    : entry.enabled
+      ? `<span class="race-note race-on">已启用 · 新请求最多 ${entry.lanes} 路；运行中的请求不重启</span>`
+      : `<span class="race-note">已停用 · 新请求单路（保留 N=${entry.lanes}）</span>`;
+  const lockNote = locked ? `<span class="race-note">Smoke 运行中，竞速设置已锁定</span>` : "";
+  return `<div class="race-row">
+    <label><input type="checkbox" data-race-enabled="${esc(model)}"
+      ${entry.enabled ? "checked" : ""} ${disabled ? "disabled" : ""}>请求竞速</label>
+    <label>N <select data-race-lanes="${esc(model)}" ${disabled ? "disabled" : ""}>
+      ${[2, 3, 4, 5].map(n => `<option value="${n}" ${n === entry.lanes ? "selected" : ""}>${n}</option>`).join("")}
+    </select></label>
+    ${note}${lockNote}
+  </div>${error ? `<p class="race-error">${esc(error)}</p>` : ""}`;
+}
+function renderRace(data) {
+  for (const slot of document.querySelectorAll("[data-model-race]")) {
+    const html = raceControlHTML(slot.dataset.modelRace);
+    if (slot.dataset.sig !== html) {
+      slot.innerHTML = html;
+      slot.dataset.sig = html;
+    }
+  }
+}
+async function raceChange(model, change) {
+  const entry = raceEntry(model);
+  if (!entry || raceBusy.has(model)) return;
+  const payload = {
+    action: "set_model", model,
+    enabled: change.enabled == null ? entry.enabled : change.enabled,
+    lanes: change.lanes == null ? entry.lanes : change.lanes,
+    admission: entry.admission || "degraded",
+    scope: entry.scope || "canary",
+  };
+  raceBusy.add(model);
+  raceErrors.delete(model);
+  renderRace(DATA || {});
+  try {
+    const response = await fetch("/api/playground-race/settings", {
+      method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result || !result.models) {
+      throw new Error(resultError(result, `HTTP ${response.status}`));
+    }
+    if (DATA && DATA.race_settings) {
+      DATA.race_settings.snapshot = result;
+      DATA.race_settings.ok = true;
+      DATA.race_settings.error = null;
+    }
+  } catch (err) {
+    raceErrors.set(model, `保存失败：${err.message || err}`);
+  } finally {
+    raceBusy.delete(model);
+    renderRace(DATA || {});
+    tick();
+  }
+}
+
+// -- smoke runs ------------------------------------------------------------
+function smokeSummaryHTML(model, latest) {
+  if (!latest) return "";
+  const req = latest.requests || {};
+  const ttft = latest.ttft_ms || {};
+  const status = latest.status === "completed" ? "完成"
+    : latest.status === "cancelled" ? "已取消"
+    : latest.status === "failed" ? "失败" : (latest.status || "未知");
+  const bits = [`<strong>上次 Smoke ${status}</strong>`,
+    `${req.succeeded ?? 0}/${req.completed ?? 0} 成功`];
+  if (latest.mode && latest.mode !== "race") bits.push("单路基线");
+  if (ttft.p50 != null) bits.push(`TTFT p50 ${fmt(ttft.p50)} ms`);
+  if (latest.tps != null) bits.push(`${fmt(latest.tps)} tok/s`);
+  if (latest.gtps != null) bits.push(`GTPS ${fmt(latest.gtps)}`);
+  if (latest.completion_tokens == null) bits.push("usage 缺失");
+  const race = latest.race;
+  if (race && race.available) {
+    bits.push(`尝试 ${race.attempts}`);
+    const winners = Object.entries(race.nodes || {})
+      .filter(([, node]) => node.wins > 0)
+      .map(([name, node]) => `${name} ${Math.round((node.win_share || 0) * 100)}%`);
+    if (winners.length) bits.push(`胜出 ${winners.join(" / ")}`);
+  }
+  const link = latest.run_id
+    ? ` · <a class="smoke-link" download href="/api/smoke/runs/${encodeURIComponent(model)}/${latest.run_id}/download">下载 JSON</a>`
+    : "";
+  return `<div class="smoke-status">${bits.join(" · ")}${link}</div>`;
+}
+function smokeBlockHTML(model, provider) {
+  const smoke = (DATA && DATA.smoke) || {};
+  const job = smoke.job || null;
+  const running = Boolean(smoke.running && job);
+  const error = smokeErrors.get(model);
+  const latest = (smoke.latest || {})[model];
+  let controls;
+  if (running) {
+    if (job.model === model) {
+      const total = job.total || 20;
+      const pct = total ? Math.round((job.completed / total) * 100) : 0;
+      const mode = job.mode === "race" ? `竞速 ${((job.race_settings || {}).lanes || "")} 路`
+        : "单路基线";
+      controls = `<div class="smoke-bar" title="${job.completed}/${total}"><i style="width:${pct}%"></i></div>
+        <span class="smoke-status">运行中 ${job.completed}/${total} · ${esc(mode)}</span>
+        <button class="smoke-button smoke-cancel" type="button" data-smoke-cancel="${job.run_id}">取消</button>`;
+    } else {
+      controls = `<button class="smoke-button" type="button" disabled>Smoke 运行中</button>
+        <span class="smoke-status">等待当前 Smoke 完成</span>`;
+    }
+  } else {
+    controls = `<button class="smoke-button" type="button"
+      data-smoke-start="${esc(model)}" data-smoke-provider="${esc(provider)}">Smoke 20</button>`;
+  }
+  return `<div class="smoke-block">${controls}${smokeSummaryHTML(model, latest)}
+    ${error ? `<div class="smoke-status smoke-error">${esc(error)}</div>` : ""}</div>`;
+}
+function renderSmoke(data) {
+  for (const slot of document.querySelectorAll("[data-model-smoke]")) {
+    const html = smokeBlockHTML(slot.dataset.modelSmoke, slot.dataset.smokeProvider);
+    if (slot.dataset.sig !== html) {
+      slot.innerHTML = html;
+      slot.dataset.sig = html;
+    }
+  }
+}
+function smokeConfirm(model, provider) {
+  let route;
+  if (provider !== "playground") {
+    route = "单路（该 Provider 不支持竞速）";
+  } else {
+    const entry = raceEntry(model);
+    if (!entry) {
+      route = "竞速状态未知（设置不可用）";
+    } else if (entry.disabled_by_guard) {
+      route = `单路基线（Guard 已禁用竞速：${entry.guard_disabled_reason || "未提供原因"}）`;
+    } else if (!entry.enabled) {
+      route = `单路基线（竞速未启用，保留 N=${entry.lanes}）`;
+    } else {
+      route = `竞速 ${entry.lanes} 路`;
+    }
+  }
+  return confirm(`Smoke 测试 ${model}\n当前：${route}\n固定参数：20 个请求 · stream=true · temperature=0 · max_tokens=32 · 并发 3 · 客户端无重试\n开始？`);
+}
+async function smokeStart(model, provider) {
+  if (!smokeConfirm(model, provider)) return;
+  smokeErrors.delete(model);
+  try {
+    const response = await fetch("/api/smoke", {
+      method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify({model}),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result || result.ok === false) {
+      throw new Error(resultError(result, `HTTP ${response.status}`));
+    }
+  } catch (err) {
+    smokeErrors.set(model, `Smoke 启动失败：${err.message || err}`);
+  }
+  renderSmoke(DATA || {});
+  tick();
+}
+async function smokeCancel(runId) {
+  try {
+    const response = await fetch("/api/smoke/cancel", {
+      method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify({run_id: runId}),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result || result.ok === false) {
+      throw new Error(resultError(result, `HTTP ${response.status}`));
+    }
+  } catch (err) {
+    alert(`取消失败：${err.message || err}`);
+  }
+  tick();
+}
+
 async function controlAction(model, action) {
   if (action === "disable" && !confirm(`确定停用 ${model}？将先等待在途请求，最多 120 秒。`)) return;
   if (action === "restart" && !confirm(`确定重启 ${model}？会先停用再重新创建四个出口。`)) return;
@@ -4615,6 +4909,8 @@ function update(data) {
   renderTopology(data);
   renderImages(data.images || {});
   renderControl(data.control || {});
+  renderRace(data);
+  renderSmoke(data);
   for (const p of data.providers || []) {
     fillProviderSummary(p);
     for (const m of p.models) {
@@ -4792,8 +5088,19 @@ document.addEventListener("click", event => {
   if (at) return toggleAccounts(at.dataset.accountsToggle);
   const ca = el.closest("[data-control-action]");
   if (ca) return controlAction(ca.dataset.controlModel, ca.dataset.controlAction);
+  const smokeStartBtn = el.closest("[data-smoke-start]");
+  if (smokeStartBtn) return smokeStart(
+    smokeStartBtn.dataset.smokeStart, smokeStartBtn.dataset.smokeProvider);
+  const smokeCancelBtn = el.closest("[data-smoke-cancel]");
+  if (smokeCancelBtn) return smokeCancel(smokeCancelBtn.dataset.smokeCancel);
   const row = el.closest("tr.account-row[data-leaf-scope]");
   if (row && !el.closest("a")) return toggleLeaf(row.dataset.leafScope);
+});
+document.addEventListener("change", event => {
+  const enabled = event.target.closest("[data-race-enabled]");
+  if (enabled) return raceChange(enabled.dataset.raceEnabled, {enabled: enabled.checked});
+  const lanes = event.target.closest("[data-race-lanes]");
+  if (lanes) return raceChange(lanes.dataset.raceLanes, {lanes: Number(lanes.value)});
 });
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") { setMobileNav(false); return; }
@@ -5176,6 +5483,80 @@ def control_action(payload: dict) -> tuple[int, dict]:
         return exc.code, body
 
 
+def provider_for_model(model: Any) -> str | None:
+    """Resolve a canonical base model id to its dashboard provider group."""
+    if (
+        not isinstance(model, str) or not model.strip()
+        or "@" in model or any(char.isspace() for char in model)
+    ):
+        return None
+    if model_by_public_id(model) is not None:
+        return "playground"
+    routing = router_state.get("routing") or {}
+    nim = routing.get("nim") or {}
+    if (
+        model in (nim.get("models") or [])
+        or model in (nim.get("models_state") or {})
+    ):
+        return "nim"
+    go = routing.get("opencode_go") or {}
+    if (
+        model in (go.get("models") or [])
+        or model in (go.get("models_state") or {})
+    ):
+        return "opencode-go"
+    return None
+
+
+def smoke_action(payload: dict) -> tuple[int, dict]:
+    """Start one background smoke run after server-side eligibility checks."""
+    model = payload.get("model")
+    provider = provider_for_model(model)
+    if provider is None:
+        return 404, {
+            "ok": False,
+            "error": "unknown base model id; smoke runs require a base model card",
+            "code": "model_not_found",
+        }
+    try:
+        return 202, smoke_manager.start(model, provider)
+    except SmokeJobError as exc:
+        return exc.status, {"ok": False, "error": str(exc), "code": exc.code}
+
+
+def smoke_cancel_action(payload: dict) -> tuple[int, dict]:
+    try:
+        return 200, smoke_manager.cancel()
+    except SmokeJobError as exc:
+        return exc.status, {"ok": False, "error": str(exc), "code": exc.code}
+
+
+def playground_race_action(payload: dict, path: str) -> tuple[int, dict]:
+    """Proxy race settings, refusing changes to an actively smoke-tested model."""
+    if payload.get("action") == "set_model":
+        active = smoke_manager.snapshot().get("job") or {}
+        if (
+            active.get("status") == "running"
+            and active.get("provider") == "playground"
+            and active.get("model") == payload.get("model")
+        ):
+            return 409, {
+                "ok": False,
+                "error": "该模型正在运行 Smoke；竞速设置已锁定，结束后再修改。",
+                "code": "smoke_run_active",
+            }
+    status, result = _router_settings_action(payload, path, 10)
+    if status == 200 and isinstance(result, dict) and isinstance(
+        result.get("models"), dict
+    ):
+        with _lock:
+            race_settings_state["ok"] = True
+            race_settings_state["snapshot"] = result
+            race_settings_state["error"] = None
+            race_settings_state["updated"] = time.time()
+    return status, result
+
+
 def _router_settings_action(
     payload: dict | None, path: str, timeout: float,
 ) -> tuple[int, dict]:
@@ -5224,6 +5605,9 @@ NIM_UPSTREAM_TO_PUBLIC = {
     upstream: public for public, (upstream, _) in NIM_SETTINGS_ROUTES.items()
 }
 PROTECTED_POST_ROUTES = {
+    "/api/playground-race/settings",
+    "/api/smoke",
+    "/api/smoke/cancel",
     "/api/opencode-go/settings",
     "/api/opencode-go/test",
     *NIM_SETTINGS_ROUTES,
@@ -5491,6 +5875,49 @@ class Handler(BaseHTTPRequestHandler):
                         "code": "images_unavailable",
                     },
                 }).encode("utf-8")
+        elif path == "/api/playground-race/settings":
+            status, result = _router_settings_action(
+                None, "/control/playground-race/settings", 10,
+            )
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
+        elif path == "/api/smoke":
+            body = json.dumps(smoke_manager.snapshot()).encode("utf-8")
+            ctype = "application/json"
+        elif path == "/api/smoke/runs":
+            query = urllib.parse.parse_qs(split.query)
+            model = (query.get("model") or [""])[0]
+            result = {
+                "ok": True,
+                "model": model,
+                "runs": smoke_manager.list_runs(model) if model else [],
+            }
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
+        elif path.startswith("/api/smoke/runs/"):
+            parts = path[len("/api/smoke/runs/"):].split("/")
+            payload = None
+            if len(parts) == 3 and parts[2] == "download":
+                model = urllib.parse.unquote(parts[0])
+                run_id = urllib.parse.unquote(parts[1])
+                payload = smoke_manager.download_payload(model, run_id)
+            if payload is None:
+                self.send_error(404)
+                return
+            body = json.dumps(
+                payload, ensure_ascii=False, indent=2,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json; charset=utf-8")
+            self.send_header(
+                "content-disposition",
+                f'attachment; filename="smoke-{parts[1]}.json"',
+            )
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif path == "/api/opencode-go/settings":
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
@@ -5576,6 +6003,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path not in {
             "/api/control/models",
+            "/api/playground-race/settings",
+            "/api/smoke",
+            "/api/smoke/cancel",
             "/api/opencode-go/settings",
             "/api/opencode-go/test",
             *NIM_SETTINGS_ROUTES,
@@ -5633,7 +6063,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if path == "/api/opencode-go/settings":
+                if path == "/api/playground-race/settings":
+                    status, result = playground_race_action(
+                        payload, "/control/playground-race/settings",
+                    )
+                elif path == "/api/smoke":
+                    status, result = smoke_action(payload)
+                elif path == "/api/smoke/cancel":
+                    status, result = smoke_cancel_action(payload)
+                elif path == "/api/opencode-go/settings":
                     status, result = opencode_go_settings_action(payload)
                 elif path == "/api/opencode-go/test":
                     status, result = opencode_go_settings_action(
@@ -5667,6 +6105,7 @@ def main() -> None:
     threading.Thread(target=rescan_loop, daemon=True).start()
     threading.Thread(target=router_poll_loop, daemon=True).start()
     threading.Thread(target=control_poll_loop, daemon=True).start()
+    threading.Thread(target=race_poll_loop, daemon=True).start()
     threading.Thread(target=nebula_poll_loop, daemon=True).start()
     threading.Thread(target=image_poll_loop, daemon=True).start()
     print(
