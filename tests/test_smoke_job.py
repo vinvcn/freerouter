@@ -426,6 +426,21 @@ def test_smoke_job_truncated_stream_is_not_a_success(tmp_path) -> None:
         router.stop()
 
 
+def test_smoke_job_internal_request_error_is_recorded(router, tmp_path) -> None:
+    manager = manager_for(router, tmp_path, total=1, concurrency=1)
+
+    def boom(index):
+        raise RuntimeError("fixture worker bug")
+
+    manager._request = boom
+    manager.start(KIMI, "playground")
+    manager.wait(30)
+    summary = manager.latest_summary(KIMI)
+    assert summary["requests"]["failed"] == 1
+    assert summary["requests"]["succeeded"] == 0
+    assert summary["error_categories"] == {"internal_error": 1}
+
+
 def test_smoke_job_metadata_under_configured_state_dir(router, tmp_path) -> None:
     manager = manager_for(router, tmp_path, total=1, concurrency=1)
     manager.start(KIMI, "playground")

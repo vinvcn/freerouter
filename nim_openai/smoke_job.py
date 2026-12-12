@@ -486,7 +486,24 @@ class SmokeJobManager:
         while index <= self.total:
             if self._cancel.is_set():
                 return
-            row = self._request(index)
+            try:
+                row = self._request(index)
+            except BaseException as exc:  # keep one bad request from losing the run
+                row = {
+                    "index": index,
+                    "started_at": self._now(),
+                    "http_status": None,
+                    "status": "failed",
+                    "error_category": "internal_error",
+                    "error_message": f"{type(exc).__name__}: {exc}"[:500],
+                    "ttft_ms": None,
+                    "duration_ms": 0.0,
+                    "completion_tokens": None,
+                    "usage": None,
+                    "stream_events": 0,
+                    "saw_done": False,
+                    "saw_finish": False,
+                }
             with self._lock:
                 self._rows.append(row)
                 self._job["started"] += 1
