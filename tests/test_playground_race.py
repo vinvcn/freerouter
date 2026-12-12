@@ -536,6 +536,8 @@ async def test_enabled_canary_header_races_n_lanes(tmp_path, monkeypatch) -> Non
         assert race["requests_total"] == 1
         assert race["attempts_total"] == 2
         model_metrics = race["models"][KIMI]
+        assert model_metrics["requests_total"] == 1
+        assert model_metrics["attempts_total"] == 2
         assert model_metrics["accepted_total"] == 1
         assert model_metrics["completed_total"] == 1
         assert model_metrics["errors_total"] == 0

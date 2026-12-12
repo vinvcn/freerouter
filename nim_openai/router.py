@@ -1906,6 +1906,7 @@ class RouterBackend:
         )
         if race_lanes > 1 and (race_scope == "all" or race_canary):
             self._playground_race_metrics["requests_total"] += 1
+            self._race_model_metrics(model)["requests_total"] += 1
             self._race_begin(model)
             response: JSONResponse | StreamingResponse | None = None
             try:

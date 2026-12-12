@@ -710,7 +710,8 @@ GET /control/playground-race/settings
   "persistent": true,
   "models": {
     "playground/moonshotai/kimi-k3.1-pro": {
-      "enabled": false, "lanes": 2, "admission": "degraded"
+      "enabled": false, "lanes": 2, "admission": "degraded",
+      "scope": "canary"
     }
   }
 }
@@ -731,15 +732,17 @@ Content-Type: application/json
   "model": "playground/moonshotai/kimi-k3.1-pro",
   "enabled": true,
   "lanes": 2,
-  "admission": "degraded"
+  "admission": "degraded",
+  "scope": "canary"
 }
 ```
 
 The model must be a canonical public id: no `@node` suffix and no upstream-only
 `moonshotai/kimi-k3.1-pro` id. `enabled` must be a JSON boolean; `lanes` must
 be a JSON integer from 2 through 5 (booleans are not integers here). `admission`
-must be `degraded` or `strict`. Existing saved entries and POST payloads without
-`admission` retain the `degraded` default. Successful
+must be `degraded` or `strict`; `scope` must be `canary` or `all` and defaults
+to `canary`. Existing saved entries and POST payloads without `admission` or
+`scope` retain their defaults. Successful
 GET and POST responses return the full settings snapshot with
 `cache-control: no-store`. A failed validation or persistence write retains
 the previous active configuration.
@@ -750,7 +753,40 @@ with `NIM_PLAYGROUND_RACE_SETTINGS_FILE` or
 `--playground-race-settings-file`. Each file belongs to one running router;
 do not point concurrent routers at it. Updates take effect for **new requests
 only**: an in-flight request keeps its original lane count and enabled state.
-There is no Dashboard racing UI or race-history view.
+
+`scope=canary` only races requests that send `x-nim-race-canary: 1`;
+`scope=all` races every unpinned request for that model. The dashboard shows
+these settings on every Playground base model card (enable/disable and N=2..5),
+using this HTTP API as the source of truth. Its Smoke action sends the canary
+header for an enabled snapshot, so a canary-scoped run really uses the recorded
+N-lane setting. Guard-disabled models stay read-only in the dashboard and the
+dashboard proxy refuses to enable them. See `GET /control/playground-race/settings`
+for the `disabled_by_guard` and `guard_disabled_reason` fields.
+
+Smoke runs are fixed-profile, operator-confirmed background jobs through the
+router: 20 client requests, one prompt, stream with usage requested,
+`temperature=0`, `max_tokens=32`, concurrency 3, no client retries, and one
+global job at a time. They store raw request JSONL plus a summary under
+`~/.local/share/nim-openai/smoke-runs/<model>/<run>/` and keep the last 20
+runs per model. Playground race attribution is reported **only** when the
+before/after per-model `requests_total` delta equals the number of started
+smoke requests, the winner delta also matches, and the race settings did not
+change during the run. Any concurrent Playground racing traffic, counter reset,
+or mid-run settings/guard change marks `race.available=false` and
+`race.exclusive=false` with a reason; never treat those global deltas as
+per-run attribution. Core request/TTFT/TPS statistics remain usable in that
+case. NIM and OpenCode Go runs are always single-route baselines.
+
+The browser acceptance evidence under
+`reports/acceptance/playground-race-ui-smoke/` is **synthetic fixture data**,
+not a production observation. Its committed router fixture simplifies
+lane-per-node accounting (for N=3 it charges one attempt to each of three
+distinct nodes per request; other lane counts are approximate). The attribution
+conditions above are unchanged and are tested against a separate fixture that
+increments per-model `requests_total` like the real race branch. The tracked
+acceptance files are `EVIDENCE.md`, the fixture, its run script and the marked
+JSON artifacts; browser screenshots are local-only and ignored in that
+directory.
 
 ##### Admission, winners, and cleanup
 
