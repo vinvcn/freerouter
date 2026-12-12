@@ -1,0 +1,176 @@
+{
+  "run": {
+    "baseline_reason": null,
+    "mode": "race",
+    "model": "playground/moonshotai/kimi-k3.1-pro",
+    "profile": {
+      "client_retries": 0,
+      "client_timeout_s": 600.0,
+      "concurrency": 3,
+      "max_tokens": 32,
+      "prompt": "In one short sentence, explain why fixed, reproducible benchmarks are useful when comparing model serving latency.",
+      "requests": 20,
+      "stream": true,
+      "temperature": 0
+    },
+    "provider": "playground",
+    "race_metrics_before": {
+      "attempts_total": 138,
+      "losers_cancelled_total": 0,
+      "node_order": [
+        "kimi-k3.1-pro-ph01",
+        "kimi-k3.1-pro-hk01"
+      ],
+      "nodes": {
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 69,
+          "wins_total": 23
+        },
+        "kimi-k3.1-pro-ph01": {
+          "attempts_total": 69,
+          "wins_total": 23
+        }
+      },
+      "requests_total": 46,
+      "winner_selected_total": 46
+    },
+    "race_settings": {
+      "admission": "degraded",
+      "disabled_by_guard": false,
+      "enabled": true,
+      "guard_disabled_reason": null,
+      "lanes": 3,
+      "scope": "canary"
+    },
+    "run_id": "20261212T093506415580-09b033",
+    "started_at": 1797068106.4157143
+  },
+  "summary": {
+    "baseline_reason": null,
+    "completion_tokens": null,
+    "duration_ms": {
+      "p50": null,
+      "p95": null,
+      "samples": 0
+    },
+    "error": null,
+    "error_categories": {
+      "cancelled": 3
+    },
+    "finished_at": 1797068108.116668,
+    "gtps": null,
+    "gtps_samples": 0,
+    "http_status_counts": {
+      "200": 3
+    },
+    "mode": "race",
+    "model": "playground/moonshotai/kimi-k3.1-pro",
+    "profile": {
+      "client_retries": 0,
+      "client_timeout_s": 600.0,
+      "concurrency": 3,
+      "max_tokens": 32,
+      "prompt": "In one short sentence, explain why fixed, reproducible benchmarks are useful when comparing model serving latency.",
+      "requests": 20,
+      "stream": true,
+      "temperature": 0
+    },
+    "provider": "playground",
+    "race": {
+      "attempts": null,
+      "attempts_per_request": null,
+      "available": false,
+      "exclusive": false,
+      "losers_cancelled": null,
+      "mode": "race",
+      "nodes": {},
+      "reason": "concurrent Playground traffic during run (per-model requests delta 4 != started 3)",
+      "requests_delta": 4,
+      "settings": {
+        "admission": "degraded",
+        "disabled_by_guard": false,
+        "enabled": true,
+        "guard_disabled_reason": null,
+        "lanes": 3,
+        "scope": "canary"
+      },
+      "settings_after": {
+        "admission": "degraded",
+        "disabled_by_guard": false,
+        "enabled": true,
+        "guard_disabled_reason": null,
+        "lanes": 3,
+        "scope": "canary"
+      },
+      "settings_changed": false,
+      "winner_delta": 4,
+      "winner_selected": null
+    },
+    "requests": {
+      "cancelled": 3,
+      "completed": 0,
+      "failed": 0,
+      "started": 3,
+      "succeeded": 0,
+      "target": 20
+    },
+    "run_id": "20261212T093506415580-09b033",
+    "started_at": 1797068106.4157143,
+    "status": "cancelled",
+    "tps": null,
+    "ttft_ms": {
+      "p50": null,
+      "p95": null,
+      "samples": 0
+    },
+    "usage_samples": 0,
+    "wall_s": 1.701
+  },
+  "requests": [
+    {
+      "index": 1,
+      "started_at": 1797068106.4249752,
+      "http_status": 200,
+      "status": "cancelled",
+      "error_category": "cancelled",
+      "error_message": "smoke run cancelled",
+      "ttft_ms": null,
+      "duration_ms": 1691.055,
+      "completion_tokens": null,
+      "usage": null,
+      "stream_events": 84,
+      "saw_done": false,
+      "saw_finish": false
+    },
+    {
+      "index": 3,
+      "started_at": 1797068106.4256186,
+      "http_status": 200,
+      "status": "cancelled",
+      "error_category": "cancelled",
+      "error_message": "smoke run cancelled",
+      "ttft_ms": null,
+      "duration_ms": 1690.597,
+      "completion_tokens": null,
+      "usage": null,
+      "stream_events": 84,
+      "saw_done": false,
+      "saw_finish": false
+    },
+    {
+      "index": 2,
+      "started_at": 1797068106.4253395,
+      "http_status": 200,
+      "status": "cancelled",
+      "error_category": "cancelled",
+      "error_message": "smoke run cancelled",
+      "ttft_ms": null,
+      "duration_ms": 1691.056,
+      "completion_tokens": null,
+      "usage": null,
+      "stream_events": 84,
+      "saw_done": false,
+      "saw_finish": false
+    }
+  ]
+}

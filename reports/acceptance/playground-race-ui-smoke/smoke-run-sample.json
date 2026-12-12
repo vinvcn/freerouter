@@ -15,23 +15,24 @@
     },
     "provider": "playground",
     "race_metrics_before": {
-      "attempts_total": 133,
-      "losers_cancelled_total": 84,
+      "attempts_total": 0,
+      "losers_cancelled_total": 0,
       "node_order": [
-        "node-a",
-        "node-b"
+        "kimi-k3.1-pro-ph01",
+        "kimi-k3.1-pro-hk01"
       ],
       "nodes": {
-        "node-a": {
-          "attempts_total": 69,
-          "wins_total": 28
+        "kimi-k3.1-pro-hk01": {
+          "attempts_total": 0,
+          "wins_total": 0
         },
-        "node-b": {
-          "attempts_total": 72,
-          "wins_total": 21
+        "kimi-k3.1-pro-ph01": {
+          "attempts_total": 0,
+          "wins_total": 0
         }
       },
-      "winner_selected_total": 49
+      "requests_total": 0,
+      "winner_selected_total": 0
     },
     "race_settings": {
       "admission": "degraded",
@@ -41,25 +42,24 @@
       "lanes": 3,
       "scope": "canary"
     },
-    "run_id": "20261212T085020649707-1d4de3",
-    "started_at": 1797065420.6499062
+    "run_id": "20261212T092925740762-e84b60",
+    "started_at": 1797067765.7409163
   },
   "summary": {
     "baseline_reason": null,
-    "completion_tokens": null,
+    "completion_tokens": 240,
     "duration_ms": {
-      "p50": 6054.052,
-      "p95": 6054.1069,
-      "samples": 3
+      "p50": 242.455,
+      "p95": 252.076,
+      "samples": 20
     },
     "error": null,
-    "error_categories": {
-      "cancelled": 3
-    },
-    "finished_at": 1797065431.7585368,
-    "gtps": null,
+    "error_categories": {},
+    "finished_at": 1797067767.4558477,
+    "gtps": 53.843,
+    "gtps_samples": 20,
     "http_status_counts": {
-      "200": 6
+      "200": 20
     },
     "mode": "race",
     "model": "playground/moonshotai/kimi-k3.1-pro",
@@ -75,23 +75,26 @@
     },
     "provider": "playground",
     "race": {
-      "attempts": 18,
-      "attempts_per_request": 6.0,
+      "attempts": 60,
+      "attempts_per_request": 3.0,
       "available": true,
-      "losers_cancelled": 12,
+      "exclusive": true,
+      "losers_cancelled": 0,
+      "mode": "race",
       "nodes": {
-        "node-a": {
-          "attempts": 9,
+        "kimi-k3.1-pro-hk01": {
+          "attempts": 30,
           "win_share": 0.5,
-          "wins": 3
+          "wins": 10
         },
-        "node-b": {
-          "attempts": 9,
+        "kimi-k3.1-pro-ph01": {
+          "attempts": 30,
           "win_share": 0.5,
-          "wins": 3
+          "wins": 10
         }
       },
       "reason": null,
+      "requests_delta": 20,
       "settings": {
         "admission": "degraded",
         "disabled_by_guard": false,
@@ -100,112 +103,418 @@
         "lanes": 3,
         "scope": "canary"
       },
-      "winner_selected": 6
+      "settings_after": {
+        "admission": "degraded",
+        "disabled_by_guard": false,
+        "enabled": true,
+        "guard_disabled_reason": null,
+        "lanes": 3,
+        "scope": "canary"
+      },
+      "settings_changed": false,
+      "winner_delta": 20,
+      "winner_selected": 20
     },
     "requests": {
-      "cancelled": 3,
-      "completed": 3,
+      "cancelled": 0,
+      "completed": 20,
       "failed": 0,
-      "started": 6,
-      "succeeded": 3,
+      "started": 20,
+      "succeeded": 20,
       "target": 20
     },
-    "run_id": "20261212T085020649707-1d4de3",
-    "started_at": 1797065420.6499062,
-    "status": "cancelled",
-    "tps": null,
+    "run_id": "20261212T092925740762-e84b60",
+    "started_at": 1797067765.7409163,
+    "status": "completed",
+    "tps": 49.213,
     "ttft_ms": {
-      "p50": 21.115,
-      "p95": 21.7513,
-      "samples": 3
+      "p50": 20.932499999999997,
+      "p95": 21.24365,
+      "samples": 20
     },
-    "usage_samples": 0,
-    "wall_s": 11.109
+    "usage_samples": 20,
+    "wall_s": 1.715
   },
   "requests": [
     {
-      "index": 3,
-      "started_at": 1797065420.65863,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.809,
-      "duration_ms": 6049.319,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 301,
-      "saw_done": false
-    },
-    {
       "index": 1,
-      "started_at": 1797065420.658073,
+      "started_at": 1797067765.7487793,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 21.822,
-      "duration_ms": 6054.113,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 301,
-      "saw_done": false
+      "ttft_ms": 20.887,
+      "duration_ms": 242.014,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
     },
     {
       "index": 2,
-      "started_at": 1797065420.6583564,
+      "started_at": 1797067765.74907,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 21.115,
-      "duration_ms": 6054.052,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 301,
-      "saw_done": false
+      "ttft_ms": 21.097,
+      "duration_ms": 242.641,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
     },
     {
-      "index": 6,
-      "started_at": 1797065426.7080112,
+      "index": 3,
+      "started_at": 1797067765.7494652,
       "http_status": 200,
-      "status": "cancelled",
-      "error_category": "cancelled",
-      "error_message": "smoke run cancelled",
-      "ttft_ms": null,
-      "duration_ms": 5047.654,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 251,
-      "saw_done": false
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.162,
+      "duration_ms": 242.497,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
     },
     {
       "index": 4,
-      "started_at": 1797065426.7122393,
+      "started_at": 1797067765.99087,
       "http_status": 200,
-      "status": "cancelled",
-      "error_category": "cancelled",
-      "error_message": "smoke run cancelled",
-      "ttft_ms": null,
-      "duration_ms": 5045.34,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 251,
-      "saw_done": false
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.802,
+      "duration_ms": 242.172,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 6,
+      "started_at": 1797067765.9919975,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.567,
+      "duration_ms": 241.833,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
     },
     {
       "index": 5,
-      "started_at": 1797065426.712445,
+      "started_at": 1797067765.9917955,
       "http_status": 200,
-      "status": "cancelled",
-      "error_category": "cancelled",
-      "error_message": "smoke run cancelled",
-      "ttft_ms": null,
-      "duration_ms": 5045.918,
-      "completion_tokens": null,
-      "usage": null,
-      "stream_events": 251,
-      "saw_done": false
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.989,
+      "duration_ms": 242.413,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 7,
+      "started_at": 1797067766.2330961,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.717,
+      "duration_ms": 242.102,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 8,
+      "started_at": 1797067766.2342465,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.75,
+      "duration_ms": 242.194,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 9,
+      "started_at": 1797067766.233946,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.084,
+      "duration_ms": 242.664,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 10,
+      "started_at": 1797067766.4752781,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.968,
+      "duration_ms": 242.06,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 11,
+      "started_at": 1797067766.4764884,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.696,
+      "duration_ms": 241.902,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 12,
+      "started_at": 1797067766.476661,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.909,
+      "duration_ms": 242.656,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 13,
+      "started_at": 1797067766.7174284,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 22.13,
+      "duration_ms": 243.722,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 15,
+      "started_at": 1797067766.7193618,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.602,
+      "duration_ms": 242.213,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 14,
+      "started_at": 1797067766.718428,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.168,
+      "duration_ms": 243.38,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 17,
+      "started_at": 1797067766.9618633,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.896,
+      "duration_ms": 251.164,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 16,
+      "started_at": 1797067766.9612167,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.752,
+      "duration_ms": 252.072,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 18,
+      "started_at": 1797067766.9616625,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.061,
+      "duration_ms": 252.152,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 19,
+      "started_at": 1797067767.213348,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.956,
+      "duration_ms": 242.279,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 20,
+      "started_at": 1797067767.2130792,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.197,
+      "duration_ms": 242.629,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
     }
   ]
 }

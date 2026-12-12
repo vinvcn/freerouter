@@ -4260,7 +4260,7 @@ function raceControlHTML(model) {
   const note = guard
     ? `<span class="race-note race-guard">Guard 已禁用竞速：${esc(guardReason)} · 不会自动启用</span>`
     : entry.enabled
-      ? `<span class="race-note race-on">已启用 · 新请求最多 ${entry.lanes} 路；运行中的请求不重启</span>`
+      ? `<span class="race-note race-on">已启用 · 新请求最多 ${entry.lanes} 路 · scope=${esc(entry.scope || "canary")}；运行中的请求不重启</span>`
       : `<span class="race-note">已停用 · 新请求单路（保留 N=${entry.lanes}）</span>`;
   const lockNote = locked ? `<span class="race-note">Smoke 运行中，竞速设置已锁定</span>` : "";
   return `<div class="race-row">
@@ -4338,6 +4338,9 @@ function smokeSummaryHTML(model, latest) {
     const winners = Object.entries(race.nodes || {})
       .filter(([, node]) => node.wins > 0)
       .map(([name, node]) => `${name} ${Math.round((node.win_share || 0) * 100)}%`);
+    if (race.settings && race.settings.scope) {
+      bits.push(`scope ${race.settings.scope}`);
+    }
     if (winners.length) bits.push(`胜出 ${winners.join(" / ")}`);
   }
   const link = latest.run_id
@@ -4394,7 +4397,10 @@ function smokeConfirm(model, provider) {
     } else if (!entry.enabled) {
       route = `单路基线（竞速未启用，保留 N=${entry.lanes}）`;
     } else {
-      route = `竞速 ${entry.lanes} 路`;
+      const scope = entry.scope || "canary";
+      route = scope === "canary"
+        ? `竞速 ${entry.lanes} 路 · scope=canary（Smoke 显式发送 x-nim-race-canary: 1）`
+        : `竞速 ${entry.lanes} 路 · scope=all`;
     }
   }
   return confirm(`Smoke 测试 ${model}\n当前：${route}\n固定参数：20 个请求 · stream=true · temperature=0 · max_tokens=32 · 并发 3 · 客户端无重试\n开始？`);
@@ -5531,29 +5537,59 @@ def smoke_cancel_action(payload: dict) -> tuple[int, dict]:
         return exc.status, {"ok": False, "error": str(exc), "code": exc.code}
 
 
+def _cache_race_settings(result: dict) -> None:
+    if not isinstance(result.get("models"), dict):
+        return
+    with _lock:
+        race_settings_state["ok"] = True
+        race_settings_state["snapshot"] = result
+        race_settings_state["error"] = None
+        race_settings_state["updated"] = time.time()
+
+
 def playground_race_action(payload: dict, path: str) -> tuple[int, dict]:
-    """Proxy race settings, refusing changes to an actively smoke-tested model."""
+    """Proxy race settings with the smoke lock and the guard no-override rule."""
     if payload.get("action") == "set_model":
+        model = payload.get("model")
         active = smoke_manager.snapshot().get("job") or {}
         if (
             active.get("status") == "running"
             and active.get("provider") == "playground"
-            and active.get("model") == payload.get("model")
+            and active.get("model") == model
         ):
             return 409, {
                 "ok": False,
                 "error": "该模型正在运行 Smoke；竞速设置已锁定，结束后再修改。",
                 "code": "smoke_run_active",
             }
+        if payload.get("enabled") is True:
+            live_status, live = _router_settings_action(None, path, 10)
+            if live_status != 200 or not isinstance(live, dict) or not isinstance(
+                live.get("models"), dict
+            ):
+                return 503, {
+                    "ok": False,
+                    "error": "无法读取实时竞速设置；为安全起见未启用。",
+                    "code": "settings_unavailable",
+                }
+            _cache_race_settings(live)
+            entry = live["models"].get(model)
+            if not isinstance(entry, dict):
+                return 404, {
+                    "ok": False,
+                    "error": "未知的 Playground 模型。",
+                    "code": "model_not_found",
+                }
+            if entry.get("disabled_by_guard"):
+                reason = entry.get("guard_disabled_reason") or "未提供原因"
+                return 409, {
+                    "ok": False,
+                    "error": f"Guard 已禁用竞速：{reason}；拒绝自动启用。",
+                    "code": "guard_disabled",
+                }
     status, result = _router_settings_action(payload, path, 10)
-    if status == 200 and isinstance(result, dict) and isinstance(
-        result.get("models"), dict
-    ):
-        with _lock:
-            race_settings_state["ok"] = True
-            race_settings_state["snapshot"] = result
-            race_settings_state["error"] = None
-            race_settings_state["updated"] = time.time()
+    if status == 200 and isinstance(result, dict):
+        _cache_race_settings(result)
     return status, result
 
 

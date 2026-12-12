@@ -20,11 +20,14 @@ KIMI = "playground/moonshotai/kimi-k3.1-pro"
 class FixtureRouter:
     """A loopback router stand-in for smoke-job and dashboard tests."""
 
+    NODES = ("kimi-k3.1-pro-ph01", "kimi-k3.1-pro-hk01")
+
     def __init__(
         self,
         *,
         settings_enabled: bool = True,
         lanes: int = 3,
+        scope: str = "canary",
         disabled_by_guard: bool = False,
         usage: bool = True,
         chunk_delay: float = 0.0,
@@ -35,6 +38,7 @@ class FixtureRouter:
     ) -> None:
         self.settings_enabled = settings_enabled
         self.lanes = lanes
+        self.scope = scope
         self.disabled_by_guard = disabled_by_guard
         self.guard_reason = "fixture guard" if disabled_by_guard else None
         self.usage = usage
@@ -49,6 +53,16 @@ class FixtureRouter:
         self.active = 0
         self.max_active = 0
         self.bodies: list[dict] = []
+        self.headers_seen: list[dict[str, str]] = []
+        self.race = {
+            KIMI: {
+                "requests": 0, "attempts": 0, "winners": 0,
+                "losers": 0,
+                "nodes": {
+                    name: {"attempts": 0, "wins": 0} for name in self.NODES
+                },
+            },
+        }
         self.server = None
 
     @property
@@ -61,7 +75,7 @@ class FixtureRouter:
                     "enabled": self.settings_enabled,
                     "lanes": self.lanes,
                     "admission": "degraded",
-                    "scope": "canary",
+                    "scope": self.scope,
                     "disabled_by_guard": self.disabled_by_guard,
                     "guard_disabled_reason": self.guard_reason,
                     "guard_disabled_at": 1.0 if self.disabled_by_guard else None,
@@ -71,25 +85,49 @@ class FixtureRouter:
 
     def metrics(self) -> dict:
         with self.lock:
-            requests = self.requests
-        race_nodes = {
-            "node-a": {"attempts_total": 5 + requests * 2, "wins_total": requests},
-            "node-b": {"attempts_total": 5 + requests, "wins_total": 0},
-        }
-        return {
-            "routing": {
-                "playground_race": {
-                    "models": {
-                        KIMI: {
-                            "attempts_total": 10 + requests * 3,
-                            "winner_selected_total": 8 + requests,
-                            "losers_cancelled_total": 2 + requests * 2,
-                            "nodes": race_nodes,
-                        },
+            state = {
+                model: {
+                    "requests_total": race["requests"],
+                    "attempts_total": race["attempts"],
+                    "winner_selected_total": race["winners"],
+                    "losers_cancelled_total": race["losers"],
+                    "nodes": {
+                        name: {
+                            "attempts_total": node["attempts"],
+                            "wins_total": node["wins"],
+                        }
+                        for name, node in race["nodes"].items()
                     },
-                },
-            },
-        }
+                }
+                for model, race in self.race.items()
+            }
+        return {"routing": {"playground_race": {"models": state}}}
+
+    def contaminate(self, model: str = KIMI) -> None:
+        """Simulate one concurrent Playground race request."""
+        with self.lock:
+            race = self.race[model]
+            race["requests"] += 1
+            race["attempts"] += self.lanes
+            race["winners"] += 1
+            node = self.NODES[race["winners"] % len(self.NODES)]
+            race["nodes"][node]["attempts"] += self.lanes
+            race["nodes"][node]["wins"] += 1
+
+    def _record_race(self, model: str, canary: bool) -> None:
+        # Caller holds the lock. Mirrors the router race branch: per-model
+        # requests_total only moves for requests actually starting a race.
+        race = self.race.get(model)
+        if race is None or not self.settings_enabled or self.disabled_by_guard:
+            return
+        if self.scope != "all" and not canary:
+            return
+        race["requests"] += 1
+        race["attempts"] += self.lanes
+        race["winners"] += 1
+        node = self.NODES[race["winners"] % len(self.NODES)]
+        race["nodes"][node]["attempts"] += self.lanes
+        race["nodes"][node]["wins"] += 1
 
     def start(self) -> str:
         owner = self
@@ -121,10 +159,16 @@ class FixtureRouter:
                     return
                 length = int(self.headers.get("content-length", "0"))
                 body = json.loads(self.rfile.read(length).decode())
+                canary = self.headers.get("x-nim-race-canary") == "1"
+                include_usage = bool(
+                    (body.get("stream_options") or {}).get("include_usage")
+                )
                 with owner.lock:
                     owner.requests += 1
                     index = owner.requests
                     owner.bodies.append(body)
+                    owner.headers_seen.append({key.lower(): value for key, value in self.headers.items()})
+                    owner._record_race(str(body.get("model") or ""), canary)
                     owner.active += 1
                     owner.max_active = max(owner.max_active, owner.active)
                 try:
@@ -148,7 +192,7 @@ class FixtureRouter:
                         }]})
                     if owner.truncate:
                         return
-                    if owner.usage and not owner.hang_after_first:
+                    if owner.usage and include_usage and not owner.hang_after_first:
                         self._event({"choices": [], "usage": {
                             "prompt_tokens": 7,
                             "completion_tokens": owner.tokens,
@@ -230,8 +274,9 @@ def test_smoke_job_lifecycle_records_requests_and_race_deltas(
     assert summary["race"]["attempts"] == 60
     assert summary["race"]["attempts_per_request"] == 3.0
     assert summary["race"]["winner_selected"] == 20
-    assert summary["race"]["nodes"]["node-a"]["wins"] == 20
-    assert summary["race"]["nodes"]["node-a"]["win_share"] == 1.0
+    assert summary["race"]["nodes"]["kimi-k3.1-pro-ph01"]["wins"] == 10
+    assert summary["race"]["nodes"]["kimi-k3.1-pro-ph01"]["win_share"] == 0.5
+    assert summary["race"]["nodes"]["kimi-k3.1-pro-hk01"]["wins"] == 10
 
     assert router.requests == 20
     assert router.max_active <= 3
@@ -239,7 +284,12 @@ def test_smoke_job_lifecycle_records_requests_and_race_deltas(
     assert all(
         body["stream"] is True and body["temperature"] == 0
         and body["max_tokens"] == 32
+        and body["stream_options"] == {"include_usage": True}
         for body in router.bodies
+    )
+    assert all(
+        headers.get("x-nim-race-canary") == "1"
+        for headers in router.headers_seen
     )
     rows = [
         json.loads(line)
@@ -248,6 +298,8 @@ def test_smoke_job_lifecycle_records_requests_and_race_deltas(
     ]
     assert len(rows) == 20
     assert all(row["http_status"] == 200 for row in rows)
+    assert all(row["status"] == "success" for row in rows)
+    assert all(row["saw_done"] or row["saw_finish"] for row in rows)
 
 
 def test_smoke_job_cancel_marks_cancelled_and_keeps_raw_rows(tmp_path) -> None:
@@ -326,6 +378,13 @@ def test_smoke_job_single_route_baseline_when_racing_disabled(
     assert summary["mode"] == "single_route"
     assert summary["baseline_reason"] == "racing disabled"
     assert summary["requests"]["succeeded"] == 2
+    assert summary["race"]["available"] is False
+    assert summary["race"]["exclusive"] is False
+    assert "single-route baseline" in summary["race"]["reason"]
+    assert all(
+        "x-nim-race-canary" not in headers
+        for headers in router.headers_seen
+    )
 
 
 def test_smoke_job_guard_disabled_is_never_overridden(tmp_path) -> None:
@@ -338,6 +397,7 @@ def test_smoke_job_guard_disabled_is_never_overridden(tmp_path) -> None:
         summary = manager.latest_summary(KIMI)
         assert summary["mode"] == "single_route"
         assert "fixture guard" in summary["baseline_reason"]
+        assert summary["race"]["available"] is False
         assert router.settings["models"][KIMI]["enabled"] is False
         assert router.settings["models"][KIMI]["disabled_by_guard"] is True
     finally:
@@ -439,6 +499,96 @@ def test_smoke_job_internal_request_error_is_recorded(router, tmp_path) -> None:
     assert summary["requests"]["failed"] == 1
     assert summary["requests"]["succeeded"] == 0
     assert summary["error_categories"] == {"internal_error": 1}
+
+
+@pytest.mark.parametrize("scope", ["canary", "all"])
+def test_smoke_job_uses_canary_header_and_exclusive_attribution(
+    tmp_path, scope,
+) -> None:
+    router = FixtureRouter(scope=scope, chunk_delay=0.0)
+    router.start()
+    try:
+        manager = manager_for(router, tmp_path, total=2, concurrency=2)
+        manager.start(KIMI, "playground")
+        manager.wait(30)
+        summary = manager.latest_summary(KIMI)
+        assert summary["mode"] == "race"
+        assert summary["race"]["settings"]["scope"] == scope
+        assert all(
+            headers.get("x-nim-race-canary") == "1"
+            for headers in router.headers_seen
+        )
+        assert summary["race"]["available"] is True
+        assert summary["race"]["exclusive"] is True
+        assert summary["race"]["requests_delta"] == 2
+        assert summary["race"]["winner_delta"] == 2
+        assert summary["race"]["attempts"] == 6
+        assert summary["race"]["attempts_per_request"] == 3.0
+    finally:
+        router.stop()
+
+
+def test_smoke_job_marks_race_unavailable_under_concurrent_traffic(
+    tmp_path,
+) -> None:
+    router = FixtureRouter(chunk_delay=0.02, tokens=10)
+    router.start()
+    try:
+        manager = manager_for(router, tmp_path, total=4, concurrency=1)
+        manager.start(KIMI, "playground")
+        deadline = time.time() + 10
+        while router.requests < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        router.contaminate(KIMI)
+        manager.wait(30)
+        summary = manager.latest_summary(KIMI)
+        assert summary["requests"]["succeeded"] == 4
+        assert summary["race"]["available"] is False
+        assert summary["race"]["exclusive"] is False
+        assert summary["race"]["requests_delta"] == 5
+        assert "concurrent Playground traffic" in summary["race"]["reason"]
+        # Core request statistics remain usable even without attribution.
+        assert summary["ttft_ms"]["samples"] == 4
+        assert summary["completion_tokens"] == 40
+    finally:
+        router.stop()
+
+
+def test_smoke_job_detects_settings_change_during_run(tmp_path) -> None:
+    router = FixtureRouter(chunk_delay=0.02, tokens=10)
+    router.start()
+    try:
+        manager = manager_for(router, tmp_path, total=2, concurrency=1)
+        manager.start(KIMI, "playground")
+        deadline = time.time() + 10
+        while router.requests < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        router.lanes = 4
+        manager.wait(30)
+        summary = manager.latest_summary(KIMI)
+        assert summary["race"]["available"] is False
+        assert summary["race"]["settings_changed"] is True
+        assert summary["race"]["reason"] == "race settings changed during run"
+    finally:
+        router.stop()
+
+
+def test_smoke_job_short_generation_gtps_uses_real_interval(tmp_path) -> None:
+    router = FixtureRouter(chunk_delay=0.002, tokens=32)
+    router.start()
+    try:
+        manager = manager_for(router, tmp_path, total=1, concurrency=1)
+        manager.start(KIMI, "playground")
+        manager.wait(30)
+        summary = manager.latest_summary(KIMI)
+        assert summary["completion_tokens"] == 32
+        assert summary["gtps_samples"] == 1
+        # The old one-second floor reported ~32 tok/s here. The actual
+        # generation interval is tens of milliseconds.
+        assert summary["gtps"] > 100
+        assert summary["gtps"] >= summary["tps"]
+    finally:
+        router.stop()
 
 
 def test_smoke_job_metadata_under_configured_state_dir(router, tmp_path) -> None:

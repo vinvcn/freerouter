@@ -83,6 +83,7 @@ def _race_snapshot(payload: dict[str, Any], model: str) -> dict[str, Any] | None
         raw = {}
     nodes = raw.get("nodes") if isinstance(raw.get("nodes"), dict) else {}
     snapshot = {
+        "requests_total": int(raw.get("requests_total") or 0),
         "attempts_total": int(raw.get("attempts_total") or 0),
         "winner_selected_total": int(raw.get("winner_selected_total") or 0),
         "losers_cancelled_total": int(raw.get("losers_cancelled_total") or 0),
@@ -99,40 +100,92 @@ def _race_snapshot(payload: dict[str, Any], model: str) -> dict[str, Any] | None
     return snapshot
 
 
+RACE_SETTING_KEYS = (
+    "enabled", "lanes", "admission", "scope",
+    "disabled_by_guard", "guard_disabled_reason",
+)
+
+
+def _settings_signature(settings: dict[str, Any] | None) -> dict[str, Any] | None:
+    if settings is None:
+        return None
+    return {key: settings.get(key) for key in RACE_SETTING_KEYS}
+
+
 def _diff_race(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
     *,
-    completed: int,
+    started: int,
+    mode: str,
     settings: dict[str, Any] | None,
+    settings_after: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    """Attribute router race counters to one run only when it is exclusive.
+
+    A global before/after delta is not attributable when another Playground
+    request raced the same model, or when settings changed mid-run. In those
+    cases the smoke request/TTFT stats stay valid, but race attribution is
+    reported as unavailable rather than guessed.
+    """
     result: dict[str, Any] = {
+        "mode": mode,
         "settings": settings,
+        "settings_after": settings_after,
+        "settings_changed": (
+            _settings_signature(settings) != _settings_signature(settings_after)
+        ),
         "available": False,
+        "exclusive": False,
+        "requests_delta": None,
+        "winner_delta": None,
         "attempts": None,
         "winner_selected": None,
         "losers_cancelled": None,
+        "attempts_per_request": None,
         "nodes": {},
         "reason": None,
     }
     if before is None or after is None:
         result["reason"] = "router race metrics unavailable"
         return result
-    counters = ("attempts_total", "winner_selected_total", "losers_cancelled_total")
+    counters = (
+        "requests_total", "attempts_total",
+        "winner_selected_total", "losers_cancelled_total",
+    )
     deltas = {key: after[key] - before[key] for key in counters}
     if any(value < 0 for value in deltas.values()):
         result["reason"] = "router race counters reset during run"
         return result
-    result.update({
-        "available": True,
-        "attempts": deltas["attempts_total"],
-        "winner_selected": deltas["winner_selected_total"],
-        "losers_cancelled": deltas["losers_cancelled_total"],
-        "attempts_per_request": (
-            round(deltas["attempts_total"] / completed, 3)
-            if completed > 0 else None
-        ),
-    })
+    result["requests_delta"] = deltas["requests_total"]
+    result["winner_delta"] = deltas["winner_selected_total"]
+    if mode != "race" or not settings or not settings.get("enabled") or (
+        settings.get("disabled_by_guard")
+    ):
+        result["reason"] = "single-route baseline: racing disabled"
+        return result
+    if settings_after is None:
+        result["reason"] = "cannot verify race settings unchanged during run"
+        return result
+    if result["settings_changed"]:
+        result["reason"] = "race settings changed during run"
+        return result
+    if started <= 0:
+        result["reason"] = "no smoke requests started"
+        return result
+    if deltas["requests_total"] != started:
+        result["reason"] = (
+            "concurrent Playground traffic during run "
+            f"(per-model requests delta {deltas['requests_total']} != "
+            f"started {started})"
+        )
+        return result
+    if deltas["winner_selected_total"] != started:
+        result["reason"] = (
+            "winner selection delta does not match started requests "
+            f"({deltas['winner_selected_total']} != {started})"
+        )
+        return result
     nodes: dict[str, dict[str, Any]] = {}
     winners = deltas["winner_selected_total"]
     for name in after.get("node_order") or after["nodes"]:
@@ -141,9 +194,7 @@ def _diff_race(
         attempts = new["attempts_total"] - old["attempts_total"]
         wins = new["wins_total"] - old["wins_total"]
         if attempts < 0 or wins < 0:
-            result["available"] = False
             result["reason"] = "router node race counters reset during run"
-            result["nodes"] = {}
             return result
         if attempts or wins:
             nodes[name] = {
@@ -151,7 +202,15 @@ def _diff_race(
                 "wins": wins,
                 "win_share": round(wins / winners, 4) if winners else None,
             }
-    result["nodes"] = nodes
+    result.update({
+        "available": True,
+        "exclusive": True,
+        "attempts": deltas["attempts_total"],
+        "winner_selected": deltas["winner_selected_total"],
+        "losers_cancelled": deltas["losers_cancelled_total"],
+        "attempts_per_request": round(deltas["attempts_total"] / started, 3),
+        "nodes": nodes,
+    })
     return result
 
 
@@ -544,17 +603,20 @@ class SmokeJobManager:
             "model": self._meta["model"],
             "messages": [{"role": "user", "content": SMOKE_PROMPT}],
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": 0,
             "max_tokens": SMOKE_MAX_TOKENS,
         }).encode("utf-8")
+        headers = {
+            "content-type": "application/json",
+            "accept": "text/event-stream",
+        }
+        if self._meta.get("mode") == "race" and (
+            self._meta.get("race_settings") or {}
+        ).get("enabled"):
+            headers["x-nim-race-canary"] = "1"
         request = urllib.request.Request(
-            self.chat_url,
-            data=body,
-            headers={
-                "content-type": "application/json",
-                "accept": "text/event-stream",
-            },
-            method="POST",
+            self.chat_url, data=body, headers=headers, method="POST",
         )
         first_token: float | None = None
         try:
@@ -728,12 +790,18 @@ class SmokeJobManager:
             if error:
                 job["error"] = error
             race_after = None
+            settings_after = None
             run_dir = self._run_dir
         try:
             if meta.get("provider") == "playground":
                 race_after = self._race_metrics(meta["model"])
+                try:
+                    settings_after = self._playground_settings(meta["model"])
+                except SmokeJobError:
+                    settings_after = None
             summary = self._summarize(
-                meta, rows, job, status, error, finished_at, race_after,
+                meta, rows, job, status, error, finished_at,
+                race_after, settings_after,
             )
             with self._lock:
                 if self._job is job:
@@ -758,6 +826,7 @@ class SmokeJobManager:
         error: str | None,
         finished_at: float,
         race_after: dict[str, Any] | None,
+        settings_after: dict[str, Any] | None,
     ) -> dict[str, Any]:
         completed = [row for row in rows if row["status"] in {"success", "failed"}]
         successes = [row for row in rows if row["status"] == "success"]
@@ -789,12 +858,22 @@ class SmokeJobManager:
         duration_total = sum(
             (row.get("duration_ms") or 0) / 1000.0 for row in usage_successes
         )
-        generation_total = 0.0
+        tps_tokens = sum(
+            row["completion_tokens"] for row in usage_successes
+        )
+        # GTPS uses one numerator/denominator set: only requests that reported
+        # usage, a duration, a TTFT and a positive generation interval.
+        gtps_rows = []
         for row in usage_successes:
             duration = (row.get("duration_ms") or 0) / 1000.0
-            ttft = (row.get("ttft_ms") or 0) / 1000.0
-            if row.get("ttft_ms") is not None:
-                generation_total += max(1.0, duration - ttft)
+            ttft = row.get("ttft_ms")
+            if ttft is None:
+                continue
+            generation = duration - (ttft / 1000.0)
+            if generation > 0:
+                gtps_rows.append((row["completion_tokens"], generation))
+        gtps_tokens = sum(tokens for tokens, _ in gtps_rows)
+        generation_total = sum(generation for _, generation in gtps_rows)
         status_counts: dict[str, int] = {}
         error_counts: dict[str, int] = {}
         for row in rows:
@@ -809,8 +888,10 @@ class SmokeJobManager:
         if meta.get("provider") == "playground":
             race = _diff_race(
                 meta.get("race_metrics_before"), race_after,
-                completed=len(completed),
+                started=len(rows),
+                mode=str(meta.get("mode") or "single_route"),
                 settings=meta.get("race_settings"),
+                settings_after=settings_after,
             )
         return {
             "run_id": meta["run_id"],
@@ -855,13 +936,14 @@ class SmokeJobManager:
             "completion_tokens": completion_tokens,
             "usage_samples": len(usage_rows),
             "tps": (
-                round(completion_tokens / duration_total, 3)
-                if completion_tokens is not None and duration_total > 0 else None
+                round(tps_tokens / duration_total, 3)
+                if usage_successes and duration_total > 0 else None
             ),
             "gtps": (
-                round(completion_tokens / generation_total, 3)
-                if completion_tokens is not None and generation_total > 0 else None
+                round(gtps_tokens / generation_total, 3)
+                if gtps_rows and generation_total > 0 else None
             ),
+            "gtps_samples": len(gtps_rows),
             "race": race,
         }
 
