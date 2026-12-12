@@ -132,7 +132,7 @@ else
   NODE_INSTANCE="$INSTANCE"
 fi
 WS_FILE="$HOME/.local/share/nim-openai/instances/${NODE_INSTANCE}/ph-chrome.ws"
-# Port/proxy come from the instance env file; fall back to main defaults.
+# Port/proxy come from the instance env file; an absent proxy means direct.
 INSTANCE_ENV="$INSTANCE_DIR/env"
 PORT=""
 PROXY=""
@@ -141,7 +141,11 @@ if [ -f "$INSTANCE_ENV" ]; then
   PROXY=$(grep -E '^NIM_PH_PROXY=' "$INSTANCE_ENV" | tail -1 | cut -d= -f2-)
 fi
 PORT="${PORT:-8000}"
-PROXY="${PROXY:-http://127.0.0.1:17897}"
+PROXY="${PROXY:-direct}"
+case "${PROXY,,}" in
+  ""|direct|none|off) PROXY="direct"; PROXY_ARGS=(--no-proxy) ;;
+  *) PROXY_ARGS=(--proxy "$PROXY") ;;
+esac
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 CHROME_UNIT="nim-ph-chrome@${NODE_INSTANCE}.service"
 if [[ "$INSTANCE" == *"__"* ]]; then
@@ -204,7 +208,7 @@ start_legacy() {
   ws=$(cat "$WS_FILE")
   setsid nohup python3 -m nim_openai --backend playground --port "$PORT" \
     --max-concurrency 5 \
-    --proxy "$PROXY" \
+    "${PROXY_ARGS[@]}" \
     --cdp-transport ws --cdp-ws "$ws" \
     >>"$LOG_FILE" 2>&1 </dev/null &
   if ! wait_health; then
@@ -262,6 +266,9 @@ list_instances() {
     name=$(basename "$(dirname "$env_file")")
     port=$(grep -E '^NIM_PORT=' "$env_file" | tail -1 | cut -d= -f2-)
     proxy=$(grep -E '^NIM_PH_PROXY=' "$env_file" | tail -1 | cut -d= -f2-)
+    case "${proxy,,}" in
+      ""|direct|none|off) proxy=direct ;;
+    esac
     if [[ "$name" == *"__"* ]]; then
       node_name="kimi-k3.1-pro-${name%%__*}"
       chrome_st=$(systemctl --user is-active "nim-ph-chrome@${node_name}.service" 2>/dev/null || echo "-")
@@ -276,7 +283,7 @@ list_instances() {
       health="unreachable"
     fi
     printf "%-26s %-6s %-26s %-9s %-9s %s\n" \
-      "$name" "${port:-?}" "${proxy:-?}" "$chrome_st" "$wrapper_st" "$health"
+      "$name" "${port:-?}" "${proxy:-direct}" "$chrome_st" "$wrapper_st" "$health"
   done
 }
 

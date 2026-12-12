@@ -398,8 +398,11 @@ directly.
   matches every `ChatRequest` field so documentation cannot drift.
 - Optional upstream routing: `--proxy` is passed only to `UpstreamClient`.
   When set, `httpx.AsyncClient` uses it and `trust_env=False`, so an inherited
-  `HTTPS_PROXY` cannot override it. `/health` reports the effective explicit
-  proxy (`env` when unset).
+  `HTTPS_PROXY` cannot override it. `--no-proxy` (and the `direct` sentinel)
+  also sets `trust_env=False` but omits the proxy, which forces direct egress
+  even when the systemd user manager exports `HTTP_PROXY`/`ALL_PROXY`.
+  `/health` reports the effective explicit proxy, `direct`, or `env` when no
+  explicit egress setting exists.
 - The PH setup uses a Clash Verge `listeners` entry forced to
   `🇵🇭 Philippines丨01` on `127.0.0.1:17897`, plus a dedicated Chrome launched
   with `--proxy-server=http://127.0.0.1:17897`. The browser and the Python

@@ -125,12 +125,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,  # supplied privately by the instance env
     )
     s.add_argument("--max-concurrency", type=int, default=5)
-    s.add_argument(
+    egress = s.add_mutually_exclusive_group()
+    egress.add_argument(
         "--proxy",
         default=None,
         help=(
             "HTTP proxy for upstream NVIDIA requests only, e.g. "
-            "http://127.0.0.1:17897"
+            "http://127.0.0.1:17897; 'direct' disables the proxy"
+        ),
+    )
+    egress.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help=(
+            "Connect directly and ignore HTTP_PROXY/HTTPS_PROXY/ALL_PROXY "
+            "for upstream requests"
         ),
     )
     s.add_argument("--connect-timeout", type=float, default=15.0)
@@ -209,6 +218,7 @@ def main() -> None:
         nim_monitor_probe_key=args.monitor_probe_key,
         max_concurrency=args.max_concurrency,
         proxy=args.proxy,
+        direct=args.no_proxy,
         connect_timeout=args.connect_timeout,
         read_timeout=args.read_timeout,
         mint_timeout=args.mint_timeout,

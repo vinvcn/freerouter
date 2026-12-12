@@ -1029,8 +1029,9 @@ def build_openapi(cfg: Config) -> dict[str, Any]:
                         "proxy": {
                             "type": "string",
                             "description": (
-                                "Explicit upstream proxy URL, or `env` when "
-                                "environment proxy variables are in effect."
+                                "Explicit upstream proxy URL, `direct` when "
+                                "proxy environment variables are ignored, or "
+                                "`env` when they are in effect."
                             ),
                         },
                         "target_id": {

@@ -250,6 +250,38 @@ def test_launcher_display_override_reaches_chrome(monkeypatch, tmp_path):
     assert launched["env"]["XAUTHORITY"] == str(tmp_path / "Xauthority")
 
 
+def test_launcher_direct_mode_uses_no_proxy_server(monkeypatch, tmp_path):
+    monkeypatch.setenv("NIM_PH_PROXY", "direct")
+    monkeypatch.setenv("NIM_INSTANCE", "direct-test")
+    monkeypatch.setenv("NIM_INSTANCE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIM_PH_CHROME_PROFILE", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("HTTP_PROXY", "http://stale.proxy:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://stale.proxy:7897")
+    chrome = load_chrome(monkeypatch)
+    monkeypatch.setattr(chrome, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(chrome, "PROFILE_DIR", tmp_path / "chrome-profile")
+    monkeypatch.setattr(chrome, "PID_FILE", tmp_path / "ph-chrome.pid")
+    monkeypatch.setattr(chrome, "LOG_FILE", tmp_path / "chrome.log")
+
+    launched = {}
+
+    class FakeProcess:
+        pid = 4321
+
+    def fake_popen(cmd, **kwargs):
+        launched["cmd"] = cmd
+        launched["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr(chrome.subprocess, "Popen", fake_popen)
+    chrome.launch_chrome()
+    assert chrome.DIRECT is True
+    assert "--no-proxy-server" in launched["cmd"]
+    assert not any(arg.startswith("--proxy-server=") for arg in launched["cmd"])
+    assert "HTTP_PROXY" not in launched["env"]
+    assert "HTTPS_PROXY" not in launched["env"]
+
+
 @pytest.mark.asyncio
 async def test_model_owner_is_not_hardcoded_to_kimi():
     backend = PlaygroundBackend(

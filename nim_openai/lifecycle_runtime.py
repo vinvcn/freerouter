@@ -26,6 +26,7 @@ import httpx
 from .failures import Failure, classify_failure
 from .models import PlaygroundModel
 from .probe import probe_headers
+from .proxy import DIRECT, cli_args as proxy_cli_args, is_direct, normalized as normalized_proxy
 from .tabs import (
     close_model_tabs_sync,
     ensure_model_tab_sync,
@@ -41,7 +42,7 @@ class NodeSpec:
     label: str
     chrome_instance: str
     cdp_port: int
-    proxy: str
+    proxy: str = DIRECT
     headless: bool = False
     chrome_profile: str | None = None
     nebula_pause: bool = True
@@ -156,7 +157,7 @@ class LifecycleConfig:
             "NIM_PORT": str(model.ports[node.id]),
             "NIM_PUBLIC_MODEL": model.public_id,
             "NIM_NODE_LABEL": node.label,
-            "NIM_PH_PROXY": node.proxy,
+            "NIM_PH_PROXY": normalized_proxy(node.proxy),
             "NIM_CDP_WS_FILE": str(self.ws_file(node)),
             "NIM_CHROME_INSTANCE": node.chrome_instance,
             "NIM_PH_CHROME_PORT": str(node.cdp_port),
@@ -584,8 +585,7 @@ class LocalRuntime(BaseRuntime):
             str(model.ports[node.id]),
             "--max-concurrency",
             "5",
-            "--proxy",
-            node.proxy,
+            *proxy_cli_args(node.proxy),
             "--cdp-transport",
             "ws",
             "--cdp-ws",
@@ -640,7 +640,7 @@ class LocalRuntime(BaseRuntime):
                 "NIM_INSTANCE_DIR": str(node_dir),
                 "NIM_PH_CHROME_PROFILE": str(profile),
                 "NIM_PH_CHROME_PORT": str(node.cdp_port),
-                "NIM_PH_PROXY": node.proxy,
+                "NIM_PH_PROXY": normalized_proxy(node.proxy),
                 "NIM_NODE_LABEL": node.label,
                 "NIM_INSTANCE_LABEL": node.chrome_instance,
                 "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
@@ -713,7 +713,7 @@ class SystemdRuntime(BaseRuntime):
             "NIM_INSTANCE_LABEL": node.chrome_instance,
             "NIM_PH_CHROME_PROFILE": str(self.config.chrome_profile(node)),
             "NIM_PH_CHROME_PORT": str(node.cdp_port),
-            "NIM_PH_PROXY": node.proxy,
+            "NIM_PH_PROXY": normalized_proxy(node.proxy),
             "NIM_NODE_LABEL": node.label,
             "NIM_CHROME_HEADLESS": "1" if node.headless else "0",
             "NIM_DISPLAY": display,
@@ -886,7 +886,9 @@ def load_config(path: str | Path) -> LifecycleConfig:
             label=str(item["label"]),
             chrome_instance=str(item["chrome_instance"]),
             cdp_port=int(item["cdp_port"]),
-            proxy=str(item["proxy"]),
+            proxy=normalized_proxy(
+                str(item["proxy"]) if item.get("proxy") is not None else None
+            ),
             headless=bool(item.get("headless", False)),
             chrome_profile=item.get("chrome_profile"),
             nebula_pause=item.get("nebula_pause", True) is not False,
@@ -915,10 +917,17 @@ def load_config(path: str | Path) -> LifecycleConfig:
     node_ids = {node.id for node in nodes}
     if len(node_ids) != len(nodes):
         raise ValueError("lifecycle node ids must be unique")
-    for field in ("chrome_instance", "cdp_port", "proxy"):
+    for field in ("chrome_instance", "cdp_port"):
         values = [getattr(node, field) for node in nodes]
         if len(set(values)) != len(values):
             raise ValueError(f"lifecycle node {field} values must be unique")
+    proxies = [
+        normalized_proxy(node.proxy)
+        for node in nodes
+        if not is_direct(node.proxy)
+    ]
+    if len(set(proxies)) != len(proxies):
+        raise ValueError("lifecycle node proxy values must be unique")
     model_ports: set[int] = set()
     for model in models:
         if set(model.ports) != node_ids:
@@ -933,21 +942,27 @@ def load_config(path: str | Path) -> LifecycleConfig:
         model_ports.update(model.ports.values())
     listeners: dict[int, str] = {}
     for node in nodes:
-        proxy = urllib.parse.urlsplit(node.proxy)
-        if (
-            proxy.scheme not in {"http", "https", "socks5", "socks5h"}
-            or proxy.hostname not in {"127.0.0.1", "localhost", "::1"}
-            or proxy.path or proxy.query or proxy.fragment
-            or proxy.username or proxy.password
-        ):
-            raise ValueError(f"proxy for {node.id} must be a loopback URL without a path")
-        try:
-            proxy_port = proxy.port
-        except ValueError as exc:
-            raise ValueError(f"invalid proxy URL for {node.id}") from exc
-        if proxy_port is None:
-            raise ValueError(f"proxy URL for {node.id} must include a port")
-        for kind, port in (("CDP", node.cdp_port), ("proxy", proxy_port)):
+        if is_direct(node.proxy):
+            proxy_port = None
+        else:
+            proxy = urllib.parse.urlsplit(normalized_proxy(node.proxy))
+            if (
+                proxy.scheme not in {"http", "https", "socks5", "socks5h"}
+                or proxy.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or proxy.path or proxy.query or proxy.fragment
+                or proxy.username or proxy.password
+            ):
+                raise ValueError(f"proxy for {node.id} must be a loopback URL without a path")
+            try:
+                proxy_port = proxy.port
+            except ValueError as exc:
+                raise ValueError(f"invalid proxy URL for {node.id}") from exc
+            if proxy_port is None:
+                raise ValueError(f"proxy URL for {node.id} must include a port")
+        ports = [("CDP", node.cdp_port)]
+        if proxy_port is not None:
+            ports.append(("proxy", proxy_port))
+        for kind, port in ports:
             if port in listeners:
                 raise ValueError(f"listening port {port} is shared by multiple resources")
             listeners[port] = f"{node.id} {kind}"

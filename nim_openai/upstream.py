@@ -20,12 +20,14 @@ class UpstreamClient:
         connect_timeout: float = 15.0,
         read_timeout: float = 300.0,
         proxy: str | None = None,
+        trust_env: bool = True,
     ) -> None:
         self.url = url
         self.function_id = function_id
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
         self.proxy = proxy
+        self.trust_env = trust_env
         self._client: httpx.AsyncClient | None = None
 
     async def start(self) -> None:
@@ -34,6 +36,10 @@ class UpstreamClient:
             if self.proxy:
                 options["proxy"] = self.proxy
                 # An explicit proxy must win over HTTPS_PROXY/ALL_PROXY.
+                options["trust_env"] = False
+            elif not self.trust_env:
+                # Direct egress must not silently fall back to an inherited
+                # HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
                 options["trust_env"] = False
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(

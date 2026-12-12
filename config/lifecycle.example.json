@@ -18,28 +18,28 @@
       "label": "PH-01",
       "chrome_instance": "kimi-k3.1-pro-ph01",
       "cdp_port": 9333,
-      "proxy": "http://127.0.0.1:17897"
+      "proxy": "direct"
     },
     {
       "id": "vietnam01",
       "label": "Vietnam-01",
       "chrome_instance": "kimi-k3.1-pro-vietnam01",
       "cdp_port": 9334,
-      "proxy": "http://127.0.0.1:17898"
+      "proxy": "direct"
     },
     {
       "id": "malaysia01",
       "label": "Malaysia-01",
       "chrome_instance": "kimi-k3.1-pro-malaysia01",
       "cdp_port": 9335,
-      "proxy": "http://127.0.0.1:17899"
+      "proxy": "direct"
     },
     {
       "id": "thailand01",
       "label": "Thailand-01",
       "chrome_instance": "kimi-k3.1-pro-thailand01",
       "cdp_port": 9336,
-      "proxy": "http://127.0.0.1:17900"
+      "proxy": "direct"
     }
   ],
   "models": [
