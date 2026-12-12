@@ -777,6 +777,14 @@ or mid-run settings/guard change marks `race.available=false` and
 per-run attribution. Core request/TTFT/TPS statistics remain usable in that
 case. NIM and OpenCode Go runs are always single-route baselines.
 
+The browser acceptance evidence under
+`reports/acceptance/playground-race-ui-smoke/` is **synthetic fixture data**,
+not a production observation. Its committed router fixture simplifies
+lane-per-node accounting (for N=3 it charges one attempt to each of three
+distinct nodes per request; other lane counts are approximate). The attribution
+conditions above are unchanged and are tested against a separate fixture that
+increments per-model `requests_total` like the real race branch.
+
 ##### Admission, winners, and cleanup
 
 - In `degraded` admission (the default), the race uses
