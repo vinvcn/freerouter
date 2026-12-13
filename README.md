@@ -699,7 +699,7 @@ curl http://127.0.0.1:8011/v1/chat/completions \
   -d '{"model":"opencode-go/deepseek-v4.1-flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-#### Automatic Playground request racing (router only)
+#### Playground request racing (router only)
 
 The unified router can race one **automatic, unpinned** Playground chat request
 across multiple wrapper calls. This is entirely a `RouterBackend` feature: each
@@ -798,7 +798,7 @@ runs per model. Playground race attribution is reported **only** when the
 before/after per-model `requests_total` delta equals the number of started
 smoke requests, the winner delta also matches, and the race settings did not
 change during the run. Any concurrent Playground racing traffic, counter reset,
-or mid-run settings/guard change marks `race.available=false` and
+or a mid-run settings change marks `race.available=false` and
 `race.exclusive=false` with a reason; never treat those global deltas as
 per-run attribution. Core request/TTFT/TPS statistics remain usable in that
 case. NIM and OpenCode Go runs are always single-route baselines.
@@ -807,24 +807,50 @@ case. NIM and OpenCode Go runs are always single-route baselines.
 
 The automatic guard process is retired in this codebase. A deployed host may
 still run it from an older release; stopping it is an explicit operator step and
-is **not** performed by code or by restarting the router. Racing settings are
-preserved across that cleanup: the guard being stopped never enables racing, so
-each model keeps its last human-set `enabled`/`lanes` values.
+is **not** performed by code or by restarting the router.
 
-Run these steps as the service user after the new release is checked out, from
-any shell (they are idempotent):
+**Stop the guard before restarting the router on this release.** If the new
+router starts first, the old guard's `guard_disable` POST is rejected with
+HTTP 400 `action_removed`; systemd restarts the guard every 5 s while its
+trigger persists. That cannot corrupt settings once the new router is
+listening, but it creates restart/log noise until the unit is removed.
+
+Persisted `enabled` and `lanes` values are preserved across the upgrade and
+cleanup. A model the old guard disabled stays `enabled=false` after its marker
+is dropped: it remains disabled until a human enables it. Stopping or removing
+the guard never auto-enables racing. To re-enable after cleanup, only if
+intended, use the dashboard checkbox or the manual API, for example:
 
 ```bash
-# 1. Stop and disable the unit, including its release drop-in.
+curl -s -X POST http://127.0.0.1:8011/control/playground-race/settings \
+  -H 'content-type: application/json' \
+  -d '{"action":"set_model","model":"playground/moonshotai/kimi-k3.1-pro","enabled":true,"lanes":3,"admission":"degraded","scope":"all"}'
+```
+
+Run these steps as the service user after the new release is checked out
+(they are idempotent):
+
+```bash
+# 1. Stop and disable the unit.
 systemctl --user stop nim-race-guard.service
 systemctl --user disable nim-race-guard.service
 
-# 2. Remove the unit, its drop-in directory, and the enablement symlink.
+# 2. Preserve rollback material BEFORE deleting anything. The live drop-in
+#    is the only copy outside the unit state directory and is deleted below.
+#    A unit backup also exists at
+#    /home/pc/services/nim-text/state/pre-pr48-b46f6c6/units/nim-race-guard.service
+BACKUP=~/.local/share/nim-openai/removed-nim-race-guard
+mkdir -p "$BACKUP/nim-race-guard.service.d"
+cp ~/.config/systemd/user/nim-race-guard.service "$BACKUP/"
+cp ~/.config/systemd/user/nim-race-guard.service.d/*.conf "$BACKUP/nim-race-guard.service.d/"
+ls -la "$BACKUP" "$BACKUP/nim-race-guard.service.d"
+
+# 3. Remove the unit, its drop-in directory, and the enablement symlink.
 rm -f  ~/.config/systemd/user/nim-race-guard.service
 rm -rf ~/.config/systemd/user/nim-race-guard.service.d
 rm -f  ~/.config/systemd/user/default.target.wants/nim-race-guard.service
 
-# 3. Reload unit state and verify nothing remains.
+# 4. Reload unit state and verify nothing remains.
 systemctl --user daemon-reload
 systemctl --user reset-failed nim-race-guard.service 2>/dev/null || true
 systemctl --user list-unit-files 'nim-race-guard*'   # expected: no rows
@@ -843,11 +869,26 @@ jq '.models[] | {enabled, lanes, admission, scope}' \
   ~/.local/share/nim-openai/playground-race-settings.json
 ```
 
-Rollback: reinstall the previous unit and drop-in from the prior release
-directory and run `systemctl --user daemon-reload && systemctl --user enable
---now nim-race-guard.service`. That restores only the retired guard process; it
-does not change the manually persisted race settings. Rollback is never needed
-to re-enable racing: a human `set_model` call does that directly.
+Rollback restores the exact unit and drop-in saved in step 2. The drop-in
+(`20-pr48-release.conf`) is required: it overrides the unit's older
+`WorkingDirectory`/`ExecStart` with the PR48 release, so restoring only the unit
+would start an older guard build.
+
+```bash
+BACKUP=~/.local/share/nim-openai/removed-nim-race-guard
+mkdir -p ~/.config/systemd/user/nim-race-guard.service.d
+cp "$BACKUP/nim-race-guard.service" ~/.config/systemd/user/nim-race-guard.service
+cp "$BACKUP/nim-race-guard.service.d/20-pr48-release.conf" \
+  ~/.config/systemd/user/nim-race-guard.service.d/20-pr48-release.conf
+systemctl --user daemon-reload
+systemctl --user enable --now nim-race-guard.service
+systemctl --user status --no-pager nim-race-guard.service
+pgrep -af 'scripts/race_guard.py'
+```
+
+This restores only the retired guard process; it does not change the manually
+persisted race settings. Rollback is never needed to re-enable racing: a human
+`set_model` call does that directly.
 
 The browser acceptance evidence under
 `reports/acceptance/playground-race-ui-smoke/` is **synthetic fixture data**,

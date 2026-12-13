@@ -1,7 +1,4 @@
 {
-  "synthetic": true,
-  "fixture": "reports/acceptance/playground-race-ui-smoke/fixture_router.py",
-  "fixture_note": "SYNTHETIC local fixture data, not a production observation. The fixture simplifies router lane-per-node accounting: for N=3 it charges one attempt to each of three distinct nodes per request.",
   "run": {
     "baseline_reason": null,
     "mode": "race",
@@ -18,7 +15,7 @@
     },
     "provider": "playground",
     "race_metrics_before": {
-      "attempts_total": 0,
+      "attempts_total": 99,
       "losers_cancelled_total": 0,
       "node_order": [
         "kimi-k3.1-pro-ph01",
@@ -27,20 +24,20 @@
       ],
       "nodes": {
         "kimi-k3.1-pro-hk01": {
-          "attempts_total": 0,
-          "wins_total": 0
+          "attempts_total": 33,
+          "wins_total": 11
         },
         "kimi-k3.1-pro-jp01": {
-          "attempts_total": 0,
-          "wins_total": 0
+          "attempts_total": 33,
+          "wins_total": 11
         },
         "kimi-k3.1-pro-ph01": {
-          "attempts_total": 0,
-          "wins_total": 0
+          "attempts_total": 33,
+          "wins_total": 11
         }
       },
-      "requests_total": 0,
-      "winner_selected_total": 0
+      "requests_total": 33,
+      "winner_selected_total": 33
     },
     "race_settings": {
       "admission": "degraded",
@@ -48,21 +45,21 @@
       "lanes": 3,
       "scope": "canary"
     },
-    "run_id": "20261212T101136383485-755c14",
-    "started_at": 1797070296.3837428
+    "run_id": "20261213T032002862731-1dc38b",
+    "started_at": 1797132002.8628588
   },
   "summary": {
     "baseline_reason": null,
     "completion_tokens": 240,
     "duration_ms": {
-      "p50": 241.877,
-      "p95": 249.86965,
+      "p50": 242.289,
+      "p95": 242.83525,
       "samples": 20
     },
     "error": null,
     "error_categories": {},
-    "finished_at": 1797070298.0927176,
-    "gtps": 54.257,
+    "finished_at": 1797132004.5684268,
+    "gtps": 54.187,
     "gtps_samples": 20,
     "http_status_counts": {
       "200": 20
@@ -130,47 +127,28 @@
       "succeeded": 20,
       "target": 20
     },
-    "run_id": "20261212T101136383485-755c14",
-    "started_at": 1797070296.3837428,
+    "run_id": "20261213T032002862731-1dc38b",
+    "started_at": 1797132002.8628588,
     "status": "completed",
-    "tps": 49.405,
+    "tps": 49.52,
     "ttft_ms": {
-      "p50": 20.6585,
-      "p95": 28.883250000000004,
+      "p50": 20.8335,
+      "p95": 21.18475,
       "samples": 20
     },
     "usage_samples": 20,
-    "wall_s": 1.709
+    "wall_s": 1.706
   },
   "requests": [
     {
       "index": 1,
-      "started_at": 1797070296.3920274,
+      "started_at": 1797132002.8706431,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.801,
-      "duration_ms": 242.086,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 2,
-      "started_at": 1797070296.3922527,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 28.618,
-      "duration_ms": 249.595,
+      "ttft_ms": 20.997,
+      "duration_ms": 242.307,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -183,13 +161,32 @@
     },
     {
       "index": 3,
-      "started_at": 1797070296.3924816,
+      "started_at": 1797132002.8712292,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 33.923,
-      "duration_ms": 255.088,
+      "ttft_ms": 20.831,
+      "duration_ms": 242.8,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 2,
+      "started_at": 1797132002.8709068,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.184,
+      "duration_ms": 243.505,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -202,32 +199,13 @@
     },
     {
       "index": 4,
-      "started_at": 1797070296.6342094,
+      "started_at": 1797132003.1130357,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.862,
-      "duration_ms": 242.042,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 5,
-      "started_at": 1797070296.6419098,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.663,
-      "duration_ms": 241.893,
+      "ttft_ms": 21.199,
+      "duration_ms": 242.524,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -240,13 +218,32 @@
     },
     {
       "index": 6,
-      "started_at": 1797070296.647626,
+      "started_at": 1797132003.114227,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.645,
-      "duration_ms": 241.643,
+      "ttft_ms": 20.836,
+      "duration_ms": 242.204,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 5,
+      "started_at": 1797132003.1144667,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.859,
+      "duration_ms": 242.371,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -259,32 +256,13 @@
     },
     {
       "index": 7,
-      "started_at": 1797070296.876335,
+      "started_at": 1797132003.3556206,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.837,
-      "duration_ms": 242.018,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 8,
-      "started_at": 1797070296.883841,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.574,
-      "duration_ms": 241.668,
+      "ttft_ms": 20.746,
+      "duration_ms": 242.007,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -297,13 +275,32 @@
     },
     {
       "index": 9,
-      "started_at": 1797070296.8893018,
+      "started_at": 1797132003.3564944,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.498,
-      "duration_ms": 241.879,
+      "ttft_ms": 20.62,
+      "duration_ms": 242.271,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 8,
+      "started_at": 1797132003.3569021,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.735,
+      "duration_ms": 242.114,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -316,32 +313,13 @@
     },
     {
       "index": 10,
-      "started_at": 1797070297.118405,
+      "started_at": 1797132003.5977201,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.755,
-      "duration_ms": 241.941,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 11,
-      "started_at": 1797070297.125568,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.639,
-      "duration_ms": 241.671,
+      "ttft_ms": 20.967,
+      "duration_ms": 242.5,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -354,13 +332,32 @@
     },
     {
       "index": 12,
-      "started_at": 1797070297.131221,
+      "started_at": 1797132003.5988314,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.647,
-      "duration_ms": 241.805,
+      "ttft_ms": 20.972,
+      "duration_ms": 242.56,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 11,
+      "started_at": 1797132003.5990877,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.797,
+      "duration_ms": 242.491,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -373,32 +370,13 @@
     },
     {
       "index": 13,
-      "started_at": 1797070297.3603969,
+      "started_at": 1797132003.840271,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.705,
-      "duration_ms": 241.66,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 14,
-      "started_at": 1797070297.3672721,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.662,
-      "duration_ms": 241.875,
+      "ttft_ms": 21.021,
+      "duration_ms": 242.391,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -411,13 +389,32 @@
     },
     {
       "index": 15,
-      "started_at": 1797070297.3730674,
+      "started_at": 1797132003.8414407,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.655,
-      "duration_ms": 241.838,
+      "ttft_ms": 20.814,
+      "duration_ms": 242.237,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 14,
+      "started_at": 1797132003.8416288,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 21.098,
+      "duration_ms": 242.434,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -430,32 +427,13 @@
     },
     {
       "index": 16,
-      "started_at": 1797070297.6021204,
+      "started_at": 1797132004.0827265,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.675,
-      "duration_ms": 242.061,
-      "completion_tokens": 12,
-      "usage": {
-        "prompt_tokens": 7,
-        "completion_tokens": 12,
-        "total_tokens": 19
-      },
-      "stream_events": 14,
-      "saw_done": true,
-      "saw_finish": true
-    },
-    {
-      "index": 17,
-      "started_at": 1797070297.6092076,
-      "http_status": 200,
-      "status": "success",
-      "error_category": null,
-      "error_message": null,
-      "ttft_ms": 20.595,
-      "duration_ms": 241.78,
+      "ttft_ms": 20.816,
+      "duration_ms": 242.108,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -468,13 +446,32 @@
     },
     {
       "index": 18,
-      "started_at": 1797070297.6149428,
+      "started_at": 1797132004.083748,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.63,
-      "duration_ms": 241.887,
+      "ttft_ms": 20.805,
+      "duration_ms": 241.787,
+      "completion_tokens": 12,
+      "usage": {
+        "prompt_tokens": 7,
+        "completion_tokens": 12,
+        "total_tokens": 19
+      },
+      "stream_events": 14,
+      "saw_done": true,
+      "saw_finish": true
+    },
+    {
+      "index": 17,
+      "started_at": 1797132004.0840974,
+      "http_status": 200,
+      "status": "success",
+      "error_category": null,
+      "error_message": null,
+      "ttft_ms": 20.853,
+      "duration_ms": 242.111,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -487,13 +484,13 @@
     },
     {
       "index": 19,
-      "started_at": 1797070297.844225,
+      "started_at": 1797132004.3248816,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.517,
-      "duration_ms": 241.728,
+      "ttft_ms": 20.595,
+      "duration_ms": 241.813,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -506,13 +503,13 @@
     },
     {
       "index": 20,
-      "started_at": 1797070297.851023,
+      "started_at": 1797132004.3262708,
       "http_status": 200,
       "status": "success",
       "error_category": null,
       "error_message": null,
-      "ttft_ms": 20.476,
-      "duration_ms": 241.602,
+      "ttft_ms": 20.653,
+      "duration_ms": 241.973,
       "completion_tokens": 12,
       "usage": {
         "prompt_tokens": 7,
@@ -523,5 +520,8 @@
       "saw_done": true,
       "saw_finish": true
     }
-  ]
+  ],
+  "synthetic": true,
+  "fixture": "reports/acceptance/playground-race-ui-smoke/fixture_router.py",
+  "fixture_note": "SYNTHETIC local fixture data, not a production observation. The fixture simplifies router lane-per-node accounting: for N=3 it charges one attempt to each of three distinct nodes per request."
 }
