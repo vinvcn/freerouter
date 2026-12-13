@@ -44,9 +44,7 @@
     },
     "race_settings": {
       "admission": "degraded",
-      "disabled_by_guard": false,
       "enabled": true,
-      "guard_disabled_reason": null,
       "lanes": 3,
       "scope": "canary"
     },
@@ -96,17 +94,13 @@
       "requests_delta": 4,
       "settings": {
         "admission": "degraded",
-        "disabled_by_guard": false,
         "enabled": true,
-        "guard_disabled_reason": null,
         "lanes": 3,
         "scope": "canary"
       },
       "settings_after": {
         "admission": "degraded",
-        "disabled_by_guard": false,
         "enabled": true,
-        "guard_disabled_reason": null,
         "lanes": 3,
         "scope": "canary"
       },

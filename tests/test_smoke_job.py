@@ -28,7 +28,6 @@ class FixtureRouter:
         settings_enabled: bool = True,
         lanes: int = 3,
         scope: str = "canary",
-        disabled_by_guard: bool = False,
         usage: bool = True,
         chunk_delay: float = 0.0,
         tokens: int = 4,
@@ -39,8 +38,6 @@ class FixtureRouter:
         self.settings_enabled = settings_enabled
         self.lanes = lanes
         self.scope = scope
-        self.disabled_by_guard = disabled_by_guard
-        self.guard_reason = "fixture guard" if disabled_by_guard else None
         self.usage = usage
         self.chunk_delay = chunk_delay
         self.tokens = tokens
@@ -76,9 +73,6 @@ class FixtureRouter:
                     "lanes": self.lanes,
                     "admission": "degraded",
                     "scope": self.scope,
-                    "disabled_by_guard": self.disabled_by_guard,
-                    "guard_disabled_reason": self.guard_reason,
-                    "guard_disabled_at": 1.0 if self.disabled_by_guard else None,
                 },
             },
         }
@@ -118,7 +112,7 @@ class FixtureRouter:
         # Caller holds the lock. Mirrors the router race branch: per-model
         # requests_total only moves for requests actually starting a race.
         race = self.race.get(model)
-        if race is None or not self.settings_enabled or self.disabled_by_guard:
+        if race is None or not self.settings_enabled:
             return
         if self.scope != "all" and not canary:
             return
@@ -387,8 +381,10 @@ def test_smoke_job_single_route_baseline_when_racing_disabled(
     )
 
 
-def test_smoke_job_guard_disabled_is_never_overridden(tmp_path) -> None:
-    router = FixtureRouter(disabled_by_guard=True, settings_enabled=False)
+def test_smoke_job_with_manual_disabled_settings_uses_single_route(
+    tmp_path,
+) -> None:
+    router = FixtureRouter(settings_enabled=False, lanes=3)
     router.start()
     try:
         manager = manager_for(router, tmp_path, total=2, concurrency=2)
@@ -396,10 +392,12 @@ def test_smoke_job_guard_disabled_is_never_overridden(tmp_path) -> None:
         manager.wait(30)
         summary = manager.latest_summary(KIMI)
         assert summary["mode"] == "single_route"
-        assert "fixture guard" in summary["baseline_reason"]
+        assert summary["baseline_reason"] == "racing disabled"
         assert summary["race"]["available"] is False
+        assert summary["race"]["reason"] == "single-route baseline: racing disabled"
+        assert summary["race"]["settings"]["lanes"] == 3
         assert router.settings["models"][KIMI]["enabled"] is False
-        assert router.settings["models"][KIMI]["disabled_by_guard"] is True
+        assert "disabled_by_guard" not in router.settings["models"][KIMI]
     finally:
         router.stop()
 

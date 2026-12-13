@@ -5,6 +5,12 @@ production dashboard/router/wrapper endpoint was contacted, restarted or
 modified. The fixture uses real-shaped model and node ids, but its lane
 accounting is deliberately simplified (see below).
 
+Racing is **manual only** in this branch: the automatic guard process, its
+`guard_disable` settings action and the guard-disabled read-only UI/proxy block
+are removed. A human enable/disable always works, except while that model's
+smoke run is active. Legacy guard fields in an existing settings file are
+ignored, never block enable/disable, and disappear on the next save.
+
 ## Reproduce
 
 From the repository root of this branch:
@@ -22,9 +28,13 @@ stop both. It never binds production ports.
 
 Then open <http://127.0.0.1:18010/> and:
 
-1. Playground Kimi card: enable racing and set N=3 (scope=canary).
+1. Playground Kimi card: enable racing and set N=3 (scope=canary). Disable it
+   again and confirm N stays 3, then re-enable. On the GLM card (which used to
+   carry a synthetic guard disable) enable N=4 and disable it again; no guard
+   note or refusal appears.
 2. Click **Smoke 20** on the Kimi card; confirmation shows the canary header and
-   the fixed 20-request profile. Wait for 20/20.
+   the fixed 20-request profile. Wait for 20/20. With Kimi disabled, confirmation
+   shows `单路基线（竞速未启用，保留 N=<N>）`.
 3. Download the latest run JSON from the result line. This is
    `smoke-run-sample.json` (plus the synthetic markers added below).
 4. For the contamination artifact:
@@ -74,12 +84,12 @@ Local copies are preserved at:
 
 `/home/pc/services/nim-text/state/playground-race-ui-smoke-evidence/`
 
-Files: `01-initial.png`, `02-race-enabled-scope.png`,
-`03-fixture-server-error.png`, `04-smoke-running-progress.png`,
-`05-smoke-running-tab2.png`, `06-race-locked-during-smoke.png`,
-`07-fixture-guard-readonly.png`, `08-reload-persistence.png`,
-`09-race-disabled-preserves-n.png`, `10-race-attribution-clean.png`,
-`11-nim-single-route.png`.
+Files from the latest manual-only re-acceptance:
+`manual-01-initial.png` (Kimi enabled N=3, GLM manually controllable N=4, no
+guard banner), `manual-02-enabled-n3.png`, `manual-03-disabled-n3.png`
+(disabled with N=3 preserved) and `manual-04-race-smoke.png` (raced smoke,
+attempts=60, no guard text). Earlier guard-era screenshots were removed
+because that UI no longer exists.
 
 The repository ignores regenerated images at
 `reports/acceptance/playground-race-ui-smoke/*.png`. Re-running
@@ -87,10 +97,10 @@ The repository ignores regenerated images at
 
 ## Observed results (synthetic)
 
-1. **Render / initial** (local screenshot 01): Playground cards expose the race
-   checkbox and N=2..5; every base card has Smoke 20. Synthetic guard note:
-   “Guard 已禁用竞速：SYNTHETIC fixture guard reason: repeated upstream 5xx ·
-   不会自动启用”.
+1. **Render / initial** (local `manual-01-initial.png`): Playground cards expose
+   the race checkbox and N=2..5; every base card has Smoke 20. No guard banner,
+   no read-only state: the GLM card is disabled manually with N=4 and remains
+   editable.
 2. **Enable + N** (local screenshot 02): server enabled=true lanes=3
    scope=canary; UI “已启用 · 新请求最多 3 路 · scope=canary”.
 3. **Synthetic settings error** (local screenshot 03): fixture returns
@@ -114,11 +124,14 @@ The repository ignores regenerated images at
    completed=12, cancelled=3; both tabs showed the same summary. Target race
    controls were disabled during the run and POST returned 409
    `smoke_run_active`.
-7. **Guard-disabled read-only** (local screenshot 07): GLM card
-   checkbox/select disabled with the synthetic guard reason and N=4 preserved.
-8. **Disable / re-enable** (local screenshot 09): disable kept
+7. **No guard blocker**: the retired `guard_disable` action returns HTTP 400
+   `action_removed`; legacy `disabled_by_guard` fields on the settings snapshot
+   are ignored by the dashboard and the proxy forwards a manual enable. The GLM
+   card, previously guard-disabled, enabled and disabled normally with N=4.
+8. **Disable / re-enable** (local `manual-03-disabled-n3.png`): disable kept
    lanes=3; UI “已停用 · 新请求单路（保留 N=3）”; re-enable returned enabled=true
-   lanes=3.
+   lanes=3. Direct router API POSTs showed enabled=true → false → true with
+   lanes=3 unchanged.
 9. **Concurrent-traffic attribution guard**
    (`smoke-race-contamination.json`): a synthetic concurrent race request makes
    per-model requests delta=4 while only 3 smoke requests started, so

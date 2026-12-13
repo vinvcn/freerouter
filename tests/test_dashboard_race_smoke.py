@@ -38,9 +38,6 @@ def dash(monkeypatch, tmp_path):
                 KIMI: {
                     "enabled": True, "lanes": 3,
                     "admission": "degraded", "scope": "canary",
-                    "disabled_by_guard": False,
-                    "guard_disabled_reason": None,
-                    "guard_disabled_at": None,
                 },
             },
         },
@@ -68,7 +65,8 @@ def test_overview_page_exposes_race_and_smoke_controls(dash) -> None:
     assert 'fetch("/api/smoke/cancel"' in html
     assert "固定参数：20 个请求" in html
     assert "单路基线（竞速未启用" in html
-    assert "Guard 已禁用竞速" in html
+    assert "Guard" not in html
+    assert "guard" not in html
     assert "x-nim-race-canary: 1" in html
     assert "scope=canary" in html
     assert "scope ${race.settings.scope}" in html
@@ -144,28 +142,13 @@ def test_playground_race_action_locks_target_during_smoke(dash, monkeypatch) -> 
     assert dash.race_settings_state["snapshot"]["models"][KIMI]["lanes"] == 2
 
 
-def test_playground_race_action_refuses_enabling_guard_disabled_model(
+def test_playground_race_action_forwards_manual_enable_without_precheck(
     dash, monkeypatch,
 ) -> None:
-    live = {
-        "version": 1,
-        "persistent": False,
-        "models": {
-            KIMI: {
-                "enabled": False, "lanes": 3,
-                "admission": "degraded", "scope": "canary",
-                "disabled_by_guard": True,
-                "guard_disabled_reason": "live guard reason",
-                "guard_disabled_at": 1.0,
-            },
-        },
-    }
-    calls = []
+    forwarded = []
 
     def fake_forward(payload, path, timeout):
-        calls.append(payload)
-        if payload is None:
-            return 200, live
+        forwarded.append((payload, path, timeout))
         return 200, {"models": {KIMI: {"enabled": True, "lanes": 3}}}
 
     monkeypatch.setattr(dash, "_router_settings_action", fake_forward)
@@ -173,50 +156,33 @@ def test_playground_race_action_refuses_enabling_guard_disabled_model(
         {"action": "set_model", "model": KIMI, "enabled": True, "lanes": 3},
         "/control/playground-race/settings",
     )
-    assert status == 409
-    assert result["code"] == "guard_disabled"
-    assert "live guard reason" in result["error"]
-    assert calls == [None]
-    assert dash.race_settings_state["snapshot"] is live
+    assert status == 200
+    assert forwarded == [(
+        {"action": "set_model", "model": KIMI, "enabled": True, "lanes": 3},
+        "/control/playground-race/settings",
+        10,
+    )]
+    assert dash.race_settings_state["snapshot"]["models"][KIMI]["enabled"] is True
 
-    status, result = dash.playground_race_action(
+    status, _ = dash.playground_race_action(
         {"action": "set_model", "model": KIMI, "enabled": False, "lanes": 3},
         "/control/playground-race/settings",
     )
     assert status == 200
-    assert calls == [None, {
-        "action": "set_model", "model": KIMI, "enabled": False, "lanes": 3,
-    }]
-
-    # A successful human enable is still allowed when the live guard is clear.
-    live["models"][KIMI]["disabled_by_guard"] = False
-    live["models"][KIMI]["guard_disabled_reason"] = None
-    status, result = dash.playground_race_action(
-        {"action": "set_model", "model": KIMI, "enabled": True, "lanes": 3},
-        "/control/playground-race/settings",
-    )
-    assert status == 200
-    assert calls[-2] is None
-    assert calls[-1]["enabled"] is True
+    assert forwarded[-1][0]["enabled"] is False
+    assert forwarded[-1][0]["lanes"] == 3
 
 
-def test_playground_race_action_refuses_enable_without_live_settings(
-    dash, monkeypatch,
-) -> None:
-    calls = []
-
-    def fake_forward(payload, path, timeout):
-        calls.append(payload)
-        return 503, {"error": {"message": "router offline"}}
-
-    monkeypatch.setattr(dash, "_router_settings_action", fake_forward)
-    status, result = dash.playground_race_action(
-        {"action": "set_model", "model": KIMI, "enabled": True, "lanes": 3},
-        "/control/playground-race/settings",
-    )
-    assert status == 503
-    assert result["code"] == "settings_unavailable"
-    assert calls == [None]
+def test_race_controls_ignore_legacy_guard_fields(dash) -> None:
+    dash.race_settings_state["snapshot"]["models"][KIMI].update({
+        "disabled_by_guard": True,
+        "guard_disabled_reason": "error_rate",
+        "guard_disabled_at": 1.0,
+    })
+    html = dash.overview_page()
+    assert "Guard" not in html
+    assert "guard" not in html
+    assert 'data-race-enabled="${esc(model)}"' in html
 
 
 def test_race_settings_get_proxies_loopback_only(dash, monkeypatch) -> None:

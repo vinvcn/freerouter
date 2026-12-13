@@ -778,9 +778,16 @@ only**: an in-flight request keeps its original lane count and enabled state.
 these settings on every Playground base model card (enable/disable and N=2..5),
 using this HTTP API as the source of truth. Its Smoke action sends the canary
 header for an enabled snapshot, so a canary-scoped run really uses the recorded
-N-lane setting. Guard-disabled models stay read-only in the dashboard and the
-dashboard proxy refuses to enable them. See `GET /control/playground-race/settings`
-for the `disabled_by_guard` and `guard_disabled_reason` fields.
+N-lane setting. Racing is controlled **only** by a human through this API or the
+dashboard: no process automatically disables or blocks it. Disabling preserves
+the configured N and enabling reuses it. The retired `guard_disable` action is
+rejected; the only disable path is `set_model` with `"enabled": false`.
+
+Settings files written by the retired automatic guard may still contain
+`disabled_by_guard`, `guard_disabled_reason` and `guard_disabled_at`. They are
+accepted while loading so an upgrade cannot brick the router, but they are
+ignored, carry no behavior, never block enable/disable, and are dropped the
+next time any model setting is saved.
 
 Smoke runs are fixed-profile, operator-confirmed background jobs through the
 router: 20 client requests, one prompt, stream with usage requested,
@@ -795,6 +802,52 @@ or mid-run settings/guard change marks `race.available=false` and
 `race.exclusive=false` with a reason; never treat those global deltas as
 per-run attribution. Core request/TTFT/TPS statistics remain usable in that
 case. NIM and OpenCode Go runs are always single-route baselines.
+
+##### Retiring the automatic race guard (manual deployment step)
+
+The automatic guard process is retired in this codebase. A deployed host may
+still run it from an older release; stopping it is an explicit operator step and
+is **not** performed by code or by restarting the router. Racing settings are
+preserved across that cleanup: the guard being stopped never enables racing, so
+each model keeps its last human-set `enabled`/`lanes` values.
+
+Run these steps as the service user after the new release is checked out, from
+any shell (they are idempotent):
+
+```bash
+# 1. Stop and disable the unit, including its release drop-in.
+systemctl --user stop nim-race-guard.service
+systemctl --user disable nim-race-guard.service
+
+# 2. Remove the unit, its drop-in directory, and the enablement symlink.
+rm -f  ~/.config/systemd/user/nim-race-guard.service
+rm -rf ~/.config/systemd/user/nim-race-guard.service.d
+rm -f  ~/.config/systemd/user/default.target.wants/nim-race-guard.service
+
+# 3. Reload unit state and verify nothing remains.
+systemctl --user daemon-reload
+systemctl --user reset-failed nim-race-guard.service 2>/dev/null || true
+systemctl --user list-unit-files 'nim-race-guard*'   # expected: no rows
+systemctl --user status nim-race-guard.service       # expected: unit not found
+pgrep -af 'scripts/race_guard.py'                    # expected: no output
+```
+
+The guard's historical snapshot files under
+`~/.local/share/nim-openai/` or a release state directory are inert logs and may
+be archived or deleted separately; they are not read by the router. Verify the
+settings file still has the intended manual values before and after cleanup,
+for example:
+
+```bash
+jq '.models[] | {enabled, lanes, admission, scope}' \
+  ~/.local/share/nim-openai/playground-race-settings.json
+```
+
+Rollback: reinstall the previous unit and drop-in from the prior release
+directory and run `systemctl --user daemon-reload && systemctl --user enable
+--now nim-race-guard.service`. That restores only the retired guard process; it
+does not change the manually persisted race settings. Rollback is never needed
+to re-enable racing: a human `set_model` call does that directly.
 
 The browser acceptance evidence under
 `reports/acceptance/playground-race-ui-smoke/` is **synthetic fixture data**,
@@ -1110,9 +1163,8 @@ directory.
   `queued`, `max_concurrency`, `queue_waits_total`, `queue_wait_ms_avg`) and
   `routing.wrapper_queue_totals` (`in_use`, `queued`, `nodes`, `nodes_queued`,
   `queue_waits_total`). The Dashboard aggregate shows `节点排队 N` next to
-  `router 排队 N`, and `scripts/race_guard.py` disables racing after 60 s of
-  sustained wrapper queueing, not only after a sustained router FIFO.
-  `active_streams` still counts
+  `router 排队 N`. Sustained wrapper queueing is observability only; it never
+  disables racing. `active_streams` still counts
   accepted requests, so `6 / 5` means one request is waiting inside that
   wrapper (typically a pinned or direct client).
 - **Model probes.** Every enabled unified model (not every fixed
