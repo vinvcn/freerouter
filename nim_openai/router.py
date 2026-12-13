@@ -2351,7 +2351,7 @@ class RouterBackend:
         """Count a race-internal fault that a lane otherwise swallows.
 
         Expected cancellation, loser cleanup, and upstream transport failures
-        must not call this; race_guard watches the resulting counter.
+        must not call this; the counter is observability only.
         """
         self._race_record_error(model, "internal_error")
 

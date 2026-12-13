@@ -291,8 +291,6 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         assert initial["persistent"] is True
         assert initial["models"][KIMI] == {
             "enabled": False, "lanes": 2, "admission": "degraded", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
         }
         assert all(not item["enabled"] for item in initial["models"].values())
         saves = 0
@@ -308,8 +306,6 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         assert response.headers["cache-control"] == "no-store"
         assert response.json()["models"][KIMI] == {
             "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
         }
         assert (await app.client.get(SETTINGS)).json() == response.json()
         path = tmp_path / "race-settings.json"
@@ -318,16 +314,12 @@ async def test_settings_defaults_set_get_persist_and_reload(tmp_path, monkeypatc
         assert saved["version"] == 1
         assert saved["models"][KIMI] == {
             "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
         }
         restarted = RouterBackend(app.backend.cfg)
         try:
             assert restarted.playground_race_settings.admission_for(KIMI) == (3, "strict", "canary")
             assert restarted.playground_race_settings_snapshot()["models"][KIMI] == {
                 "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
-                "disabled_by_guard": False, "guard_disabled_reason": None,
-                "guard_disabled_at": None,
             }
         finally:
             await restarted.close()
@@ -346,8 +338,6 @@ async def test_legacy_persisted_enabled_model_loads_as_canary(tmp_path, monkeypa
     try:
         assert (await app.client.get(SETTINGS)).json()["models"][KIMI] == {
             "enabled": True, "lanes": 3, "admission": "strict", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
         }
         assert json.loads(path.read_text())["models"][KIMI] == {
             "enabled": True, "lanes": 3, "admission": "strict",
@@ -407,87 +397,106 @@ async def test_settings_failed_disk_update_rolls_back_memory_and_http(tmp_path, 
         assert path.read_bytes() == before_file
         assert (await app.client.get(SETTINGS)).json()["models"][KIMI] == {
             "enabled": True, "lanes": 2, "admission": "degraded", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
         }
     finally:
         await app.close()
 
 
 @pytest.mark.asyncio
-async def test_guard_disable_persists_reason_and_only_human_enable_clears_it(
+async def test_guard_disable_action_is_removed_and_settings_unchanged(
     tmp_path, monkeypatch,
 ) -> None:
     app = await make_race_app(tmp_path, monkeypatch, LaneTransport())
     try:
         await app.enable(lanes=4, admission="strict")
+        before = (await app.client.get(SETTINGS)).json()
         response = await app.client.post(SETTINGS, json={
             "action": "guard_disable", "model": KIMI,
             "reason": " queue_timeouts:2 ",
         })
-        assert response.status_code == 200
-        disabled = response.json()["models"][KIMI]
-        assert disabled["enabled"] is False
-        assert disabled["lanes"] == 4
-        assert disabled["admission"] == "strict"
-        assert disabled["scope"] == "canary"
-        assert disabled["disabled_by_guard"] is True
-        assert disabled["guard_disabled_reason"] == "queue_timeouts:2"
-        assert disabled["guard_disabled_at"] > 0
-        restarted = RouterBackend(app.backend.cfg)
-        try:
-            assert restarted.playground_race_settings_snapshot()["models"][KIMI] == disabled
-        finally:
-            await restarted.close()
-        ordinary_disable = await app.enable(
-            enabled=False, lanes=4, admission="strict",
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "action_removed"
+        assert (await app.client.get(SETTINGS)).json() == before
+        assert app.backend.playground_race_settings.admission_for(KIMI) == (
+            4, "strict", "canary",
         )
-        assert ordinary_disable.json()["models"][KIMI] == disabled
-        human_enable = await app.enable(lanes=2)
-        assert human_enable.json()["models"][KIMI] == {
-            "enabled": True, "lanes": 2, "admission": "degraded", "scope": "canary",
-            "disabled_by_guard": False, "guard_disabled_reason": None,
-            "guard_disabled_at": None,
-        }
     finally:
         await app.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", [None, "", "  ", 3, "x" * 501])
-async def test_guard_disable_rejects_invalid_reason_and_retains_settings(
-    tmp_path, monkeypatch, reason,
+async def test_legacy_guard_fields_are_ignored_and_cleared_by_manual_control(
+    tmp_path, monkeypatch,
+) -> None:
+    path = tmp_path / "race-settings.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "models": {
+            KIMI: {
+                "enabled": False, "lanes": 3,
+                "admission": "degraded", "scope": "all",
+                "disabled_by_guard": True,
+                "guard_disabled_reason": "error_rate",
+                "guard_disabled_at": 1797064974.905681,
+            },
+        },
+    }))
+    app = await make_race_app(tmp_path, monkeypatch, LaneTransport(), nodes=3)
+    try:
+        snapshot = (await app.client.get(SETTINGS)).json()
+        assert snapshot["models"][KIMI] == {
+            "enabled": False, "lanes": 3,
+            "admission": "degraded", "scope": "all",
+        }
+        # The legacy guard marker must not block a human enable.
+        response = await app.enable(lanes=3, scope="all")
+        assert response.status_code == 200
+        assert response.json()["models"][KIMI] == {
+            "enabled": True, "lanes": 3,
+            "admission": "degraded", "scope": "all",
+        }
+        saved = json.loads(path.read_text())
+        assert saved["models"][KIMI] == {
+            "enabled": True, "lanes": 3,
+            "admission": "degraded", "scope": "all",
+        }
+        restarted = RouterBackend(app.backend.cfg)
+        try:
+            assert restarted.playground_race_settings_snapshot()["models"][KIMI] == {
+                "enabled": True, "lanes": 3,
+                "admission": "degraded", "scope": "all",
+            }
+        finally:
+            await restarted.close()
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_disable_preserves_lanes_and_enable_reuses_them(
+    tmp_path, monkeypatch,
 ) -> None:
     app = await make_race_app(tmp_path, monkeypatch, LaneTransport())
     try:
-        await app.enable()
-        before = (await app.client.get(SETTINGS)).json()
-        response = await app.client.post(SETTINGS, json={
-            "action": "guard_disable", "model": KIMI, "reason": reason,
-        })
-        assert response.status_code == 400
-        assert (await app.client.get(SETTINGS)).json() == before
-    finally:
-        await app.close()
-
-
-@pytest.mark.asyncio
-async def test_guard_disable_failed_write_retains_enabled_state(tmp_path, monkeypatch) -> None:
-    app = await make_race_app(tmp_path, monkeypatch, LaneTransport())
-    try:
-        await app.enable()
-        before = (await app.client.get(SETTINGS)).json()
-        before_file = (tmp_path / "race-settings.json").read_bytes()
-        monkeypatch.setattr(
-            app.backend.playground_race_settings,
-            "save", lambda: (_ for _ in ()).throw(OSError("disk full")),
+        await app.enable(lanes=5, admission="strict", scope="all")
+        disabled = await app.enable(enabled=False, lanes=5, admission="strict", scope="all")
+        assert disabled.status_code == 200
+        assert disabled.json()["models"][KIMI] == {
+            "enabled": False, "lanes": 5,
+            "admission": "strict", "scope": "all",
+        }
+        assert app.backend.playground_race_settings.admission_for(KIMI) == (
+            1, "strict", "all",
         )
-        response = await app.client.post(SETTINGS, json={
-            "action": "guard_disable", "model": KIMI, "reason": "internal_error:1",
-        })
-        assert response.status_code == 500
-        assert (await app.client.get(SETTINGS)).json() == before
-        assert (tmp_path / "race-settings.json").read_bytes() == before_file
+        enabled = await app.enable(lanes=5, admission="strict", scope="all")
+        assert enabled.status_code == 200
+        assert enabled.json()["models"][KIMI] == {
+            "enabled": True, "lanes": 5,
+            "admission": "strict", "scope": "all",
+        }
+        assert app.backend.playground_race_settings.admission_for(KIMI) == (
+            5, "strict", "all",
+        )
     finally:
         await app.close()
 

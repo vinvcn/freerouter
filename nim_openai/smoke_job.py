@@ -100,10 +100,7 @@ def _race_snapshot(payload: dict[str, Any], model: str) -> dict[str, Any] | None
     return snapshot
 
 
-RACE_SETTING_KEYS = (
-    "enabled", "lanes", "admission", "scope",
-    "disabled_by_guard", "guard_disabled_reason",
-)
+RACE_SETTING_KEYS = ("enabled", "lanes", "admission", "scope")
 
 
 def _settings_signature(settings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -159,9 +156,7 @@ def _diff_race(
         return result
     result["requests_delta"] = deltas["requests_total"]
     result["winner_delta"] = deltas["winner_selected_total"]
-    if mode != "race" or not settings or not settings.get("enabled") or (
-        settings.get("disabled_by_guard")
-    ):
+    if mode != "race" or not settings or not settings.get("enabled"):
         result["reason"] = "single-route baseline: racing disabled"
         return result
     if settings_after is None:
@@ -307,13 +302,7 @@ class SmokeJobManager:
                         "cannot read Playground race settings; smoke run not started",
                         503, "race_settings_unavailable",
                     )
-                if race_settings.get("disabled_by_guard"):
-                    reason = race_settings.get("guard_disabled_reason")
-                    baseline_reason = (
-                        f"guard disabled racing: {reason}" if reason
-                        else "guard disabled racing"
-                    )
-                elif not race_settings.get("enabled"):
+                if not race_settings.get("enabled"):
                     baseline_reason = "racing disabled"
                 else:
                     mode = "race"
@@ -498,8 +487,6 @@ class SmokeJobManager:
             "lanes": int(entry.get("lanes") or 2),
             "admission": entry.get("admission", "degraded"),
             "scope": entry.get("scope", "canary"),
-            "disabled_by_guard": bool(entry.get("disabled_by_guard")),
-            "guard_disabled_reason": entry.get("guard_disabled_reason"),
         }
 
     def _race_metrics(self, model: str) -> dict[str, Any] | None:

@@ -697,7 +697,7 @@ async def opencode_go_settings_endpoint(request: Request) -> JSONResponse:
 
 
 async def playground_race_settings_endpoint(request: Request) -> JSONResponse:
-    """Read or mutate per-model automatic Playground request racing."""
+    """Read or mutate per-model manual Playground request racing."""
     backend = _router_for_settings(request)
     if isinstance(backend, JSONResponse):
         return backend

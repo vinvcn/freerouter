@@ -67,7 +67,7 @@ def _is_internal_fault(exc: BaseException) -> bool:
 
     Upstream HTTP and timeout errors surface as ``httpx.HTTPError`` or
     ``OpenAIError``; client disconnects are ``CancelledError``. Anything else
-    escaping a lane is a race-internal bug worth counting for race_guard.
+    escaping a lane is a race-internal bug worth counting in the race metrics.
     """
     return not isinstance(
         exc,
@@ -75,7 +75,7 @@ def _is_internal_fault(exc: BaseException) -> bool:
             asyncio.CancelledError, httpx.HTTPError, OpenAIError, OSError,
             TimeoutError,
             # Expected upstream data faults: malformed JSON/UTF-8 is an
-            # upstream failure, not a race bug, so it must not trip race_guard.
+            # upstream failure, not a race bug, so it must not count as internal.
             json.JSONDecodeError, UnicodeDecodeError,
         ),
     )

@@ -2836,7 +2836,6 @@ PAGE = """
   .race-row input:disabled, .race-row select:disabled { opacity: .5; cursor: not-allowed; }
   .race-note { color: #8b949e; }
   .race-note.race-on { color: #3fb950; }
-  .race-note.race-guard { color: #d29922; }
   .race-error { color: #f85149; padding: 5px 0 0; margin: 0; }
   .smoke-block { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
                  justify-content: flex-end; }
@@ -4254,14 +4253,10 @@ function raceControlHTML(model) {
     job.provider === "playground" && job.model === model
   );
   const busy = raceBusy.has(model);
-  const guard = Boolean(entry.disabled_by_guard);
-  const guardReason = entry.guard_disabled_reason || "未提供原因";
-  const disabled = guard || locked || busy;
-  const note = guard
-    ? `<span class="race-note race-guard">Guard 已禁用竞速：${esc(guardReason)} · 不会自动启用</span>`
-    : entry.enabled
-      ? `<span class="race-note race-on">已启用 · 新请求最多 ${entry.lanes} 路 · scope=${esc(entry.scope || "canary")}；运行中的请求不重启</span>`
-      : `<span class="race-note">已停用 · 新请求单路（保留 N=${entry.lanes}）</span>`;
+  const disabled = locked || busy;
+  const note = entry.enabled
+    ? `<span class="race-note race-on">已启用 · 新请求最多 ${entry.lanes} 路 · scope=${esc(entry.scope || "canary")}；运行中的请求不重启</span>`
+    : `<span class="race-note">已停用 · 新请求单路（保留 N=${entry.lanes}）</span>`;
   const lockNote = locked ? `<span class="race-note">Smoke 运行中，竞速设置已锁定</span>` : "";
   return `<div class="race-row">
     <label><input type="checkbox" data-race-enabled="${esc(model)}"
@@ -4392,8 +4387,6 @@ function smokeConfirm(model, provider) {
     const entry = raceEntry(model);
     if (!entry) {
       route = "竞速状态未知（设置不可用）";
-    } else if (entry.disabled_by_guard) {
-      route = `单路基线（Guard 已禁用竞速：${entry.guard_disabled_reason || "未提供原因"}）`;
     } else if (!entry.enabled) {
       route = `单路基线（竞速未启用，保留 N=${entry.lanes}）`;
     } else {
@@ -5548,7 +5541,7 @@ def _cache_race_settings(result: dict) -> None:
 
 
 def playground_race_action(payload: dict, path: str) -> tuple[int, dict]:
-    """Proxy race settings with the smoke lock and the guard no-override rule."""
+    """Proxy manual race settings, enforcing only the active smoke-run lock."""
     if payload.get("action") == "set_model":
         model = payload.get("model")
         active = smoke_manager.snapshot().get("job") or {}
@@ -5562,31 +5555,6 @@ def playground_race_action(payload: dict, path: str) -> tuple[int, dict]:
                 "error": "该模型正在运行 Smoke；竞速设置已锁定，结束后再修改。",
                 "code": "smoke_run_active",
             }
-        if payload.get("enabled") is True:
-            live_status, live = _router_settings_action(None, path, 10)
-            if live_status != 200 or not isinstance(live, dict) or not isinstance(
-                live.get("models"), dict
-            ):
-                return 503, {
-                    "ok": False,
-                    "error": "无法读取实时竞速设置；为安全起见未启用。",
-                    "code": "settings_unavailable",
-                }
-            _cache_race_settings(live)
-            entry = live["models"].get(model)
-            if not isinstance(entry, dict):
-                return 404, {
-                    "ok": False,
-                    "error": "未知的 Playground 模型。",
-                    "code": "model_not_found",
-                }
-            if entry.get("disabled_by_guard"):
-                reason = entry.get("guard_disabled_reason") or "未提供原因"
-                return 409, {
-                    "ok": False,
-                    "error": f"Guard 已禁用竞速：{reason}；拒绝自动启用。",
-                    "code": "guard_disabled",
-                }
     status, result = _router_settings_action(payload, path, 10)
     if status == 200 and isinstance(result, dict):
         _cache_race_settings(result)

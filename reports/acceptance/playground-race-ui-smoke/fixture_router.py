@@ -46,18 +46,10 @@ STATE = {
             KIMI: {
                 "enabled": False, "lanes": 2,
                 "admission": "degraded", "scope": "canary",
-                "disabled_by_guard": False,
-                "guard_disabled_reason": None,
-                "guard_disabled_at": None,
             },
             GLM: {
                 "enabled": False, "lanes": 4,
                 "admission": "degraded", "scope": "canary",
-                "disabled_by_guard": True,
-                "guard_disabled_reason": (
-                    "SYNTHETIC fixture guard reason: repeated upstream 5xx"
-                ),
-                "guard_disabled_at": 1.0,
             },
         },
     },
@@ -219,6 +211,22 @@ class Handler(BaseHTTPRequestHandler):
                         }},
                         400,
                     )
+                if payload.get("action") == "guard_disable":
+                    return self._json(
+                        {"error": {
+                            "message": (
+                                "guard_disable was removed; disable racing "
+                                "manually with set_model"
+                            ),
+                            "type": "invalid_request_error",
+                            "code": "action_removed",
+                        }},
+                        400,
+                    )
+                if payload.get("action") != "set_model":
+                    return self._json(
+                        {"error": {"message": "action must be set_model"}}, 400,
+                    )
                 entry = STATE["settings"]["models"].get(payload.get("model"))
                 if entry is None:
                     return self._json({"error": {"message": "unknown model"}}, 404)
@@ -228,12 +236,6 @@ class Handler(BaseHTTPRequestHandler):
                     "admission": payload.get("admission", "degraded"),
                     "scope": payload.get("scope", "canary"),
                 })
-                if entry["enabled"]:
-                    entry.update({
-                        "disabled_by_guard": False,
-                        "guard_disabled_reason": None,
-                        "guard_disabled_at": None,
-                    })
                 return self._json(STATE["settings"])
         if self.path != "/v1/chat/completions":
             self.send_error(404)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resumable live benchmark for automatic Playground request racing.
+"""Resumable live benchmark for Playground request racing.
 
 Only the isolated router is mutated. Existing wrappers and the production router
 are read for interference/capacity context. Each completed wave is checkpointed

@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
             "NIM_PLAYGROUND_RACE_SETTINGS_FILE",
             "~/.local/share/nim-openai/playground-race-settings.json",
         ),
-        help="Per-model automatic Playground request-racing settings JSON",
+        help="Per-model manual Playground request-racing settings JSON",
     )
     r.add_argument(
         "--router-lifecycle-state",

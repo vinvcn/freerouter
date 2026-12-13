@@ -1,4 +1,4 @@
-"""Persist per-model automatic Playground request-racing settings."""
+"""Persist per-model manual Playground request-racing settings."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import copy
 import json
 import os
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +41,12 @@ def _validate_scope(value: Any) -> str:
     return value
 
 
-GUARD_DEFAULTS = {
-    "disabled_by_guard": False,
-    "guard_disabled_reason": None,
-    "guard_disabled_at": None,
-}
+# The retired automatic race guard persisted these fields. They are still
+# accepted while loading an existing settings file so that an upgrade cannot
+# brick the router, but they are discarded on load and never written again.
+LEGACY_GUARD_FIELDS = frozenset({
+    "disabled_by_guard", "guard_disabled_reason", "guard_disabled_at",
+})
 
 
 class PlaygroundRaceSettings:
@@ -57,7 +57,7 @@ class PlaygroundRaceSettings:
         self.models = {
             model.public_id: {
                 "enabled": False, "lanes": 2,
-                "admission": "degraded", "scope": "canary", **GUARD_DEFAULTS,
+                "admission": "degraded", "scope": "canary",
             }
             for model in PLAYGROUND_MODELS
         }
@@ -79,7 +79,7 @@ class PlaygroundRaceSettings:
                 if (
                     not isinstance(entry, dict)
                     or not {"enabled", "lanes"} <= set(entry) <= {
-                        "enabled", "lanes", "admission", "scope", *GUARD_DEFAULTS,
+                        "enabled", "lanes", "admission", "scope", *LEGACY_GUARD_FIELDS,
                     }
                 ):
                     raise ValueError(f"settings for {model} must contain enabled and lanes")
@@ -92,25 +92,13 @@ class PlaygroundRaceSettings:
                     raise ValueError(f"admission for {model} must be degraded or strict")
                 if entry.get("scope", "canary") not in {"canary", "all"}:
                     raise ValueError(f"scope for {model} must be canary or all")
-                disabled_by_guard = entry.get("disabled_by_guard", False)
-                reason = entry.get("guard_disabled_reason")
-                disabled_at = entry.get("guard_disabled_at")
-                if not isinstance(disabled_by_guard, bool):
-                    raise ValueError(f"disabled_by_guard for {model} must be a boolean")
-                if disabled_by_guard:
-                    if entry["enabled"] or not isinstance(reason, str) or not reason.strip():
-                        raise ValueError(f"guard disable for {model} requires disabled state and reason")
-                    if isinstance(disabled_at, bool) or not isinstance(disabled_at, (int, float)):
-                        raise ValueError(f"guard_disabled_at for {model} must be a timestamp")
-                elif reason is not None or disabled_at is not None:
-                    raise ValueError(f"cleared guard status for {model} requires null reason and time")
             for model, entry in raw_models.items():
                 self.models[model] = {
-                    **entry,
-                    "admission": entry.get("admission", "degraded"),
-                    "scope": entry.get("scope", "canary"),
-                    **{key: entry.get(key, default) for key, default in GUARD_DEFAULTS.items()},
+                    key: value for key, value in entry.items()
+                    if key not in LEGACY_GUARD_FIELDS
                 }
+                self.models[model].setdefault("admission", "degraded")
+                self.models[model].setdefault("scope", "canary")
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
                 f"cannot load Playground race settings from {self.path}; "
@@ -140,19 +128,10 @@ class PlaygroundRaceSettings:
 
     def update(self, payload: dict[str, Any]) -> None:
         if isinstance(payload, dict) and payload.get("action") == "guard_disable":
-            if set(payload) != {"action", "model", "reason"}:
-                raise _error("guard_disable requires action, model and reason")
-            model = _validate_model(payload["model"])
-            reason = payload["reason"]
-            if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
-                raise _error("guard disable reason must be a nonempty string of at most 500 characters")
-            self.models[model].update({
-                "enabled": False, "disabled_by_guard": True,
-                "guard_disabled_reason": reason.strip(),
-                "guard_disabled_at": time.time(),
-            })
-            self.save()
-            return
+            raise _error(
+                "guard_disable was removed; disable racing manually with set_model",
+                code="action_removed",
+            )
         required = {"action", "model", "enabled", "lanes"}
         if (
             not isinstance(payload, dict)
@@ -170,14 +149,9 @@ class PlaygroundRaceSettings:
         lanes = _validate_lanes(payload["lanes"])
         admission = _validate_admission(payload.get("admission", "degraded"))
         scope = _validate_scope(payload.get("scope", "canary"))
-        guard = (
-            dict(GUARD_DEFAULTS) if payload["enabled"] else {
-                key: self.models[model][key] for key in GUARD_DEFAULTS
-            }
-        )
         self.models[model] = {
             "enabled": payload["enabled"], "lanes": lanes,
-            "admission": admission, "scope": scope, **guard,
+            "admission": admission, "scope": scope,
         }
         self.save()
 
