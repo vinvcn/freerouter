@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -10,6 +11,9 @@ import httpx
 import pytest
 from starlette.responses import JSONResponse, StreamingResponse
 
+import nim_openai.server as server_module
+from nim_openai.adapter import ChatRequest
+from nim_openai.backend import StreamHandle
 from nim_openai.config import Config
 from nim_openai.errors import OpenAIError
 from nim_openai.probe import probe_headers
@@ -907,6 +911,440 @@ async def test_cancelled_tracked_stream_is_not_a_completed_request() -> None:
         await asyncio.sleep(0)
     assert bodies == 1
     assert_cancelled_stream_not_completed(app)
+
+
+class RecordingContext:
+    """Minimal async context manager recording close calls."""
+
+    def __init__(self) -> None:
+        self.exits = 0
+
+    async def __aenter__(self):
+        return object()
+
+    async def __aexit__(self, *exc) -> None:
+        self.exits += 1
+
+
+class ExplodingContext(RecordingContext):
+    async def __aexit__(self, *exc) -> None:
+        await super().__aexit__(*exc)
+        raise RuntimeError("close failed")
+
+
+class RacingDisconnectRequest:
+    """Second poll parks until released, then reports a disconnect."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.second_poll = asyncio.Event()
+        self.disconnect_now = asyncio.Event()
+
+    async def is_disconnected(self) -> bool:
+        self.calls += 1
+        if self.calls == 1:
+            return False
+        self.second_poll.set()
+        await self.disconnect_now.wait()
+        return True
+
+
+class CountingDisconnectRequest:
+    def __init__(self, true_on_call: int) -> None:
+        self.true_on_call = true_on_call
+        self.calls = 0
+
+    async def is_disconnected(self) -> bool:
+        self.calls += 1
+        return self.calls >= self.true_on_call
+
+
+class NeverDisconnectRequest:
+    async def is_disconnected(self) -> bool:
+        return False
+
+
+class FinalCheckDisconnectRequest:
+    """First poll reports connected; later polls answer ``final_answer``."""
+
+    def __init__(self, final_answer: bool) -> None:
+        self.final_answer = final_answer
+        self.calls = 0
+        self.first_poll = asyncio.Event()
+
+    async def is_disconnected(self) -> bool:
+        self.calls += 1
+        if self.calls == 1:
+            self.first_poll.set()
+            return False
+        return self.final_answer
+
+
+class GatedHandleBackend:
+    """open_stream completes with a real StreamHandle once released."""
+
+    def __init__(self, context_factory=RecordingContext) -> None:
+        self.context_factory = context_factory
+        self.open_release = asyncio.Event()
+        self.open_finished = asyncio.Event()
+        self.error: BaseException | None = None
+        self.context: RecordingContext | None = None
+        self.handle: StreamHandle | None = None
+        self.release_calls = 0
+
+    async def open_stream(self, req, *, timings=None):
+        await self.open_release.wait()
+        if self.error is not None:
+            self.open_finished.set()
+            raise self.error
+        self.context = self.context_factory()
+        self.handle = StreamHandle(
+            self.context,
+            object(),
+            include_usage=False,
+            expose_reasoning=False,
+            model=req.model,
+            release=self._release,
+        )
+        self.open_finished.set()
+        return self.handle
+
+    def _release(self) -> None:
+        self.release_calls += 1
+
+
+class BlockingOpenBackend:
+    """open_stream blocks until cancelled."""
+
+    def __init__(self) -> None:
+        self.open_started = asyncio.Event()
+        self.open_cancelled = False
+
+    async def open_stream(self, req, *, timings=None):
+        self.open_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.open_cancelled = True
+            raise
+
+
+class GatedOpenBackend(FakeBackend):
+    """FakeBackend whose open_stream blocks until cancelled or released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open_started = asyncio.Event()
+        self.open_release = asyncio.Event()
+        self.open_cancelled = False
+        self.cancelled_streams = 0
+
+    async def open_stream(self, req, **kwargs):
+        self.open_started.set()
+        try:
+            await self.open_release.wait()
+        except asyncio.CancelledError:
+            self.open_cancelled = True
+            self.cancelled_streams += 1
+            raise
+        self.handle = FakeHandle()
+        return self.handle
+
+
+def chat_request() -> ChatRequest:
+    return ChatRequest.model_validate(chat_payload())
+
+
+@pytest.mark.asyncio
+async def test_pre_header_disconnect_cancels_blocked_open_stream(monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    backend = GatedOpenBackend()
+    app = create_app(Config(), backend=backend)
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    }).encode()
+    sent_request = False
+    disconnect_now = asyncio.Event()
+    messages: list[dict[str, Any]] = []
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload}
+        await disconnect_now.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+
+    task = asyncio.create_task(
+        app(cancellation_scope(payload), receive, send),
+    )
+    await asyncio.wait_for(backend.open_started.wait(), timeout=2)
+    assert not [m for m in messages if m["type"] == "http.response.start"]
+    disconnect_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.open_cancelled is True
+    assert backend.cancelled_streams == 1
+    assert backend.handle is None
+    assert not [m for m in messages if m["type"] == "http.response.start"]
+    assert_cancelled_stream_not_completed(app)
+
+
+@pytest.mark.asyncio
+async def test_pre_header_disconnect_keeps_probe_stage_timings_readable(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    backend = GatedOpenBackend()
+    app = create_app(
+        Config(nim_monitor_probe_key="probe-secret", nim_probe_timeout_s=30),
+        backend=backend,
+    )
+    payload = json.dumps({
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "probe"}], "stream": True,
+    }).encode()
+    sent_request = False
+    disconnect_now = asyncio.Event()
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload}
+        await disconnect_now.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        return None
+
+    scope = cancellation_scope(payload)
+    scope["headers"] = scope["headers"] + [
+        (key.lower().encode(), value.encode()) for key, value in probe_headers(
+            "probe-secret", "internal-test-nonce", timeout=30,
+        ).items()
+    ]
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(backend.open_started.wait(), timeout=2)
+    disconnect_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.open_cancelled is True
+    assert len(app.state.probe_timings) == 1
+    stages = next(iter(app.state.probe_timings.values()))
+    assert stages["_expires_ts"] > time.time()
+    snapshot = app.state.metrics.snapshot()
+    assert snapshot["requests_total"] == 0
+    assert snapshot["active_requests"] == 0
+    assert snapshot["active_streams"] == 0
+    assert snapshot["errors_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_disconnect_race_closes_undelivered_handle_exactly_once(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    request = RacingDisconnectRequest()
+    backend = GatedHandleBackend()
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(request.second_poll.wait(), timeout=2)
+    # The open task finishes with a handle while is_disconnected is parked.
+    backend.open_release.set()
+    await asyncio.wait_for(backend.open_finished.wait(), timeout=2)
+    request.disconnect_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.context is not None and backend.context.exits == 1
+    assert backend.release_calls == 1
+    # No polling after the first True: disconnect wins immediately.
+    assert request.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_during_disconnect_settles_as_cancelled(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    request = RacingDisconnectRequest()
+    backend = GatedHandleBackend()
+    backend.error = OpenAIError("upstream failed")
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(request.second_poll.wait(), timeout=2)
+    backend.open_release.set()
+    await asyncio.wait_for(backend.open_finished.wait(), timeout=2)
+    request.disconnect_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.handle is None
+
+
+@pytest.mark.asyncio
+async def test_helper_outer_cancellation_cancels_open_and_propagates(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    backend = BlockingOpenBackend()
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        NeverDisconnectRequest(), backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(backend.open_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert backend.open_cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_handle_close_failure_does_not_mask_cancellation(monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    request = RacingDisconnectRequest()
+    backend = GatedHandleBackend(context_factory=ExplodingContext)
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(request.second_poll.wait(), timeout=2)
+    backend.open_release.set()
+    await asyncio.wait_for(backend.open_finished.wait(), timeout=2)
+    request.disconnect_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.context is not None and backend.context.exits == 1
+    assert backend.release_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_helper_stops_polling_after_first_disconnect(monkeypatch) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+    backend = BlockingOpenBackend()
+    request = CountingDisconnectRequest(true_on_call=2)
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert request.calls == 2
+    assert backend.open_cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_open_failure_after_disconnect_window_settles_as_cancelled(
+    monkeypatch, caplog,
+) -> None:
+    # The open task fails while asyncio.wait is sleeping, i.e. after the last
+    # poll reported "connected"; the final check sees the disconnect.
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.05)
+    caplog.set_level(logging.INFO, logger="nim_openai.server")
+    request = FinalCheckDisconnectRequest(final_answer=True)
+    backend = GatedHandleBackend()
+    backend.error = OpenAIError("upstream failed")
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(request.first_poll.wait(), timeout=2)
+    backend.open_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.handle is None
+    # Exactly one extra probe: the initial poll plus the final check.
+    assert request.calls == 2
+    failures = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "nim_openai.server"
+        and record.getMessage().startswith(
+            "open_stream failed during disconnect"
+        )
+    ]
+    assert len(failures) == 1
+    assert "OpenAIError: upstream failed" in failures[0]
+
+
+@pytest.mark.asyncio
+async def test_open_failure_with_client_connected_keeps_upstream_error(
+    monkeypatch,
+) -> None:
+    # Same window, but the client is still there: the final check must not
+    # swallow a real upstream error.
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.05)
+    request = FinalCheckDisconnectRequest(final_answer=False)
+    backend = GatedHandleBackend()
+    backend.error = OpenAIError("upstream failed")
+    task = asyncio.create_task(server_module._open_stream_until_disconnect(
+        request, backend, chat_request(), timings=None,
+    ))
+    await asyncio.wait_for(request.first_poll.wait(), timeout=2)
+    backend.open_release.set()
+    with pytest.raises(OpenAIError, match="upstream failed"):
+        await asyncio.wait_for(task, timeout=2)
+    assert backend.handle is None
+    assert request.calls == 2
+
+
+class FakeSseResponse:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+
+@pytest.mark.asyncio
+async def test_normal_stream_hands_real_handle_off_exactly_once(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(server_module, "_OPEN_STREAM_POLL_INTERVAL", 0.001)
+
+    class RealHandleBackend(FakeBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.context = RecordingContext()
+            self.release_calls = 0
+            self.handle = StreamHandle(
+                self.context,
+                FakeSseResponse([
+                    'data: {"choices":[{"delta":{"content":"hi"}}]}',
+                    "",
+                    "data: [DONE]",
+                ]),
+                include_usage=False,
+                expose_reasoning=False,
+                model="playground/moonshotai/kimi-k3.1-pro",
+                release=self._release,
+            )
+
+        def _release(self) -> None:
+            self.release_calls += 1
+
+        async def open_stream(self, req, **kwargs):
+            return self.handle
+
+    backend = RealHandleBackend()
+    client, _ = make_client(backend=backend)
+    async with client:
+        async with client.stream(
+            "POST", "/v1/chat/completions", json=chat_payload(),
+        ) as response:
+            text = (await response.aread()).decode()
+    assert response.status_code == 200
+    assert text.endswith("data: [DONE]\n\n")
+    assert backend.context.exits == 1
+    assert backend.release_calls == 1
+    snapshot = backend_metrics(backend)
+    assert snapshot["requests_total"] == 1
+    assert snapshot["active_streams"] == 0
+    assert snapshot["active_requests"] == 0
+    assert snapshot["errors_total"] == 0
+    assert snapshot["ttft_samples_total"] == 1
 
 
 @pytest.mark.asyncio

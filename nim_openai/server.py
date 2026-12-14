@@ -16,7 +16,7 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from .adapter import ChatRequest, sse_event, validate_request
-from .backend import Backend, build_backend
+from .backend import Backend, StreamHandle, build_backend
 from .config import Config
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
@@ -128,6 +128,117 @@ def backend_probe(request: Request) -> bool:
         cfg.nim_monitor_probe_key,
         max_age=probe_credential_ttl(cfg.nim_probe_timeout_s),
     )
+
+
+# How often a pending open_stream is checked for a pre-header client
+# disconnect. An open that completes wakes the waiter immediately; only a
+# still-pending open waits out this interval, so normal requests are not
+# delayed.
+_OPEN_STREAM_POLL_INTERVAL = 0.05
+
+
+async def _close_undelivered_stream(
+    handle: StreamHandle,
+    *,
+    model: str,
+    reason: str,
+) -> None:
+    """Close a handle that never reached the response body.
+
+    Cleanup failures are logged only: the caller is already unwinding from a
+    cancellation (or an upstream error) that must keep propagating.
+    """
+    try:
+        await handle.close()
+    except Exception:  # noqa: BLE001 - cleanup must not mask cancellation
+        log.exception(
+            "failed to close undelivered stream handle model=%s reason=%s",
+            model,
+            reason,
+        )
+
+
+async def _open_stream_until_disconnect(
+    request: Request,
+    backend: Backend,
+    req: ChatRequest,
+    *,
+    timings: dict[str, Any] | None,
+) -> StreamHandle:
+    """Open an upstream stream while watching for a pre-header disconnect.
+
+    The caller must have consumed the request body first: ``is_disconnected()``
+    can drop a queued ``http.request`` message. The open task's result has
+    exactly one owner: before a normal return this helper closes an
+    undelivered ``StreamHandle``; after the return the caller owns it.
+    """
+    operation = asyncio.create_task(backend.open_stream(req, timings=timings))
+    handed_off = False
+    disconnected = False
+    try:
+        while not operation.done():
+            if await request.is_disconnected():
+                # Disconnect wins even if the open task finishes concurrently:
+                # never retry or record an upstream error in that case.
+                disconnected = True
+                operation.cancel()
+                break
+            await asyncio.wait(
+                {operation}, timeout=_OPEN_STREAM_POLL_INTERVAL,
+            )
+
+        if not disconnected:
+            outcome = (await asyncio.gather(operation, return_exceptions=True))[0]
+            if isinstance(outcome, BaseException):
+                if not isinstance(outcome, asyncio.CancelledError):
+                    # The open task can fail in the window between two polls.
+                    # Re-check once before treating it as an error: the client
+                    # may already be gone, and a disconnect still settles as
+                    # cancelled (cancellation is not an error). The finally
+                    # block logs the swallowed failure.
+                    try:
+                        disconnected = await request.is_disconnected()
+                    except Exception:  # noqa: BLE001 - must not mask outcome
+                        log.exception(
+                            "final disconnect check failed model=%s", req.model,
+                        )
+                        disconnected = False
+                    if disconnected:
+                        raise asyncio.CancelledError
+                raise outcome
+            handed_off = True
+            return outcome
+
+        raise asyncio.CancelledError
+    finally:
+        if not handed_off:
+            if not operation.done():
+                operation.cancel()
+            try:
+                settled = (await asyncio.gather(operation, return_exceptions=True))[0]
+            except asyncio.CancelledError:
+                # The request was cancelled again while waiting for the open
+                # task to unwind; the original cancellation still propagates.
+                log.warning(
+                    "open_stream cleanup interrupted model=%s", req.model,
+                )
+            else:
+                if isinstance(settled, StreamHandle):
+                    await _close_undelivered_stream(
+                        settled, model=req.model, reason="request cancelled",
+                    )
+                elif (
+                    disconnected
+                    and isinstance(settled, BaseException)
+                    and not isinstance(settled, asyncio.CancelledError)
+                ):
+                    # A concurrent failure must not turn a disconnect into an
+                    # error settlement: cancellation is not an error.
+                    log.info(
+                        "open_stream failed during disconnect model=%s error=%s",
+                        req.model,
+                        f"{type(settled).__name__}: {settled}",
+                    )
 
 
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
@@ -389,7 +500,27 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             probe_timing = {}
             request.app.state.probe_timings[request_id] = probe_timing
         try:
-            handle = await backend.open_stream(req, timings=probe_timing)
+            handle = await _open_stream_until_disconnect(
+                request, backend, req, timings=probe_timing,
+            )
+        except asyncio.CancelledError:
+            # The client disconnected before any response headers. The
+            # response-body cleanup will never run, so settle the request
+            # here; the helper already released the backend slot.
+            state_timings = (
+                json.dumps(probe_timing, separators=(",", ":"), sort_keys=True)
+                if probe_timing else "-"
+            )
+            log.info(
+                "pre-header disconnect request_id=%s model=%s elapsed_ms=%.1f "
+                "stage_timings=%s",
+                request_id,
+                req.model,
+                (time.perf_counter() - started) * 1000,
+                state_timings,
+            )
+            _finish("cancelled", completed=False)
+            raise
         finally:
             if probe_timing is not None:
                 # Keep aborted/failed stages briefly: the router times out
