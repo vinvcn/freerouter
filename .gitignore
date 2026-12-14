@@ -30,3 +30,6 @@ reports/ttft-lab/raw/
 
 # Acceptance screenshots are local-only (see reports/acceptance/playground-race-ui-smoke/EVIDENCE.md)
 reports/acceptance/playground-race-ui-smoke/*.png
+
+# Dashboard split acceptance screenshots are local-only
+reports/acceptance/dashboard-inflight-split/*.png

@@ -363,7 +363,7 @@ def test_compact_metrics_feed_every_chart_builder(dash) -> None:
     for start, end in (
         ("const seriesOf =", "const state ="),
         ("function legendHTML(", "\nfunction cellHTML("),
-        ("function nimCells(", "\nfunction drawCells("),
+        ("function raceEntry(", "\nfunction drawCells("),
         ("function wrapperQueueState(", "\nfunction probeOf("),
     ):
         begin = page.index(start)
@@ -379,7 +379,10 @@ def test_compact_metrics_feed_every_chart_builder(dash) -> None:
         },
     }
     script = "\n".join(parts) + "\n" + r"""
-const DATA={metrics:__METRICS__,window:{label:'5min',seconds:300,bucket_s:4}};
+const DATA={metrics:__METRICS__,window:{label:'5min',seconds:300,bucket_s:4},
+  router:{playground_race:{models:{'playground/x':{active_races:2,active_lanes:6}}},
+    wrapper_queue_totals:{queued:0,in_use:7}},
+  race_settings:{snapshot:{models:{'playground/x':{enabled:true,lanes:3,scope:'canary'}}}}};
 function windowLabel() { return DATA.window.label; }
 function trendLabel() { return DATA.window.label; }
 function fmtTokens(value) { return String(value); }
@@ -387,7 +390,7 @@ function successRate(m) { return '100%'; }
 const tokSum = m => m.tokens_window.input + m.tokens_window.output;
 const metrics=DATA.metrics;
 for (const cells of [nimCells(metrics,'account'),nimCells(metrics,'model'),
-  pgCells(metrics,'provider'),pgCells(metrics,'model')]) {
+  pgCells(metrics,'provider'),pgCells(metrics,'model','playground/x')]) {
   for (const cell of cells) {
     if (cell.label.includes('满载转移 ·') && cell.points.length !== 1) {
       throw new Error('compact overflow series missing');
@@ -402,6 +405,91 @@ for (const cells of [nimCells(metrics,'account'),nimCells(metrics,'model'),
   }
 }
 """.replace("__METRICS__", json.dumps(metrics))
+    subprocess.run(["node", "-e", script], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_playground_realtime_split_uses_router_counts_not_streams(dash) -> None:
+    page = dash.PAGE
+    parts = [page[page.index("const GLOBAL_COLOR ="):page.index("function fmtTokens(")]]
+    for start, end in (
+        ("const seriesOf =", "const state ="),
+        ("function legendHTML(", "\nfunction cellHTML("),
+        ("function raceEntry(", "\nfunction drawCells("),
+        ("function wrapperQueueState(", "\nfunction probeOf("),
+    ):
+        begin = page.index(start)
+        parts.append(page[begin:page.index(end, begin)])
+    script = "\n".join(parts) + "\n" + r"""
+const DATA = {
+  router: {
+    playground_race: {models: {
+      'playground/x': {active_races: 2, active_lanes: 6},
+    }},
+    wrapper_queue_totals: {queued: 0, in_use: 7},
+  },
+  race_settings: {snapshot: {models: {
+    'playground/x': {enabled: true, lanes: 3, scope: 'canary'},
+  }}},
+  window: {label: '5min', seconds: 300, bucket_s: 4},
+};
+function windowLabel() { return DATA.window.label; }
+function trendLabel() { return DATA.window.label; }
+function fmtTokens(value) { return String(value); }
+function successRate() { return '100%'; }
+const tokSum = m => m.tokens_window.input + m.tokens_window.output;
+const metrics = {
+  tps_window: 1, inflight: 7, cache_rate: .5,
+  tokens_window: {input: 10, output: 5},
+  requests_window: 1, errors_window: 0, overflow_routes: 1,
+  series: {tps: [[1, 1]], active: [[1, 7]], cache: [[1, 50]],
+           ttft: [[1, 200, 1]], overflow: [[1, 1]],
+           tokens_hourly: [[1, 10, 5]], requests_hourly: [[1, 1, 0]]},
+};
+const cells = pgCells(metrics, 'model', 'playground/x');
+const byLabel = Object.fromEntries(cells.map(c => [c.label, c]));
+function expect(label, value, sub) {
+  const cell = byLabel[label];
+  if (!cell) throw new Error(`missing ${label}`);
+  if (cell.value !== value) throw new Error(`${label}: ${cell.value} != ${value}`);
+  if (sub && !String(cell.sub || '').includes(sub)) {
+    throw new Error(`${label} sub missing ${sub}: ${cell.sub}`);
+  }
+}
+expect('客户端请求（竞速） · 实时', '2', 'active_races');
+expect('客户端请求（竞速） · 实时', '2', 'N=3');
+expect('竞速 lane · 实时', '6', 'active_lanes');
+expect('上游流 · 实时', '7', 'active_streams');
+expect('上游流 · 实时', '7', '非请求数');
+if (byLabel['客户端请求（竞速） · 实时'].value === '7') {
+  throw new Error('streams must not be presented as requests');
+}
+const provider = playgroundProviderCounts({models: [{id: 'playground/x'}]});
+if (provider.races !== 2 || provider.lanes !== 6) {
+  throw new Error(`provider counts ${JSON.stringify(provider)}`);
+}
+const nim = nimCells(metrics, 'model', 'NIM API');
+const busy = nim.find(c => c.label === '正在处理 · 实时');
+if (!busy || busy.value !== '7' || !busy.sub.includes('单路上游流')) {
+  throw new Error('NIM single-route label/value changed');
+}
+DATA.router = null;
+const unavailable = pgCells(metrics, 'model', 'playground/x');
+const unavailableRace = unavailable.find(c => c.label === '客户端请求（竞速） · 实时');
+if (!unavailableRace || unavailableRace.value !== '–' ||
+    !unavailableRace.sub.includes('不以 wrapper 流代替')) {
+  throw new Error('missing router metrics must not use streams');
+}
+DATA.router = {playground_race: {models: {
+  'playground/x': {active_races: 2},
+}}};
+const incomplete = pgCells(metrics, 'model', 'playground/x');
+const incompleteRace = incomplete.find(c => c.label === '客户端请求（竞速） · 实时');
+if (!incompleteRace || incompleteRace.value !== '–' ||
+    !incompleteRace.sub.includes('字段缺失')) {
+  throw new Error('incomplete race fields must not be guessed');
+}
+"""
     subprocess.run(["node", "-e", script], check=True)
 
 
@@ -1982,7 +2070,7 @@ def test_http_routes(dash) -> None:
             assert "限流中" in html
             # Model metrics are nested but their chart series are top-level.
             assert 'nimCells(m.metrics || {}, "model", p.label)' in html
-            assert 'pgCells(m.metrics || {}, "model")' in html
+            assert 'pgCells(m.metrics || {}, "model", m.id)' in html
             assert 'const seriesOf = m => (m && (m.series || (m.metrics && m.metrics.series))) || {};' in html
             assert '(m.series || {})' not in html
             assert 'leaf.series' not in html
@@ -2049,8 +2137,16 @@ def test_http_routes(dash) -> None:
             assert '<option value="172800">48h</option>' in html
             assert '已完成请求 / 错误' not in html
             assert '请求 / 错误' in html
-            assert '已接收请求 / 其中失败；正在处理另列' in html
+            assert '已接收请求 / 其中失败；实时上游流另列' in html
             assert '全局 ${fmtInt(g.requests_window)} / ${fmtInt(g.errors_window)}' in html
+            assert 'data-ps="active-races"' in html
+            assert 'data-ps="active-lanes"' in html
+            assert 'data-ps="active-streams"' in html
+            assert '客户端请求（竞速） · 实时' in html
+            assert '竞速 lane · 实时' in html
+            assert '上游流 · 实时' in html
+            assert 'Router 竞速指标不可用；不以 wrapper 流代替' in html
+            assert '客户端请求 ${job.completed}/${total}' in html
             assert 'providers.map(p => ` · ${p.short} ${fmtInt(p.metrics.requests_window)} / ${fmtInt(p.metrics.errors_window)}`)' in html
             assert '<option value="900">' not in html
             assert "fetch(`/api/stats?view=compact&window=${selectedWindow}`" in html
@@ -2069,7 +2165,7 @@ def test_http_routes(dash) -> None:
             assert "effectiveOccupancy" in html and "probeBadge" in html
             assert "wrapperQueueState" in html and "wrapperQueueBadge" in html
             assert "节点排队" in html
-            assert "全满时在 router 排队" in html
+            assert "router 全局排队" in html
             assert "已冻结" in html and "冻结未启用" in html
             assert "冻结功能已停用" in html and "状态未上报" in html
             assert 'class="idle-state ${idle.kind}"' in html

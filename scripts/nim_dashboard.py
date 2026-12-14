@@ -3116,7 +3116,7 @@ PAGE = """
   <section class="aggregate-panel" aria-label="全局与提供者聚合">
     <div class="table-wrap"><table class="aggregate-table">
       <thead><tr>
-        <th>聚合</th><th class="num">窗口吞吐 · <span data-window-label>5min</span></th><th class="num">正在处理 · 实时</th>
+        <th>聚合</th><th class="num">窗口吞吐 · <span data-window-label>5min</span></th><th class="num">上游流 · 实时</th>
         <th class="num">缓存命中率 · <span data-window-label>5min</span></th><th class="num">满载转移 · <span data-window-label>5min</span></th>
         <th class="num">Tokens · <span data-window-label>5min</span><br><span class="sub">输入 / 输出</span></th>
         <th class="num">请求 / 错误 · <span data-window-label>5min</span></th>
@@ -3851,6 +3851,52 @@ function addRequestMetricCards(panel, m, level) {
   });
   if (typeof redrawUnifiedHover === "function") redrawUnifiedHover();
 }
+function raceEntry(model) {
+  const settings = DATA && DATA.race_settings;
+  const snapshot = settings && settings.snapshot;
+  return snapshot && snapshot.models ? (snapshot.models[model] || null) : null;
+}
+function playgroundRaceModels() {
+  const race = DATA && DATA.router && DATA.router.playground_race;
+  const models = race && race.models;
+  return models && typeof models === "object" ? models : null;
+}
+function playgroundRaceCount(model) {
+  const models = playgroundRaceModels();
+  if (!models) return null;
+  const entry = models[model];
+  if (!entry || typeof entry !== "object") {
+    // The router materializes a model on its first race. No entry means no
+    // recorded race request, not a missing stream count.
+    return {races: 0, lanes: 0, recorded: false};
+  }
+  if (!Number.isFinite(entry.active_races) ||
+      !Number.isFinite(entry.active_lanes)) {
+    // Never substitute wrapper streams for an unavailable race counter.
+    return {races: null, lanes: null, recorded: true};
+  }
+  return {races: entry.active_races, lanes: entry.active_lanes, recorded: true};
+}
+function playgroundProviderCounts(provider) {
+  const models = playgroundRaceModels();
+  if (!models) return null;
+  let races = 0;
+  let lanes = 0;
+  let tracked = 0;
+  for (const model of provider.models || []) {
+    const entry = models[model.id];
+    if (!entry || typeof entry !== "object") continue;
+    if (!Number.isFinite(entry.active_races) ||
+        !Number.isFinite(entry.active_lanes)) return null;
+    races += entry.active_races;
+    lanes += entry.active_lanes;
+    tracked += 1;
+  }
+  return {races, lanes, tracked};
+}
+function raceNLabel(setting) {
+  return setting && Number.isFinite(setting.lanes) ? `N=${setting.lanes}` : "N 未知";
+}
 function nimCells(m, level, providerLabel = "NIM API") {
   const who = level === "account" ? "账号" : level === "model" ? "模型" : "提供者";
   const short = providerShort(providerLabel);
@@ -3863,7 +3909,8 @@ function nimCells(m, level, providerLabel = "NIM API") {
      ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
-    {label: "正在处理 · 实时", value: fmtInt(m.inflight), sub: "条请求",
+    {label: "正在处理 · 实时", value: fmtInt(m.inflight),
+     sub: "单路上游流 / 请求（该 Provider 无竞速 lane）",
      points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: cacheSub,
      points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
@@ -3880,7 +3927,7 @@ function nimCells(m, level, providerLabel = "NIM API") {
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`,
-     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；正在处理另列`,
+     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；实时上游流另列`,
      lines: requestLines(m, `${short} `),
      legend: legendHTML([[SUCCESS_COLOR, `${short} 非失败`],
                          [ERR_COLOR, `${short} 错误`],
@@ -3889,19 +3936,44 @@ function nimCells(m, level, providerLabel = "NIM API") {
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
 }
-function pgCells(m, level) {
+function pgCells(m, level, modelId) {
   const who = level === "model" ? "模型" : "提供者";
   const queued = (DATA.router || {}).queued_now || 0;
+  const setting = raceEntry(modelId);
+  const live = playgroundRaceCount(modelId);
+  const nLabel = raceNLabel(setting);
+  const stateNote = setting && !setting.enabled
+    ? " · 竞速当前停用（既有请求收尾仍计入）"
+    : "";
+  const raceSub = live == null
+    ? "Router 竞速指标不可用；不以 wrapper 流代替"
+    : !live.recorded
+      ? `Router 尚无该模型竞速计数（当前 0） · ${nLabel}`
+      : live.races == null
+        ? "Router active_races 字段缺失，无法计数"
+        : `Router active_races · ${nLabel}`;
+  const laneSub = live == null
+    ? "Router 竞速指标不可用；不以 wrapper 流代替"
+    : !live.recorded
+      ? `Router 尚无该模型 lane 计数（当前 0） · ${nLabel}`
+      : live.lanes == null
+        ? "Router active_lanes 字段缺失，无法计数"
+        : `Router active_lanes · 每请求最多 ${nLabel} · 含失败/清理 lane`;
   return [
     {label: `${who} 窗口吞吐 · ${windowLabel()}`, value: fmt(m.tps_window), sub: `tokens / 秒（${windowLabel()} 平均）`,
      points: seriesOf(m).tps, color: BLUE, chartType: "ttftCombo",
      ttftPoints: seriesOf(m).ttft,
      legend: legendHTML([[BLUE, "TPS · 左轴 tokens/s"], ["#d2a8ff", "TTFT · 右轴 ms / s"]]),
      chartLabel: `${trendLabel()} · 柱：TPS · 紫线：TTFT（按样本数加权，无样本不补零）`},
-    {label: "正在处理 · 实时", value: fmtInt(m.inflight),
-     sub: (queued > 0 ? `条请求 · router 全局排队 ${queued}` : "条请求 · 全满时在 router 排队")
-       + wrapperQueueBadge(),
-     points: seriesOf(m).active, color: BLUE, chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
+    {label: "客户端请求（竞速） · 实时", value: fmtInt(live && live.races),
+     sub: `${raceSub}${stateNote}`, empty: "实时计数 · 无历史"},
+    {label: "竞速 lane · 实时", value: fmtInt(live && live.lanes),
+     sub: `${laneSub}${stateNote}`, empty: "实时计数 · 无历史"},
+    {label: "上游流 · 实时", value: fmtInt(m.inflight),
+     sub: `wrapper active_streams · ${nLabel} 竞速时含多条 lane/失败流，非请求数`
+       + (queued > 0 ? ` · router 全局排队 ${queued}` : "") + wrapperQueueBadge(),
+     points: seriesOf(m).active, color: BLUE,
+     chartLabel: `${trendLabel()} · 桶末各节点 wrapper 流之和（非请求数）`},
     {label: "缓存命中率", value: fmtPct(m.cache_rate), sub: "缓存输入 / 总输入（仅 Playground 上报）",
      points: seriesOf(m).cache, color: CACHE_COLOR, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
@@ -3914,12 +3986,13 @@ function pgCells(m, level) {
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`,
-     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；正在处理另列`,
+     sub: `成功率 ${successRate(m)} · 已接收请求 / 其中失败；实时客户端竞速 / lane / 上游流另列`,
      lines: requestLines(m), legend: comboLegend(false),
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
   ];
 }
+
 function drawCells(panel, cells) {
   if (panel.dataset.cellKey !== "expanded") {
     panel.innerHTML = cells.map(cellHTML).join("");
@@ -4001,7 +4074,11 @@ function providerHTML(p) {
       <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
       <div class="provider-summary">
         <span>窗口吞吐 · <span data-window-label>5min</span><strong data-ps="tps">–</strong></span>
-        <span>正在处理 · 实时<strong data-ps="active">–</strong></span>
+        ${p.id === "playground"
+          ? `<span title="Router active_races：仅竞速分支的客户端请求，不含 lane/流">客户端请求（竞速） · 实时<strong data-ps="active-races">–</strong></span>
+        <span title="Router active_lanes：每请求最多 N 条，可含失败/清理 lane">竞速 lane · 实时<strong data-ps="active-lanes">–</strong></span>
+        <span title="wrapper active_streams：含 lane/失败流，不等于请求数">上游流 · 实时<strong data-ps="active-streams">–</strong></span>`
+          : `<span title="wrapper active_streams；单路请求">正在处理 · 实时<strong data-ps="active">–</strong></span>`}
         <span>Tokens · <span data-window-label>5min</span><strong data-ps="tokens">–</strong></span>
         <span>请求 / 错误 · <span data-window-label>5min</span><strong data-ps="reqs">–</strong></span>
         <span class="probe-summary">检测 TPS / TTFT · <span data-window-label>5min</span><strong data-ps="probe-tps">–</strong><span class="sub"> / </span><strong data-ps="probe-ttft">–</strong></span>
@@ -4067,7 +4144,7 @@ function modelHTML(m, providerId) {
     <div class="accounts table-wrap" data-accounts-body="${m.scope}" ${accountsCollapsed ? "hidden" : ""}>
       <table class="account-table">
         <thead><tr>
-          <th>${isNode ? "节点" : accountWord}</th><th>状态</th><th>正在处理 · 实时</th>
+          <th>${isNode ? "节点" : accountWord}</th><th>状态</th><th>${isNode ? "上游流 · 实时" : "正在处理 · 实时"}</th>
           <th>窗口吞吐 · <span data-window-label>5min</span></th>
           <th>TPS 检测<br><span class="sub">业务窗口聚合</span></th>
           <th>TTFT<br><span class="sub">业务 · 样本加权</span></th>
@@ -4225,11 +4302,6 @@ function renderControl(control) {
 const raceBusy = new Set();
 const raceErrors = new Map();
 const smokeErrors = new Map();
-function raceEntry(model) {
-  const settings = DATA && DATA.race_settings;
-  const snapshot = settings && settings.snapshot;
-  return snapshot && snapshot.models ? (snapshot.models[model] || null) : null;
-}
 function resultError(result, fallback) {
   if (!result) return fallback;
   if (typeof result.error === "string") return result.error;
@@ -4357,7 +4429,7 @@ function smokeBlockHTML(model, provider) {
       const mode = job.mode === "race" ? `竞速 ${((job.race_settings || {}).lanes || "")} 路`
         : "单路基线";
       controls = `<div class="smoke-bar" title="${job.completed}/${total}"><i style="width:${pct}%"></i></div>
-        <span class="smoke-status">运行中 ${job.completed}/${total} · ${esc(mode)}</span>
+        <span class="smoke-status">客户端请求 ${job.completed}/${total} · ${esc(mode)}</span>
         <button class="smoke-button smoke-cancel" type="button" data-smoke-cancel="${job.run_id}">取消</button>`;
     } else {
       controls = `<button class="smoke-button" type="button" disabled>Smoke 运行中</button>
@@ -4545,12 +4617,14 @@ function renderAggregate(data) {
      ]),
      chartType: "ttftCombo", ttftPoints,
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
-    {label: "正在处理", value: cellHeadline("active", g, providers),
-     sub: providerPath + (((data.router || {}).queued_now || 0) > 0
-       ? ` · router 排队 ${data.router.queued_now}` : "")
+    {label: "上游流", value: cellHeadline("active", g, providers),
+     sub: "wrapper active_streams；Playground 客户端竞速请求与 lane 见各模型卡片"
+       + (providerPath ? ` · ${providerPath}` : "")
+       + (((data.router || {}).queued_now || 0) > 0
+         ? ` · router 排队 ${data.router.queued_now}` : "")
        + wrapperQueueBadge(data.router),
      lines: lines("active"), legend,
-     chartLabel: `${trendLabel()} · 桶末各节点并发之和（非采样累加）`},
+     chartLabel: `${trendLabel()} · 桶末各节点 wrapper 流之和（非请求数）`},
     {label: "缓存命中率", value: cellHeadline("cache", g, providers), sub: "全局按缓存输入量加权",
      lines: lines("cache"), legend, fixedMax: 100, chartType: "line",
      chartLabel: `${trendLabel()} · 桶内缓存输入 / 总输入（按 Tokens 加权）`},
@@ -4564,7 +4638,7 @@ function renderAggregate(data) {
      allowSingle: true, currentFmt: fmtTokens, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内输入/输出 Tokens 之和 · 线：累计（右轴）`},
     {label: `请求 / 错误 · ${windowLabel()}`, value: cellHeadline("requests", g, providers),
-     sub: "每组：已接收请求 / 其中失败；正在处理另列",
+     sub: "每组：已接收请求 / 其中失败；实时上游流另列",
      lines: requestLinesAggregate(), legend: requestLegend,
      allowSingle: true, currentFmt: fmtInt, cumulative: true,
      chartLabel: `${trendLabel()} · 柱：桶内接收请求/失败之和 · 线：累计（右轴）`},
@@ -4593,7 +4667,14 @@ function fillProviderSummary(p) {
     if (el) el.textContent = v;
   };
   set("tps", fmt(m.tps_window));
-  set("active", fmtInt(m.inflight));
+  if (p.id === "playground") {
+    const counts = playgroundProviderCounts(p);
+    set("active-races", counts ? fmtInt(counts.races) : "–");
+    set("active-lanes", counts ? fmtInt(counts.lanes) : "–");
+    set("active-streams", fmtInt(m.inflight));
+  } else {
+    set("active", fmtInt(m.inflight));
+  }
   set("tokens", fmtTokens(tokSum(m)));
   set("reqs", `${fmtInt(m.requests_window)} / ${fmtInt(m.errors_window)}`);
   const probe = p.probe_metrics || {};
@@ -4920,7 +5001,7 @@ function update(data) {
         // seriesOf also accepts the legacy full API's top-level .series.
         const cells = p.id !== "playground"
           ? nimCells(m.metrics || {}, "model", p.label)
-          : pgCells(m.metrics || {}, "model");
+          : pgCells(m.metrics || {}, "model", m.id);
         const probe = m.probe_metrics || {series: {}, ttft_samples: 0};
         const probeSeries = probe.series || {};
         cells.splice(1, 0,

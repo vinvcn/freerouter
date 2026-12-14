@@ -803,6 +803,31 @@ or a mid-run settings change marks `race.available=false` and
 per-run attribution. Core request/TTFT/TPS statistics remain usable in that
 case. NIM and OpenCode Go runs are always single-route baselines.
 
+##### Dashboard realtime counts
+
+Playground model cards keep three realtime values distinct; they are never
+interchangeable:
+
+- **客户端请求（竞速） · 实时** reads
+  `routing.playground_race.models[model].active_races` and counts only the
+  router's race branch, not every client request.
+- **竞速 lane · 实时** reads the same model's `active_lanes`. At N=3 one request
+  can hold multiple lanes while losers, capacity retries or cancellation
+  cleanup are still winding down.
+- **上游流 · 实时** reads the wrapper's `active_streams`/`in_use` counters.
+  Playground racing can make this several times the client-request count.
+
+If the router race metrics are unavailable, or an `active_races`/`active_lanes`
+field is missing, the dashboard shows `–` with an explanation; it never
+substitutes wrapper streams for a missing request or lane count. The
+Playground provider summary shows the same three values. The aggregate table
+and Playground node table label their wrapper figure **上游流**, and NIM /
+OpenCode Go keep the existing single-route **正在处理** label because their
+request and stream counts coincide. Smoke progress is explicitly labelled
+**客户端请求**. Synthetic local browser evidence and its fixture live under
+`reports/acceptance/dashboard-inflight-split/`; screenshots there are local-only
+and ignored.
+
 ##### Retiring the automatic race guard (manual deployment step)
 
 The automatic guard process is retired in this codebase. A deployed host may
