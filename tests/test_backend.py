@@ -309,3 +309,111 @@ async def test_failed_open_releases_the_slot(monkeypatch) -> None:
     with pytest.raises(UpstreamHTTPError):
         await backend.open_stream(request())
     assert backend.queue_snapshot()["in_use"] == 0
+
+
+class BlockingBroker:
+    """Captcha mint that parks until cancelled."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def acquire(self):
+        self.calls += 1
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+class BlockingHeaderContext:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def __aenter__(self):
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+    async def __aexit__(self, *args):
+        return None
+
+
+class BlockingHeaderUpstream:
+    """Upstream whose response headers never arrive."""
+
+    def __init__(self) -> None:
+        self.context = BlockingHeaderContext()
+        self.tokens: list[str] = []
+
+    def open_stream(self, payload, *, token):
+        self.tokens.append(token)
+        return self.context
+
+
+@pytest.mark.asyncio
+async def test_cancelled_captcha_mint_releases_slot_without_upstream_post() -> None:
+    broker = BlockingBroker()
+    upstream = FakeUpstream([None])
+    backend = PlaygroundBackend(Config(), broker=broker, upstream=upstream)
+    task = asyncio.create_task(backend.open_stream(request()))
+    await asyncio.wait_for(broker.started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0
+    assert snapshot["queued"] == 0
+    assert snapshot["releases_total"] == 1
+    assert broker.calls == 1
+    assert broker.cancelled is True
+    assert upstream.tokens == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_header_wait_releases_slot_and_closes_context() -> None:
+    upstream = BlockingHeaderUpstream()
+    backend = PlaygroundBackend(Config(), broker=FakeBroker(), upstream=upstream)
+    task = asyncio.create_task(backend.open_stream(request()))
+    await asyncio.wait_for(upstream.context.started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0
+    assert snapshot["queued"] == 0
+    assert snapshot["releases_total"] == 1
+    assert upstream.context.cancelled is True
+    assert len(upstream.tokens) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_capacity_backoff_stops_further_attempts(monkeypatch) -> None:
+    backend, upstream = make_backend(
+        [UpstreamHTTPError(500, POOL_ERROR), None],
+    )
+    sleep_started = asyncio.Event()
+
+    async def blocking_sleep(delay: float) -> None:
+        sleep_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(asyncio, "sleep", blocking_sleep)
+    task = asyncio.create_task(backend.open_stream(request()))
+    await asyncio.wait_for(sleep_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = backend.queue_snapshot()
+    assert snapshot["in_use"] == 0
+    assert snapshot["queued"] == 0
+    assert snapshot["releases_total"] == 1
+    # The cancelled backoff must not mint another token or retry upstream.
+    assert len(upstream.tokens) == 1
