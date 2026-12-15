@@ -224,6 +224,17 @@ async def test_probe_never_closes_or_focuses_unowned_pages():
     assert cdp.contexts == 0
 
 
+def test_flux_page_urls_use_canonical_playgrounds():
+    for model in (IMAGE_MODELS[0], IMAGE_MODELS[3]):
+        assert model.page_url == (
+            f"https://build.nvidia.com/{model.route}/playground"
+        )
+        assert model.matches_page_url(model.page_url)
+        assert not model.matches_page_url(
+            f"https://build.nvidia.com/{model.route}?snippet_tab=Try"
+        )
+
+
 def test_qwen_route_does_not_match_its_edit_sibling():
     generation, editing = IMAGE_MODELS[1:3]
     assert generation.matches_page_url(generation.page_url)

@@ -25,18 +25,18 @@ class ImageModel:
 
     @property
     def page_url(self) -> str:
-        return f"https://build.nvidia.com/{self.route}?snippet_tab=Try"
+        return f"https://build.nvidia.com/{self.route}/playground"
 
     @property
     def page_url_substr(self) -> str:
-        return f"build.nvidia.com/{self.route}"
+        return f"build.nvidia.com/{self.route}/playground"
 
     def matches_page_url(self, url: str) -> bool:
-        """Match the model route exactly, not a sibling route's prefix."""
+        """Match only the canonical composer, not the model-card route."""
         parsed = urlsplit(url)
         return (
             parsed.hostname == "build.nvidia.com"
-            and parsed.path.rstrip("/") == f"/{self.route}"
+            and parsed.path.rstrip("/") == f"/{self.route}/playground"
         )
 
     @property
