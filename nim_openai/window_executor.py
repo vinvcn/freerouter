@@ -19,7 +19,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def endpoint(path):
+def endpoint(path, *, confirm=False):
     """Resolve the *active route* to a live process, without trusting a PID file."""
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(0.25)
@@ -28,6 +28,15 @@ def endpoint(path):
             "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         )
         require(uid == os.getuid(), "foreign release process")
+        if confirm:
+            # Check the serving process as well as the listener. The local
+            # adapter replies with its decimal PID followed by EOF.
+            conn.sendall(b"?")
+            expected = str(pid).encode("ascii")
+            with conn.makefile("rb") as stream:
+                require(
+                    stream.read(len(expected) + 1) == expected, "serving PID mismatch"
+                )
         return pid
 
 
@@ -96,14 +105,17 @@ def execute(plan, deadline):
                     if select.select([sys.stdin], [], [], min(0.025, remaining))[0]:
                         raise ValueError("guardian disconnected while draining")
 
-        def check():
-            require(time.monotonic() < deadline, "executor deadline")
+        def check_locks():
             require(not live.poll(0), "release process exited")
             for name, lock in held.items():
                 require(
                     os.path.samestat(os.fstat(lock.fileno()), (root / name).stat()),
                     "barrier replaced",
                 )
+
+        def check():
+            require(time.monotonic() < deadline, "executor deadline")
+            check_locks()
             for path, (target, pid) in active.items():
                 require(os.readlink(path) == target, f"concurrent change at {path}")
                 require(endpoint(path) == pid, "active process mismatch")
@@ -126,22 +138,45 @@ def execute(plan, deadline):
             drain_lock(stage + ".active")
         command(b"V")
         changes = prepare(plan, live, stack)
+
+        def verify_routes(*, original):
+            # Include untouched routes: a failed switch may coincide with
+            # another writer or a lost service elsewhere in the inventory.
+            check_locks()
+            for path, (old, new, before, after) in changes.items():
+                target, pid = (old, before) if original else (new, after)
+                require(os.readlink(path) == target, f"concurrent change at {path}")
+                require(endpoint(path, confirm=True) == pid, "route process mismatch")
+            check_locks()
+
         rollback = ExitStack()
         marked = False
+        pending = None
         try:
             for path, (old, new, before, after) in changes.items():
                 command(b"S")
-                if not active:
+                if not marked:
                     marker.touch(exist_ok=False)
                     marked = True
-                replace(path, old, new)
+                # A signal or cleanup failure can escape after rename but
+                # before replace returns. Register compensation first.
+                pending = path
                 rollback.callback(restore, path, new, old, before)
+                replace(path, old, new)
                 active[path] = (new, after)
+                pending = None
             command(b"C")
-            rollback.pop_all()
-        finally:
-            # Leave the fence in place if any reverse step fails.
+            verify_routes(original=False)
+            require(time.monotonic() < deadline, "executor deadline")
+        except BaseException:
+            # ExitStack attempts all reversals even if one fails. An uncertain
+            # rename or a failed reversal always requires manual recovery.
             rollback.close()
+            if marked and pending is None:
+                verify_routes(original=True)
+                marker.unlink()
+            raise
+        else:
             if marked:
                 marker.unlink()
 

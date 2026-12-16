@@ -51,7 +51,10 @@ def service(root, name, pipe):
         def handle(self):
             # Actual local process selected by the service link.
             if self.request.recv(1):
-                self.request.sendall(str(os.getpid()).encode())
+                pid = os.getpid()
+                if (root / "fault").read_text() == f"bad-reply:{name}":
+                    pid += 1
+                self.request.sendall(str(pid).encode())
 
     release = root / role / ("new" if "-" in name else "old")
     release.mkdir(parents=True)
@@ -128,6 +131,7 @@ def fleet():
                 "worker",
                 "wrapper-new",
                 "worker-new",
+                "router-new",
             ):
                 parent, child = ctx.Pipe()
                 proc = ctx.Process(target=service, args=(root, role, child))
@@ -586,5 +590,137 @@ worker.execute(json.load(os.fdopen(int(sys.argv[1]))), float(sys.argv[2]))
         with admission("wrapper") as accepted:
             assert not accepted
         marker.unlink()
+    with admission("wrapper") as accepted:
+        assert accepted
+
+
+@pytest.fixture
+def three_routes(plan):
+    path = Path(plan["directory"]) / "router" / "current"
+    path.unlink(missing_ok=True)
+    path.symlink_to("old")
+    plan["links"].append(
+        dict(path=str(path), old="old", new="new", old_id="router", new_id="router-new")
+    )
+    return plan
+
+
+def assert_fenced(root):
+    assert (root / "recovery-required").exists()
+    for role in ("router", "frontend", "wrapper", "worker", "lifecycle"):
+        with admission(role) as accepted:
+            assert not accepted
+
+
+@pytest.mark.parametrize("position", [1, 2, 3])
+@pytest.mark.parametrize("fault", ["interrupt", "cleanup", "exit", "rollback"])
+async def test_rename_fault_stays_fenced(three_routes, monkeypatch, position, fault):
+    plan = three_routes
+    root = Path(plan["directory"])
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
+    spawn = asyncio.create_subprocess_exec
+    trace = root / "trace"
+    trace.write_text("")
+    stub = """
+import json, os, signal, sys
+from pathlib import Path
+from nim_openai.drain import admission
+from nim_openai.window_executor import execute
+plan = json.load(os.fdopen(int(sys.argv[1])))
+root = Path(plan["directory"])
+fault, position = sys.argv[3], int(sys.argv[4])
+rename, unlink = Path.replace, Path.unlink
+counts = {"new": 0, "old": 0}
+def replace(self, target):
+    direction = os.readlink(self)
+    counts[direction] += 1
+    if fault == "rollback" and direction == "old" and counts[direction] == position:
+        raise OSError("undo failed")
+    result = rename(self, target)
+    assert (root / "recovery-required").exists()
+    for role in ("router", "wrapper", "worker", "frontend", "lifecycle"):
+        with admission(role) as accepted:
+            assert not accepted
+    with (root / "trace").open("a") as log:
+        print(direction, file=log)
+    if direction == "new" and counts[direction] == position:
+        if fault == "interrupt":
+            signal.raise_signal(signal.SIGINT)
+        if fault == "exit":
+            os._exit(43)
+    return result
+def clean(self, *args, **kwargs):
+    if (fault == "cleanup" and self.name.startswith(".")
+            and counts["new"] == position and not counts["old"]):
+        raise OSError("cleanup after rename")
+    return unlink(self, *args, **kwargs)
+Path.replace, Path.unlink = replace, clean
+execute(plan, float(sys.argv[2]))
+"""
+
+    async def inject(python, flag, module, *args, **kwargs):
+        return await spawn(python, "-c", stub, *args, fault, str(position), **kwargs)
+
+    async def abort():
+        return b"abort\n"
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", inject)
+    with pytest.raises(ValueError, match="rollback incomplete"):
+        await transaction(plan, "synthetic", abort)
+    assert_fenced(root)
+    if fault == "exit":
+        assert targets(plan) == ["new"] * position + ["old"] * (3 - position)
+        assert trace.read_text().splitlines() == ["new"] * position
+    elif fault == "rollback":
+        expected = ["old"] * 3
+        expected[-position] = "new"
+        assert targets(plan) == expected
+        assert trace.read_text().splitlines() == ["new"] * 3 + ["old"] * 2
+    else:
+        assert targets(plan) == ["old"] * 3
+        assert trace.read_text().splitlines() == ["new"] * position + ["old"] * position
+        assert_processes(plan, "old")
+
+
+@pytest.mark.parametrize("fault", ["wrong_pid", "changed_link"])
+async def test_rollback_checks_untouched_route(three_routes, monkeypatch, fault):
+    import nim_openai.window as window
+
+    plan = three_routes
+    root = Path(plan["directory"])
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
+    sample = window.sample
+
+    async def fail_after_first(*args):
+        if targets(plan) == ["new", "old", "old"]:
+            if fault == "wrong_pid":
+                (root / "fault").write_text("bad-reply:router")
+            else:
+                link = Path(plan["links"][-1]["path"])
+                link.unlink()
+                link.symlink_to("other")
+            raise ValueError("sample failed")
+        return await sample(*args)
+
+    monkeypatch.setattr(window, "sample", fail_after_first)
+    with pytest.raises(ValueError, match="rollback incomplete"):
+        await transaction(plan, "synthetic", commit)
+    assert_fenced(root)
+    assert targets(plan) == ["old", "old", "old" if fault == "wrong_pid" else "other"]
+
+
+async def test_all_routes_verified_before_commit(three_routes, monkeypatch):
+    plan = three_routes
+    root = Path(plan["directory"])
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
+
+    async def confirm():
+        assert_fenced(root)
+        assert_processes(plan, "new")
+        return await commit()
+
+    await transaction(plan, "synthetic", confirm)
+    assert not (root / "recovery-required").exists()
+    assert_processes(plan, "new")
     with admission("wrapper") as accepted:
         assert accepted
