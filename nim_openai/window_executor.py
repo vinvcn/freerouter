@@ -55,8 +55,29 @@ def restore(path, new, old, pid):
     require(endpoint(path) == pid, "rollback process mismatch")
 
 
-def prepare(plan, live, stack):
+def validate_handoffs(plan):
+    """Only replace roles without process-local Router maintenance authority."""
     nodes = {n["id"]: n for n in plan["nodes"]}
+    for change in plan["links"]:
+        before = nodes.get(change.get("old_id"))
+        after = nodes.get(change.get("new_id"))
+        require(
+            before is not None and after is not None, "missing process routing evidence"
+        )
+        require(
+            "router" not in (before["role"], after["role"]),
+            "Router handoff requires coordinated maintenance writes",
+        )
+        require(
+            before["role"] == after["role"]
+            and before["role"] in {"wrapper", "frontend", "worker"},
+            "unsupported handoff or role mismatch",
+        )
+    return nodes
+
+
+def prepare(plan, live, stack):
+    nodes = validate_handoffs(plan)
     changes = {}
     used = set()
     for change in plan["links"]:
@@ -64,12 +85,7 @@ def prepare(plan, live, stack):
         old, new = change["old"], change["new"]
         require(path.is_absolute() and path not in changes, "invalid release path")
         require(os.readlink(path) == old, f"concurrent change at {path}")
-        require(
-            "old_id" in change and "new_id" in change,
-            "missing process routing evidence",
-        )
         before, after = nodes[change["old_id"]], nodes[change["new_id"]]
-        require(before["role"] == after["role"], "role mismatch")
         for target, node in ((old, before), (new, after)):
             pid = node["pid"]
             require(pid not in used, "duplicate release process")

@@ -6,7 +6,7 @@ Run the isolated acceptance suite from this worktree.
 python3 -m pytest -q tests/test_window.py tests/test_server.py tests/test_image_provider.py tests/test_lifecycle.py -k 'test_window or window_blocks'
 ```
 
-The drill creates seven short-lived loopback servers, private Unix sockets, fake counters, a synthetic Images key and temporary symlinks. It exercises the real ASGI entry points separately. It needs Linux with pidfds, local flock semantics and Python 3.11+. It does not use a browser, systemd, production paths or a firewall.
+The drill creates eight short-lived loopback servers, private Unix sockets, fake counters, a synthetic Images key and temporary symlinks. It exercises the real ASGI entry points separately. It needs Linux with pidfds, local flock semantics and Python 3.11+. It does not use a browser, systemd, production paths or a firewall.
 
 ## First migration is blocked on legacy processes
 
@@ -29,6 +29,12 @@ While `recovery-required` exists, leave admission closed and do not retry the sw
 1. Acquire the exclusive `window` lock in the original private directory and keep it throughout the repair. If unavailable, or if the writer or lock identity is uncertain, stop.
 2. Compare each live link with the independently recorded old and staged targets. Restore only known staged targets in reverse order using the same conditional replacement and process checks as `window_executor.restore`. Preserve conflicting edits. Keep the fence if any target, process or connection is uncertain.
 3. Verify the full inventory, fresh authorized idle metrics, old peer PIDs and application replies through every restored route. Reconcile existing connections separately. Only after manual approval and successful checks remove the marker while holding the lock, then release it. Never delete lock files. The synthetic drill demonstrates this sequence for a partial rename. There is no automatic recovery from executor loss during mutation.
+
+## Router stays on the original generation
+
+Router admission, probes and recovery participate in drain. **Router route replacement is unsupported.** Both the guardian and the executor reject the entire plan if either end of any link is a Router, even when both maintenance switches agree. No route moves in a rejected plan. Only same-role wrapper, Images frontend and Images worker pairs may be switched.
+
+Each Router exclusively owns its maintenance journal. Separate generations cannot coordinate a write arriving after the last metrics read. Keeping the active Router in place lets its original maintenance control serialize writes with business admission. A change made during another component’s window survives commit and rollback. No maintenance state is copied or restored from a snapshot. An unknown or degraded Router maintenance sample blocks the window. Router generation changes would require a shared authority for control writes through reopening.
 
 ## Supported process handoff
 

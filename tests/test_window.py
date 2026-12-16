@@ -21,6 +21,8 @@ from nim_openai.drain import Barrier, acquire, admission, evidence, phase, track
 from nim_openai.window_executor import endpoint
 from nim_openai.window import activity, inventory, transaction
 from nim_openai.router import RouterBackend
+from nim_openai.maintenance import MaintenanceState
+from nim_openai.metrics import Metrics
 
 
 def metrics():
@@ -47,10 +49,20 @@ def service(root, name, pipe):
     role = name.split("-")[0]
     os.environ.update(NIM_DRAIN_DIR=str(root), NIM_DRAIN_ID=name)
 
+    state = MaintenanceState(str(root / f"{name}.json")) if role == "router" else None
+
     class Route(socketserver.BaseRequestHandler):
         def handle(self):
             # Actual local process selected by the service link.
-            if self.request.recv(1):
+            message = self.request.recv(1)
+            if state is not None and message in (b"0", b"1"):
+                state.set_enabled(message == b"1")
+                self.request.sendall(b"ok")
+            elif state is not None and message == b"B":
+                with admission(role) as accepted:
+                    allowed = accepted and state.admit(Metrics(), stream=False)
+                    self.request.sendall(b"yes" if allowed else b"no")
+            elif message:
                 pid = os.getpid()
                 if (root / "fault").read_text() == f"bad-reply:{name}":
                     pid += 1
@@ -79,6 +91,10 @@ def service(root, name, pipe):
                 self.send_error(401)
                 return
             data = metrics() | evidence(role)
+            if state is not None:
+                data["maintenance"] = state.snapshot()
+                if (root / "fault").read_text() == "unknown-maintenance":
+                    data["maintenance"]["enabled"] = None
             if role in ("router", "frontend"):
                 ports = json.loads((root / "ports").read_text())
                 data["drain"]["wrappers"] = {
@@ -112,6 +128,8 @@ def service(root, name, pipe):
     route.shutdown()
     route.server_close()
     thread.join()
+    if state is not None:
+        state.close()
 
 
 @pytest.fixture(scope="module")
@@ -132,6 +150,7 @@ def fleet():
                 "wrapper-new",
                 "worker-new",
                 "router-new",
+                "frontend-new",
             ):
                 parent, child = ctx.Pipe()
                 proc = ctx.Process(target=service, args=(root, role, child))
@@ -594,15 +613,24 @@ worker.execute(json.load(os.fdopen(int(sys.argv[1]))), float(sys.argv[2]))
         assert accepted
 
 
-@pytest.fixture
-def three_routes(plan):
-    path = Path(plan["directory"]) / "router" / "current"
+def add_route(plan, role):
+    path = Path(plan["directory"]) / role / "current"
     path.unlink(missing_ok=True)
     path.symlink_to("old")
     plan["links"].append(
-        dict(path=str(path), old="old", new="new", old_id="router", new_id="router-new")
+        dict(path=str(path), old="old", new="new", old_id=role, new_id=role + "-new")
     )
     return plan
+
+
+@pytest.fixture
+def three_routes(plan):
+    return add_route(plan, "router")
+
+
+@pytest.fixture
+def supported_routes(plan):
+    return add_route(plan, "frontend")
 
 
 def assert_fenced(root):
@@ -614,8 +642,10 @@ def assert_fenced(root):
 
 @pytest.mark.parametrize("position", [1, 2, 3])
 @pytest.mark.parametrize("fault", ["interrupt", "cleanup", "exit", "rollback"])
-async def test_rename_fault_stays_fenced(three_routes, monkeypatch, position, fault):
-    plan = three_routes
+async def test_rename_fault_stays_fenced(
+    supported_routes, monkeypatch, position, fault
+):
+    plan = supported_routes
     root = Path(plan["directory"])
     monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
     spawn = asyncio.create_subprocess_exec
@@ -683,10 +713,10 @@ execute(plan, float(sys.argv[2]))
 
 
 @pytest.mark.parametrize("fault", ["wrong_pid", "changed_link"])
-async def test_rollback_checks_untouched_route(three_routes, monkeypatch, fault):
+async def test_rollback_checks_untouched_route(supported_routes, monkeypatch, fault):
     import nim_openai.window as window
 
-    plan = three_routes
+    plan = supported_routes
     root = Path(plan["directory"])
     monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
     sample = window.sample
@@ -694,7 +724,7 @@ async def test_rollback_checks_untouched_route(three_routes, monkeypatch, fault)
     async def fail_after_first(*args):
         if targets(plan) == ["new", "old", "old"]:
             if fault == "wrong_pid":
-                (root / "fault").write_text("bad-reply:router")
+                (root / "fault").write_text("bad-reply:frontend")
             else:
                 link = Path(plan["links"][-1]["path"])
                 link.unlink()
@@ -709,8 +739,8 @@ async def test_rollback_checks_untouched_route(three_routes, monkeypatch, fault)
     assert targets(plan) == ["old", "old", "old" if fault == "wrong_pid" else "other"]
 
 
-async def test_all_routes_verified_before_commit(three_routes, monkeypatch):
-    plan = three_routes
+async def test_all_routes_verified_before_commit(supported_routes, monkeypatch):
+    plan = supported_routes
     root = Path(plan["directory"])
     monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
 
@@ -724,3 +754,97 @@ async def test_all_routes_verified_before_commit(three_routes, monkeypatch):
     assert_processes(plan, "new")
     with admission("wrapper") as accepted:
         assert accepted
+
+
+def router_message(route, message=b"B"):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(route / "service.sock"))
+        client.sendall(message)
+        return client.recv(32)
+
+
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("new", [False, True])
+async def test_router_generation_change_refused(three_routes, old, new):
+    from nim_openai.window_executor import prepare
+    from contextlib import ExitStack
+    import select
+
+    plan = three_routes
+    route = Path(plan["links"][-1]["path"])
+    other = route.parent / "new"
+    assert router_message(route, b"1" if old else b"0") == b"ok"
+    assert router_message(other, b"1" if new else b"0") == b"ok"
+    expected = (b"no" if old else b"yes", b"no" if new else b"yes")
+    assert (router_message(route), router_message(other)) == expected
+    with pytest.raises(ValueError, match="Router handoff"):
+        await transaction(plan, "synthetic", commit)
+    with ExitStack() as stack, pytest.raises(ValueError, match="Router handoff"):
+        prepare(plan, select.poll(), stack)
+    assert targets(plan) == ["old"] * 3
+    assert_processes(plan, "old")
+    assert (router_message(route), router_message(other)) == expected
+    assert not (Path(plan["directory"]) / "recovery-required").exists()
+
+
+@pytest.mark.parametrize("success", [False, True])
+@pytest.mark.parametrize("initial", [False, True])
+async def test_active_router_control_during_leaf_switch(
+    three_routes, monkeypatch, success, initial
+):
+    from contextlib import asynccontextmanager
+    import nim_openai.window as window
+
+    plan = three_routes
+    route = Path(plan["links"].pop()["path"])
+    assert router_message(route, b"1" if initial else b"0") == b"ok"
+    assert router_message(route) == (b"no" if initial else b"yes")
+    old_pid = endpoint(route)
+    original = window.executor
+    writes = []
+
+    async def write():
+        assert router_message(route) == b"no"
+        assert (
+            await asyncio.to_thread(router_message, route, b"0" if initial else b"1")
+            == b"ok"
+        )
+        writes.append(True)
+        assert router_message(route) == b"no"
+
+    @asynccontextmanager
+    async def intercept(*args):
+        async with original(*args) as exchange:
+
+            async def send(action):
+                if action == b"C":
+                    # The last guardian metrics read has already completed.
+                    await write()
+                await exchange(action)
+
+            yield send
+
+    monkeypatch.setattr(window, "executor", intercept)
+
+    async def abort():
+        await write()
+        return b"abort\n"
+
+    if success:
+        await transaction(plan, "synthetic", commit)
+    else:
+        with pytest.raises(ValueError, match="disconnected"):
+            await transaction(plan, "synthetic", abort)
+    assert writes == [True]
+    assert_processes(plan, "new" if success else "old")
+    assert endpoint(route) == old_pid
+    assert router_message(route) == (b"yes" if initial else b"no")
+
+
+async def test_unknown_router_maintenance_blocks_leaf_switch(plan):
+    (Path(plan["directory"]) / "fault").write_text("unknown-maintenance")
+    with pytest.raises(ValueError, match="unknown maintenance state"):
+        await transaction(plan, "synthetic", commit)
+    assert targets(plan) == ["old", "old"]
+    assert_processes(plan, "old")

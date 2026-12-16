@@ -13,6 +13,7 @@ import tempfile
 import httpx
 
 from .drain import acquire, phase
+from .window_executor import validate_handoffs
 
 
 def require(condition, message):
@@ -83,6 +84,7 @@ def inventory(plan):
         and len(plan["expected"]) == len(nodes),
         "incomplete inventory",
     )
+    validate_handoffs(plan)
     return nodes
 
 
