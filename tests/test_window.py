@@ -6,6 +6,11 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import socket
+import socketserver
+import time
+import threading
+import tempfile
 import subprocess
 import sys
 
@@ -13,6 +18,7 @@ import httpx
 import pytest
 
 from nim_openai.drain import Barrier, acquire, admission, evidence, phase, tracked_task
+from nim_openai.window_executor import endpoint
 from nim_openai.window import activity, inventory, transaction
 from nim_openai.router import RouterBackend
 
@@ -37,8 +43,21 @@ def metrics():
     )
 
 
-def service(root, role, pipe):
-    os.environ.update(NIM_DRAIN_DIR=str(root), NIM_DRAIN_ID=role)
+def service(root, name, pipe):
+    role = name.split("-")[0]
+    os.environ.update(NIM_DRAIN_DIR=str(root), NIM_DRAIN_ID=name)
+
+    class Route(socketserver.BaseRequestHandler):
+        def handle(self):
+            # Actual local process selected by the service link.
+            if self.request.recv(1):
+                self.request.sendall(str(os.getpid()).encode())
+
+    release = root / role / ("new" if "-" in name else "old")
+    release.mkdir(parents=True)
+    route = socketserver.UnixStreamServer(str(release / "service.sock"), Route)
+    thread = threading.Thread(target=route.serve_forever, args=(0.05,))
+    thread.start()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -59,8 +78,13 @@ def service(root, role, pipe):
             data = metrics() | evidence(role)
             if role in ("router", "frontend"):
                 ports = json.loads((root / "ports").read_text())
-                data["drain"]["wrappers"] = {"wrapper": ports["wrapper"]}
-                data["drain"]["worker_ports"] = [ports["worker"]]
+                data["drain"]["wrappers"] = {
+                    k: v for k, v in ports.items() if k.startswith("wrapper")
+                }
+                data["routing"]["inflight"]["wrapper-new"] = 0
+                data["drain"]["worker_ports"] = sorted(
+                    v for k, v in ports.items() if k.startswith("worker")
+                )
             if role == "wrapper":
                 fault = (root / "fault").read_text()
                 if fault == "legacy":
@@ -82,24 +106,42 @@ def service(root, role, pipe):
         pipe.send(server.server_port)
         while not pipe.poll():
             server.handle_request()
+    route.shutdown()
+    route.server_close()
+    thread.join()
 
 
 @pytest.fixture(scope="module")
-def fleet(tmp_path_factory):
-    root = tmp_path_factory.mktemp("fleet")
+def fleet():
+    temp = tempfile.TemporaryDirectory(dir="/tmp")
+    root = Path(temp.name)
     (root / "fault").write_text("")
     ctx = multiprocessing.get_context("spawn")
     processes = []
     nodes = []
     with acquire(root, f"lifecycle-{os.getpid()}", True):
         try:
-            for role in ("router", "frontend", "wrapper", "worker"):
+            for role in (
+                "router",
+                "frontend",
+                "wrapper",
+                "worker",
+                "wrapper-new",
+                "worker-new",
+            ):
                 parent, child = ctx.Pipe()
                 proc = ctx.Process(target=service, args=(root, role, child))
                 proc.start()
                 processes.append((proc, parent))
                 assert parent.poll(10)
-                nodes.append(dict(id=role, role=role, port=parent.recv(), pid=proc.pid))
+                nodes.append(
+                    dict(
+                        id=role,
+                        role=role.split("-")[0],
+                        port=parent.recv(),
+                        pid=proc.pid,
+                    )
+                )
             (root / "ports").write_text(json.dumps({n["id"]: n["port"] for n in nodes}))
             yield root, nodes
         finally:
@@ -107,19 +149,25 @@ def fleet(tmp_path_factory):
                 pipe.send("done")
                 proc.join(5)
                 assert proc.exitcode == 0
+            temp.cleanup()
 
 
 @pytest.fixture
 def plan(fleet, tmp_path):
     root, nodes = fleet
     (root / "fault").write_text("")
-    for d in ("old", "new", "other"):
-        (tmp_path / d).mkdir()
+    # Reset only the private drill fleet between independent cases.
+    (root / "recovery-required").unlink(missing_ok=True)
     links = []
-    for name in ("a", "b"):
-        path = tmp_path / name
+    for name in ("wrapper", "worker"):
+        path = root / name / "current"
+        path.unlink(missing_ok=True)
         path.symlink_to("old")
-        links.append(dict(path=str(path), old="old", new="new"))
+        links.append(
+            dict(
+                path=str(path), old="old", new="new", old_id=name, new_id=name + "-new"
+            )
+        )
     return dict(
         directory=str(root),
         nodes=nodes,
@@ -141,6 +189,7 @@ def targets(plan):
 async def test_post_zero_arrival(plan):
     async def after_zero():
         assert targets(plan) == ["new", "new"]
+        assert_processes(plan, "new")
         async with httpx.AsyncClient(trust_env=False) as client:
             results = await asyncio.gather(
                 *(
@@ -183,6 +232,7 @@ async def test_partial_failure_and_concurrent_edit(plan):
     with pytest.raises(ValueError, match="concurrent"):
         await transaction(plan, "synthetic", edit)
     assert targets(plan) == ["old", "other"]
+    assert (Path(plan["directory"]) / "recovery-required").exists()
 
 
 @pytest.mark.parametrize("disconnect", [True, False])
@@ -310,3 +360,119 @@ def test_replacing_closed_gate_does_not_reopen_admission(tmp_path, monkeypatch):
         (tmp_path / "leaf").unlink()
         with admission("worker") as accepted:
             assert not accepted
+
+
+def assert_processes(plan, generation):
+    pids = {node["id"]: node["pid"] for node in plan["nodes"]}
+    for change in plan["links"]:
+        path = Path(change["path"])
+        expected = pids[change[generation + "_id"]]
+        assert endpoint(path) == expected
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(1)
+            conn.connect(str(path / "service.sock"))
+            conn.sendall(b"?")
+            assert int(conn.recv(32)) == expected
+
+
+async def test_missing_process_route_refused(plan):
+    del plan["links"][1]["new_id"]
+    with pytest.raises(ValueError, match="missing process routing"):
+        await transaction(plan, "synthetic", commit)
+    assert_processes(plan, "old")
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_abrupt_guardian_exit_after_switch(plan, tmp_path, count):
+    config = tmp_path / "plan.json"
+    config.write_text(json.dumps(plan))
+    stub = """
+import asyncio, json, os, sys
+from pathlib import Path
+import nim_openai.window as window
+from nim_openai.window_executor import endpoint
+plan = json.load(open(sys.argv[1]))
+original = window.sample
+async def crash_after_switch(*args):
+    switched = [c for c in plan["links"] if os.readlink(c["path"]) == "new"]
+    if len(switched) == int(sys.argv[2]):
+        for c in switched:
+            pid = next(n["pid"] for n in plan["nodes"] if n["id"] == c["new_id"])
+            assert endpoint(Path(c["path"])) == pid
+        os._exit(43)
+    return await original(*args)
+window.sample = crash_after_switch
+asyncio.run(window.transaction(plan, "synthetic", None))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", stub, str(config), str(count)],
+        capture_output=True,
+        timeout=8,
+    )
+    assert result.returncode == 43, result.stderr
+    assert targets(plan) == ["old", "old"]
+    assert_processes(plan, "old")
+    assert not (Path(plan["directory"]) / "recovery-required").exists()
+    with acquire(plan["directory"], "window", True):
+        pass
+
+
+def test_stalled_guardian_cannot_extend_window(plan, tmp_path):
+    plan["seconds"] = 2
+    config = tmp_path / "plan.json"
+    config.write_text(json.dumps(plan))
+    stub = """
+import asyncio, json, sys, time
+from nim_openai.window import transaction
+async def stall():
+    time.sleep(4)
+    return b"commit\\n"
+asyncio.run(transaction(json.load(open(sys.argv[1])), "synthetic", stall))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", stub, str(config)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as guardian:
+        assert guardian.stdout.readline() == b"isolated\n"
+        assert_processes(plan, "new")
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                with acquire(plan["directory"], "window", True):
+                    assert guardian.poll() is None
+                    assert_processes(plan, "old")
+                    assert targets(plan) == ["old", "old"]
+                    break
+            except BlockingIOError:
+                assert time.monotonic() < deadline
+                time.sleep(0.025)
+        assert guardian.wait(timeout=5) != 0
+
+
+async def test_wrong_release_process_never_switches(plan):
+    first = plan["links"][0]
+    first["old_id"], first["new_id"] = first["new_id"], first["old_id"]
+    with pytest.raises(ValueError, match="release process mismatch"):
+        await transaction(plan, "synthetic", commit)
+    assert targets(plan) == ["old", "old"]
+
+
+async def test_metric_failure_after_partial_switch(plan, monkeypatch):
+    import nim_openai.window as window
+
+    original = window.sample
+    observed = []
+
+    async def verify_partial(*args):
+        if targets(plan) == ["new", "old"]:
+            observed.append(endpoint(Path(plan["links"][0]["path"])))
+            raise ValueError("lost metric source")
+        return await original(*args)
+
+    monkeypatch.setattr(window, "sample", verify_partial)
+    with pytest.raises(ValueError, match="lost metric source"):
+        await transaction(plan, "synthetic", commit)
+    assert observed == [n["pid"] for n in plan["nodes"] if n["id"] == "wrapper-new"]
+    assert targets(plan) == ["old", "old"]
+    assert_processes(plan, "old")

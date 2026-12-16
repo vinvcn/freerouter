@@ -1,14 +1,14 @@
 """Local maintenance guardian. Run as a separate session with a private stdin pipe."""
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import json
 import os
 from pathlib import Path
 import select
 import sys
 import time
-import uuid
+import tempfile
 
 import httpx
 
@@ -149,15 +149,49 @@ def lifecycle(root, pid):
         pass
 
 
-def replace(path, old, new):
-    # All cooperating writers hold the window lock. Check for external edits too.
-    tmp = path.with_name("." + uuid.uuid4().hex)
-    tmp.symlink_to(new)
+@asynccontextmanager
+async def executor(plan, deadline, leases):
+    # Separate session, private pipe and shared open file descriptions. The
+    # executor can finish compensations even after abrupt guardian exit.
+    with tempfile.TemporaryFile() as config:
+        config.write(json.dumps(plan).encode())
+        config.seek(0)
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "nim_openai.window_executor",
+            str(config.fileno()),
+            str(deadline),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            pass_fds=(config.fileno(), *(handle.fileno() for handle in leases)),
+            start_new_session=True,
+            env={k: v for k, v in os.environ.items() if k != "NIM_WINDOW_IMAGE_KEY"},
+        )
+
+    # Transfer ownership before the first route mutation. A wedged guardian
+    # must not keep a second reference beyond the executor's deadline.
+    for handle in leases:
+        handle.close()
+
+    async def exchange(action=b""):
+        if action:
+            child.stdin.write(action)
+            await child.stdin.drain()
+        result = await child.stdout.readline()
+        expected = b"committed\n" if action == b"C" else b"ready\n"
+        require(result == expected, result.decode().strip() or "executor unavailable")
+
     try:
-        require(os.readlink(path) == old, f"concurrent change at {path}")
-        tmp.replace(path)
+        await exchange()
+        yield exchange
     finally:
-        tmp.unlink(missing_ok=True)
+        child.stdin.close()
+        await child.wait()
+        if (Path(plan["directory"]) / "recovery-required").exists():
+            raise ValueError(
+                "rollback incomplete or concurrent change, admission remains closed"
+            )
 
 
 async def lock(stack, root, name):
@@ -181,12 +215,15 @@ async def transaction(plan, key, command):
     )
     deadline = plan["seconds"]
     require(type(deadline) is int and 0 < deadline <= 900, "invalid deadline")
+    expires = time.monotonic() + deadline
     async with (
         asyncio.timeout(deadline),
         httpx.AsyncClient(trust_env=False, timeout=2) as client,
     ):
         with ExitStack() as stack:
-            stack.enter_context(acquire(root, "window", True))
+            window = stack.enter_context(acquire(root, "window", True))
+            require(not (root / "recovery-required").exists(), "unresolved recovery")
+            leases = [window]
             # pidfds pin process generations even if Linux later reuses a PID.
             live = select.poll()
             for pid in [plan["lifecycle_pid"], *(n["pid"] for n in nodes)]:
@@ -205,9 +242,7 @@ async def transaction(plan, key, command):
                 started = time.monotonic()
                 for stage, gate in gates.items():
                     require(
-                        os.path.samestat(
-                            os.fstat(gate.fileno()), (root / stage).stat()
-                        ),
+                        os.path.samestat(gate, (root / stage).stat()),
                         "gate replaced",
                     )
                     busy, counts = await sample(client, root, nodes, stage, key)
@@ -220,31 +255,23 @@ async def transaction(plan, key, command):
 
             for stage in ("lifecycle", "producer", "leaf"):
                 gate = await lock(stack, root, stage)
-                await lock(stack, root, stage + ".active")
+                active = await lock(stack, root, stage + ".active")
+                leases.extend((gate, active))
                 if stage == "lifecycle":
                     lifecycle(root, plan["lifecycle_pid"])
                     continue
-                gates[stage] = gate
+                gates[stage] = os.fstat(gate.fileno())
                 while True:
                     busy, totals[stage] = await sample(client, root, nodes, stage, key)
                     if not busy:
                         break
                     await asyncio.sleep(0.1)
             await verify()
-            with ExitStack() as rollback:
+            async with executor(plan, expires, leases) as exchange:
+                await verify()
                 for change in plan["links"]:
-                    path = Path(change["path"])
-                    old, new = change["old"], change["new"]
-                    require(
-                        path.is_absolute()
-                        and (path.parent / old).is_dir()
-                        and (path.parent / new).is_dir(),
-                        "missing release",
-                    )
-                    require(path not in installed, "duplicate link")
-                    replace(path, old, new)
-                    installed[path] = new
-                    rollback.callback(replace, path, new, old)
+                    await exchange(b"S")
+                    installed[Path(change["path"])] = change["new"]
                     await verify()
                 print("isolated", flush=True)
                 async with asyncio.TaskGroup() as group:
@@ -254,7 +281,7 @@ async def transaction(plan, key, command):
                             await verify()
                 require(decision.result() == b"commit\n", "coordinator disconnected")
                 await verify()
-                rollback.pop_all()
+                await exchange(b"C")
 
 
 async def guardian(plan, key):

@@ -80,6 +80,8 @@ def admission(role):
         # Serialize registration with closing the gate. Never wait on the
         # event loop, and keep the second lease through the final ASGI send.
         with acquire(root, stage):
+            if (Path(root) / "recovery-required").exists():
+                raise OSError("unresolved release recovery")
             lease = acquire(root, stage + ".active")
     except OSError:
         yield False

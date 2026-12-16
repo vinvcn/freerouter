@@ -1,0 +1,129 @@
+"""Sole release writer. Inherits the guardian's flock descriptions, never its key."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import sys
+import time
+import uuid
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def endpoint(path):
+    """Resolve the *active route* to a live process, without trusting a PID file."""
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(0.25)
+        conn.connect(str(path / "service.sock"))
+        pid, uid, _ = struct.unpack(
+            "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
+        require(uid == os.getuid(), "foreign release process")
+        return pid
+
+
+def replace(path, old, new):
+    tmp = path.with_name("." + uuid.uuid4().hex)
+    tmp.symlink_to(new)
+    try:
+        require(os.readlink(path) == old, f"concurrent change at {path}")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def restore(path, new, old, pid):
+    replace(path, new, old)
+    require(endpoint(path) == pid, "rollback process mismatch")
+
+
+def prepare(plan, live, stack):
+    nodes = {n["id"]: n for n in plan["nodes"]}
+    changes = {}
+    used = set()
+    for change in plan["links"]:
+        path = Path(change["path"])
+        old, new = change["old"], change["new"]
+        require(path.is_absolute() and path not in changes, "invalid release path")
+        require(os.readlink(path) == old, f"concurrent change at {path}")
+        require(
+            "old_id" in change and "new_id" in change,
+            "missing process routing evidence",
+        )
+        before, after = nodes[change["old_id"]], nodes[change["new_id"]]
+        require(before["role"] == after["role"], "role mismatch")
+        for target, node in ((old, before), (new, after)):
+            pid = node["pid"]
+            require(pid not in used, "duplicate release process")
+            used.add(pid)
+            fd = os.pidfd_open(pid)
+            stack.callback(os.close, fd)
+            live.register(fd, select.POLLIN)
+            require(endpoint(path.parent / target) == pid, "release process mismatch")
+        changes[path] = (old, new, before["pid"], after["pid"])
+    return changes
+
+
+def execute(plan, deadline):
+    # Only this process mutates routes. Losing the parent closes the command pipe.
+    live = select.poll()
+    marker = Path(plan["directory"]) / "recovery-required"
+    with ExitStack() as stack:
+        changes = prepare(plan, live, stack)
+        active = {}
+
+        def check():
+            require(time.monotonic() < deadline, "executor deadline")
+            require(not live.poll(0), "release process exited")
+            for path, (target, pid) in active.items():
+                require(os.readlink(path) == target, f"concurrent change at {path}")
+                require(endpoint(path) == pid, "active process mismatch")
+
+        def command(expected):
+            check()
+            print("ready", flush=True)
+            remaining = max(0, deadline - time.monotonic())
+            require(
+                select.select([sys.stdin], [], [], remaining)[0], "executor deadline"
+            )
+            require(os.read(0, 1) == expected, "guardian disconnected")
+            check()
+
+        require(not marker.exists(), "unresolved recovery")
+        rollback = ExitStack()
+        marked = False
+        try:
+            for path, (old, new, before, after) in changes.items():
+                command(b"S")
+                if not active:
+                    marker.touch(exist_ok=False)
+                    marked = True
+                replace(path, old, new)
+                rollback.callback(restore, path, new, old, before)
+                active[path] = (new, after)
+            command(b"C")
+            rollback.pop_all()
+        finally:
+            # Leave the fence in place if any reverse step fails.
+            rollback.close()
+            if marked:
+                marker.unlink()
+
+
+if __name__ == "__main__":
+    # Read the plan from a separate descriptor so stdin carries single-byte decisions.
+    with os.fdopen(int(sys.argv[1])) as stream:
+        plan = json.load(stream)
+    try:
+        execute(plan, float(sys.argv[2]))
+    except Exception as exc:
+        print(f"refused: {exc}", flush=True)
+        sys.exit(1)
+    print("committed", flush=True)

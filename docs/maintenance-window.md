@@ -1,4 +1,4 @@
-# Local maintenance barrier and release pointer drill
+# Local maintenance barrier and process routing drill
 
 Run the isolated acceptance suite from this worktree.
 
@@ -6,7 +6,7 @@ Run the isolated acceptance suite from this worktree.
 python3 -m pytest -q tests/test_window.py tests/test_server.py tests/test_image_provider.py -k 'test_window or window_blocks'
 ```
 
-The drill creates four short-lived loopback servers, fake counters, a synthetic Images key and temporary symlinks. It exercises the real ASGI entry points separately. It needs Linux with pidfds, local flock semantics and Python 3.11+. It does not use a browser, systemd, production paths or a firewall.
+The drill creates six short-lived loopback servers, private Unix sockets, fake counters, a synthetic Images key and temporary symlinks. It exercises the real ASGI entry points separately. It needs Linux with pidfds, local flock semantics and Python 3.11+. It does not use a browser, systemd, production paths or a firewall.
 
 ## First migration is blocked on legacy processes
 
@@ -16,10 +16,17 @@ A legacy Router maintenance flag leaves direct admission and background work ope
 
 All processes must run as one user on one Linux host in the same PID and time namespaces. Configure a stable, absolute, private local directory (mode 0700) as `NIM_DRAIN_DIR` on Lifecycle, Router, every wrapper, Images frontend and every worker. Give each HTTP process a unique `NIM_DRAIN_ID`. Wrapper IDs must match Router discovery names. Leave the directory and its lock files in place across restarts. An inode change fails closed in a running participant. With the variable absent, existing service behavior remains enabled and window verification fails.
 
-1. The guardian holds an exclusive window lock. It closes Lifecycle reconciliation, then the Router and frontend, then wrappers and workers. Each stage closes the registration lock before waiting on the active lock. Lower stages stay available to finish work accepted upstream. Direct requests can still start until the leaf gate closes. No release link moves during this phase.
+1. The guardian holds an exclusive window lock. It closes Lifecycle reconciliation, then the Router and frontend, then wrappers and workers. Each stage closes the registration lock before waiting on the active lock. Lower stages stay available to finish work accepted upstream. Direct requests can still start until the leaf gate closes. No process route moves during this phase.
 2. Requests hold shared leases from before body parsing until ASGI returns. Detached image operations, race cleanup and probe tasks retain their own copies. The guardian waits for natural completion. Existing Router maintenance controls remain independent, including changes made while the window is open. Read-only endpoints remain available.
 3. Each HTTP process must report a fresh monotonic sample with a matching instance, PID, role and closed gate inode. The guardian pins PIDs, checks the live Lifecycle registration, compares discovered children to the inventory, checks all gauges and rechecks request totals. Images authorization is required. Missing data, HTTP errors, stale samples or an expired deadline abort the operation.
-4. Under continuous locks the guardian replaces only the listed symlinks. It verifies after each replacement, while awaiting a decision and before commit. Errors, EOF or timeout unwind replacements in reverse order before unlocking. A conflicting link is preserved and reported while other compensations still run. All link writers must cooperate on the same window lock. Filesystem comparisons cannot guarantee atomicity against arbitrary noncooperating writers.
+4. After drain, the guardian transfers the open lock descriptions to a separate local executor in its own session. Only the executor changes routes. The guardian checks the fleet after each change, while awaiting a decision and before commit. The executor enforces the same absolute monotonic deadline independently. Guardian pipe EOF, failed checks or deadline expiry restore the previous routes in reverse order before unlocking. Even a stalled guardian holds no duplicate lock during switching.
+5. The executor creates `recovery-required` before the first mutation. It removes that fence after commit or successful rollback. A conflicting link is preserved while the remaining compensations run. If compensation fails or the executor itself dies during mutation, admission stays closed. Inspect every route and process, reconcile under the exclusive window lock and verify the complete fleet before manually clearing the fence. All writers must cooperate on the window lock. Filesystem comparisons cannot guarantee atomicity against arbitrary noncooperating writers.
+
+## Supported process handoff
+
+This adapter supports prestarted old and new processes whose **active local service endpoint** is `current/service.sock`. Each release directory owns its Unix listener. The old process remains available for rollback. Both generations must be in the monitored inventory, report the same role, have distinct PIDs and participate in drain. Before any mutation the executor checks both targets with Linux `SO_PEERCRED` and pins their PID generations. It reconnects through the active route after each replacement and restoration. The drill also requests an application reply over the selected socket and compares the serving PID.
+
+Ordinary code-directory links, services reachable only by a fixed TCP port, an intervening socket proxy, and in-place restarts lack this proof. Refuse the switch for those topologies. No unit files or production service launch commands are changed by this PR.
 
 ## Guardian protocol
 
@@ -30,17 +37,18 @@ The plan is trusted local input from an independently verified inventory. Never 
   "directory": "/tmp/example-private/barriers",
   "seconds": 30,
   "lifecycle_pid": 5000,
-  "expected": ["r", "w", "front", "img"],
+  "expected": ["r", "w", "front", "img", "w2"],
   "nodes": [
     {"role": "router", "id": "r", "pid": 5001, "port": 19001},
     {"role": "wrapper", "id": "w", "pid": 5002, "port": 19002},
     {"role": "frontend", "id": "front", "pid": 5003, "port": 19003},
-    {"role": "worker", "id": "img", "pid": 5004, "port": 19004}
+    {"role": "worker", "id": "img", "pid": 5004, "port": 19004},
+    {"role": "wrapper", "id": "w2", "pid": 5005, "port": 19005}
   ],
-  "links": [{"path": "/tmp/example-private/current", "old": "v1", "new": "v2"}]
+  "links": [{"path": "/tmp/example-private/current", "old": "v1", "new": "v2", "old_id": "w", "new_id": "w2"}]
 }
 ```
 
-Launch `python3 -m nim_openai.window PLAN.json` with a private stdin pipe, captured stdout and `start_new_session=True` from a local supervisor outside the coordinator's teardown group. Provide `NIM_WINDOW_IMAGE_KEY` via the guardian environment only. The guardian sends it only to the configured loopback Images metrics ports. Keep the key out of plans, argv and logs. The hard window limit is 900 seconds. On `isolated`, check the staged pointers and send `commit\n` only if approved. Otherwise close stdin. Require exit code zero for success. Use an empty links list for a barrier-only drill. The tests include an actual coordinator process exit.
+Launch `python3 -m nim_openai.window PLAN.json` with a private stdin pipe, captured stdout and `start_new_session=True` from a local supervisor outside the coordinator's teardown group. Provide `NIM_WINDOW_IMAGE_KEY` via the guardian environment only. The guardian sends it only to the configured loopback Images metrics ports. Keep the key out of plans, argv and logs. The hard window limit is 900 seconds. On `isolated`, check the staged routes and send `commit\n` only if approved. Otherwise close stdin. Require exit code zero for success. Use an empty links list for a barrier-only drill. The tests include an actual coordinator process exit.
 
-This scope covers local release pointers. It does not manage live service restarts, migrate units, validate a new binary, or recover from host failure, guardian termination or inaccessible rollback storage. A PID change aborts the window. A failed compensation requires manual inspection before proceeding. These limitations preclude using this helper alone for a production deployment.
+The drill covers coordinator exit, abrupt guardian exit after one and two replacements, a stalled guardian, a metrics failure during partial handoff, and refusal of mismatched process identities. It does not cover host loss, simultaneous executor failure, unavailable rollback storage, unit migration or validation of a new production binary. The existing legacy fleet still lacks the prerequisites for this protocol.
