@@ -24,6 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .drain import Barrier, acquire, admission
 from .failures import (
     PRESERVE_TAB_CATEGORIES,
     Failure,
@@ -270,6 +271,9 @@ class LifecycleManager:
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> None:
+        root = os.environ.get("NIM_DRAIN_DIR")
+        if root is not None:
+            self._registration = acquire(root, f"lifecycle-{os.getpid()}", True)
         for public_id in self.models:
             thread = threading.Thread(
                 target=self._worker,
@@ -286,6 +290,8 @@ class LifecycleManager:
             event.set()
         for thread in self._threads:
             thread.join(timeout=5)
+        if hasattr(self, "_registration") and not any(t.is_alive() for t in self._threads):
+            self._registration.close()
 
     # -- API -----------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
@@ -544,14 +550,16 @@ class LifecycleManager:
         event = self._events[public_id]
         while not self._stop.is_set():
             try:
-                with self.store.lock:
-                    desired = bool(
-                        self.store.models[public_id]["desired"]
-                    )
-                if desired:
-                    self._reconcile_enabled(public_id)
-                else:
-                    self._reconcile_disabled(public_id)
+                with admission("lifecycle") as accepted:
+                    if accepted:
+                        with self.store.lock:
+                            desired = bool(
+                                self.store.models[public_id]["desired"]
+                            )
+                        if desired:
+                            self._reconcile_enabled(public_id)
+                        else:
+                            self._reconcile_disabled(public_id)
             except Exception:
                 log.exception("lifecycle worker failed for %s", public_id)
             event.wait(self.config.poll_interval_s)
@@ -1202,6 +1210,7 @@ def create_controller_app(manager: LifecycleManager) -> Starlette:
         ],
         lifespan=lifespan,
     )
+    app.add_middleware(Barrier, role="lifecycle")
     app.state.manager = manager
     return app
 

@@ -1669,3 +1669,7 @@ capture/tool_name_a_color.sent.json   payload after swatchImg stripping
 capture/request_headers.json     headers, token redacted
 capture/limits/                  raw probe results
 ```
+
+## Maintenance
+
+[Local admission barrier, legacy migration blockers and isolated recovery drill](docs/maintenance-window.md)

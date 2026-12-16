@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
+from .drain import tracked_task, admission
 from .completion import SseCompletionAggregator
 from .errors import InvalidRequest, OpenAIError, UpstreamTimeout, upstream_timeout_error
 from .failures import classify_failure
@@ -1363,7 +1364,7 @@ class RouterBackend:
         running = self._probe_attempts.get(model)
         if running is not None and not running.done():
             return
-        task = asyncio.create_task(
+        task = tracked_task(
             self._probe_model_once(provider, model),
             name=f"nim-model-probe:{model}",
         )
@@ -1605,10 +1606,18 @@ class RouterBackend:
         return snapshot
 
     async def _probe_cycle(self) -> None:
+        with admission("router") as accepted:
+            if accepted:
+                await self._run_probes_and_recovery()
+
+    async def _run_probes_and_recovery(self) -> None:
         due_models = self.nim_pool.due_recovery_models()
         await self.probe_models(skip_nim_models=due_models)
         while self.nim_pool.due_recovery_models():
-            await self.nim_pool.recover_due()
+            with admission("router") as accepted:
+                if not accepted:
+                    break
+                await self.nim_pool.recover_due()
 
     async def _probe_loop(self) -> None:
         interval = max(1.0, self.cfg.nim_probe_interval_s)

@@ -177,6 +177,7 @@ class ImageBrowser:
                     await self._set_frozen(current, True)
 
     async def snapshot(self, *, inspect: bool = False) -> list[dict[str, Any]]:
+        """Live inspection may thaw pages. HTTP callers must hold a drain lease."""
         result = []
         for model, page in list(self.pages.items()):
             data = page.public()

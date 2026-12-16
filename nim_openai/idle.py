@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .drain import admission
+
 log = logging.getLogger(__name__)
 
 KEEPER_HEARTBEAT_S = 5.0
@@ -219,7 +221,9 @@ class IdleFreezer:
     async def watchdog(self, interval_s: float = KEEPER_HEARTBEAT_S) -> None:
         while True:
             try:
-                await self.freeze_if_idle()
+                with admission("wrapper") as accepted:
+                    if accepted:
+                        await self.freeze_if_idle()
             except Exception as exc:  # noqa: BLE001 - freezing is best effort
                 log.warning("idle watchdog failed: %s", exc)
             await asyncio.sleep(interval_s)
