@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .drain import admission, acquire
+from .drain import Barrier, acquire, admission
 from .failures import (
     PRESERVE_TAB_CATEGORIES,
     Failure,
@@ -1210,6 +1210,7 @@ def create_controller_app(manager: LifecycleManager) -> Starlette:
         ],
         lifespan=lifespan,
     )
+    app.add_middleware(Barrier, role="lifecycle")
     app.state.manager = manager
     return app
 

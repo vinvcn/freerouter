@@ -476,3 +476,115 @@ async def test_metric_failure_after_partial_switch(plan, monkeypatch):
     assert observed == [n["pid"] for n in plan["nodes"] if n["id"] == "wrapper-new"]
     assert targets(plan) == ["old", "old"]
     assert_processes(plan, "old")
+
+
+@pytest.mark.parametrize("abrupt", [False, True])
+def test_guardian_loss_during_first_sample(plan, tmp_path, abrupt):
+    plan["seconds"] = 1
+    config = tmp_path / "plan.json"
+    config.write_text(json.dumps(plan))
+    stub = """
+import asyncio, json, os, sys, time
+import nim_openai.window as window
+async def sample(*args):
+    print("sampling", flush=True)
+    if sys.argv[2] == "True":
+        os._exit(43)
+    time.sleep(3)
+    return 0, (0,)
+window.sample = sample
+asyncio.run(window.transaction(json.load(open(sys.argv[1])), "synthetic", None))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", stub, str(config), str(abrupt)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as guardian:
+        assert guardian.stdout.readline() == b"sampling\n"
+        root = plan["directory"]
+        if not abrupt:
+            for name in ("window", "lifecycle", "producer"):
+                with pytest.raises(BlockingIOError):
+                    acquire(root, name, True)
+        limit = time.monotonic() + 1.6
+        while True:
+            try:
+                with acquire(root, "window", True):
+                    for name in (
+                        "lifecycle",
+                        "lifecycle.active",
+                        "producer",
+                        "producer.active",
+                        "leaf",
+                        "leaf.active",
+                    ):
+                        with acquire(root, name, True):
+                            pass
+                    break
+            except BlockingIOError:
+                assert time.monotonic() < limit
+                time.sleep(0.02)
+        assert targets(plan) == ["old", "old"]
+        if not abrupt:
+            assert guardian.poll() is None
+        assert guardian.wait(timeout=5) != 0
+    assert_processes(plan, "old")
+
+
+async def test_preconnected_client_stays_on_original_process(plan):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(plan["links"][0]["path"] + "/service.sock")
+        await transaction(plan, "synthetic", commit)
+        client.sendall(b"?")
+        assert int(client.recv(32)) == next(
+            n["pid"] for n in plan["nodes"] if n["id"] == "wrapper"
+        )
+        assert_processes(plan, "new")
+
+
+async def test_executor_exit_fences_partial_switch_until_manual_recovery(
+    plan, monkeypatch
+):
+    from nim_openai.window_executor import restore
+
+    root = Path(plan["directory"])
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(root))
+    original = asyncio.create_subprocess_exec
+    # Inject a voluntary exit into the synthetic executor immediately after rename.
+    stub = """
+import json, os, sys
+import nim_openai.window_executor as worker
+original = worker.replace
+def crash(*args):
+    original(*args)
+    os._exit(43)
+worker.replace = crash
+worker.execute(json.load(os.fdopen(int(sys.argv[1]))), float(sys.argv[2]))
+"""
+
+    async def spawn(python, flag, module, *args, **kwargs):
+        assert (flag, module) == ("-m", "nim_openai.window_executor")
+        return await original(python, "-c", stub, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_exec", spawn)
+        with pytest.raises(ValueError, match="rollback incomplete"):
+            await transaction(plan, "synthetic", commit)
+    marker = root / "recovery-required"
+    assert marker.exists() and targets(plan) == ["new", "old"]
+    with pytest.raises(ValueError, match="recovery"):
+        await transaction(plan, "synthetic", commit)
+    with acquire(root, "window", True):
+        for role in ("router", "wrapper", "frontend", "worker", "lifecycle"):
+            with admission(role) as accepted:
+                assert not accepted
+        old_pid = next(n["pid"] for n in plan["nodes"] if n["id"] == "wrapper")
+        restore(Path(plan["links"][0]["path"]), "new", "old", old_pid)
+        assert targets(plan) == ["old", "old"]
+        assert_processes(plan, "old")
+        with admission("wrapper") as accepted:
+            assert not accepted
+        marker.unlink()
+    with admission("wrapper") as accepted:
+        assert accepted

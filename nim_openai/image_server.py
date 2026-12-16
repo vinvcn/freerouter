@@ -11,6 +11,7 @@ from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
@@ -205,6 +206,9 @@ def create_image_app(provider: ImageProvider, *, chrome_profile: str) -> Starlet
             app.state.resources.close()
             await provider.close()
 
+    role = "frontend" if getattr(provider, "workers", None) else "worker"
+    # Health inspects live pages and the frontend can forward both reads.
+    active_reads = [Middleware(Barrier, role=role, protect_reads=True)]
     app = Starlette(
         routes=[
             Route("/", route("index"), methods=["GET"]),
@@ -213,16 +217,16 @@ def create_image_app(provider: ImageProvider, *, chrome_profile: str) -> Starlet
             Route("/v1/images/generations", route("generate"), methods=["POST"]),
             Route("/v1/images/edits", route("edit"), methods=["POST"]),
             Route("/v1/images/files/{name}", route("file"), methods=["GET"]),
-            Route("/health", route("health"), methods=["GET"]),
-            Route("/healthz", route("health"), methods=["GET"]),
+            Route("/health", route("health"), methods=["GET"], middleware=active_reads),
+            Route("/healthz", route("health"), methods=["GET"], middleware=active_reads),
             Route("/metrics", route("metrics"), methods=["GET"]),
-            Route("/api/resources", route("resources"), methods=["GET"]),
+            Route("/api/resources", route("resources"), methods=["GET"], middleware=active_reads),
             Route("/api/state", route("state"), methods=["GET"]),
             Route("/api/models/action", route("control"), methods=["POST"]),
         ],
         lifespan=lifespan,
     )
-    app.state.drain_role = "frontend" if getattr(provider, "workers", None) else "worker"
+    app.state.drain_role = role
     app.add_middleware(Barrier, role=app.state.drain_role)
     app.state.provider = provider
     app.state.resources = ResourceMonitor(chrome_profile.split(","))

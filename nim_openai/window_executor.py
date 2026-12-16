@@ -1,4 +1,4 @@
-"""Sole release writer. Inherits the guardian's flock descriptions, never its key."""
+"""Sole release writer. Owns all admission locks from the start of drain."""
 
 from contextlib import ExitStack
 import json
@@ -10,6 +10,8 @@ import struct
 import sys
 import time
 import uuid
+
+from .drain import acquire
 
 
 def require(condition, message):
@@ -74,17 +76,38 @@ def prepare(plan, live, stack):
 def execute(plan, deadline):
     # Only this process mutates routes. Losing the parent closes the command pipe.
     live = select.poll()
-    marker = Path(plan["directory"]) / "recovery-required"
+    root = Path(plan["directory"])
+    marker = root / "recovery-required"
     with ExitStack() as stack:
-        changes = prepare(plan, live, stack)
         active = {}
+        held = {}
+        require(time.monotonic() < deadline, "executor deadline")
+        held["window"] = stack.enter_context(acquire(root, "window", True))
+
+        def drain_lock(name):
+            while True:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, "executor deadline")
+                try:
+                    held[name] = stack.enter_context(acquire(root, name, True))
+                    return
+                except BlockingIOError:
+                    # No next command is legal until both stage locks are held.
+                    if select.select([sys.stdin], [], [], min(0.025, remaining))[0]:
+                        raise ValueError("guardian disconnected while draining")
 
         def check():
             require(time.monotonic() < deadline, "executor deadline")
             require(not live.poll(0), "release process exited")
+            for name, lock in held.items():
+                require(
+                    os.path.samestat(os.fstat(lock.fileno()), (root / name).stat()),
+                    "barrier replaced",
+                )
             for path, (target, pid) in active.items():
                 require(os.readlink(path) == target, f"concurrent change at {path}")
                 require(endpoint(path) == pid, "active process mismatch")
+            require(time.monotonic() < deadline, "executor deadline")
 
         def command(expected):
             check()
@@ -97,6 +120,12 @@ def execute(plan, deadline):
             check()
 
         require(not marker.exists(), "unresolved recovery")
+        for stage, action in (("lifecycle", b"L"), ("producer", b"P"), ("leaf", b"F")):
+            command(action)
+            drain_lock(stage)
+            drain_lock(stage + ".active")
+        command(b"V")
+        changes = prepare(plan, live, stack)
         rollback = ExitStack()
         marked = False
         try:

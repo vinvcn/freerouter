@@ -1186,3 +1186,25 @@ def test_local_start_wrapper_uses_five_slot_concurrency(tmp_path, monkeypatch) -
 
     cmd = commands[0]
     assert cmd[cmd.index("--max-concurrency") + 1] == "5"
+
+
+async def test_window_blocks_lifecycle_direct_writes(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import httpx
+    from nim_openai.drain import acquire
+
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(tmp_path))
+    manager = Mock()
+    manager.set_desired.return_value = {}
+    app = lifecycle.create_controller_app(manager)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = "/api/models/action"
+        with acquire(tmp_path, "lifecycle", True):
+            for action in ("disable", "enable", "restart", "retry"):
+                assert (await client.post(path, json={"action": action, "model": "m"})).status_code == 503
+            assert not manager.mock_calls
+        response = await client.post(path, json={"action":"disable","model":"m"})
+        assert response.status_code == 202
+        manager.set_desired.assert_called_once_with("m", False)

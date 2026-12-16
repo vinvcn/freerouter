@@ -95,14 +95,15 @@ def admission(role):
 
 
 class Barrier:
-    def __init__(self, app, role):
+    def __init__(self, app, role, *, protect_reads=False):
+        self.protect_reads = protect_reads
         self.app = app
         self.role = role
 
     async def __call__(self, scope, receive, send):
         if (
             scope["type"] != "http"
-            or scope["method"] != "POST"
+            or (scope["method"] != "POST" and not self.protect_reads)
             or scope["path"] in ("/control/maintenance", "/api/session")
         ):
             return await self.app(scope, receive, send)

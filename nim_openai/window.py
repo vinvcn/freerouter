@@ -150,9 +150,8 @@ def lifecycle(root, pid):
 
 
 @asynccontextmanager
-async def executor(plan, deadline, leases):
-    # Separate session, private pipe and shared open file descriptions. The
-    # executor can finish compensations even after abrupt guardian exit.
+async def executor(plan, deadline):
+    # The child owns every barrier descriptor, even during initial sampling.
     with tempfile.TemporaryFile() as config:
         config.write(json.dumps(plan).encode())
         config.seek(0)
@@ -164,15 +163,10 @@ async def executor(plan, deadline, leases):
             str(deadline),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            pass_fds=(config.fileno(), *(handle.fileno() for handle in leases)),
+            pass_fds=(config.fileno(),),
             start_new_session=True,
             env={k: v for k, v in os.environ.items() if k != "NIM_WINDOW_IMAGE_KEY"},
         )
-
-    # Transfer ownership before the first route mutation. A wedged guardian
-    # must not keep a second reference beyond the executor's deadline.
-    for handle in leases:
-        handle.close()
 
     async def exchange(action=b""):
         if action:
@@ -182,24 +176,18 @@ async def executor(plan, deadline, leases):
         expected = b"committed\n" if action == b"C" else b"ready\n"
         require(result == expected, result.decode().strip() or "executor unavailable")
 
+    started = False
     try:
         await exchange()
+        started = True
         yield exchange
     finally:
         child.stdin.close()
         await child.wait()
-        if (Path(plan["directory"]) / "recovery-required").exists():
+        if started and (Path(plan["directory"]) / "recovery-required").exists():
             raise ValueError(
                 "rollback incomplete or concurrent change, admission remains closed"
             )
-
-
-async def lock(stack, root, name):
-    while True:
-        try:
-            return stack.enter_context(acquire(root, name, True))
-        except BlockingIOError:
-            await asyncio.sleep(0.025)
 
 
 async def transaction(plan, key, command):
@@ -219,11 +207,9 @@ async def transaction(plan, key, command):
     async with (
         asyncio.timeout(deadline),
         httpx.AsyncClient(trust_env=False, timeout=2) as client,
+        executor(plan, expires) as exchange,
     ):
         with ExitStack() as stack:
-            window = stack.enter_context(acquire(root, "window", True))
-            require(not (root / "recovery-required").exists(), "unresolved recovery")
-            leases = [window]
             # pidfds pin process generations even if Linux later reuses a PID.
             live = select.poll()
             for pid in [plan["lifecycle_pid"], *(n["pid"] for n in nodes)]:
@@ -253,35 +239,37 @@ async def transaction(plan, key, command):
                 require(time.monotonic() - started < 3, "expired inventory")
                 require(not live.poll(0), "participant exited")
 
-            for stage in ("lifecycle", "producer", "leaf"):
-                gate = await lock(stack, root, stage)
-                active = await lock(stack, root, stage + ".active")
-                leases.extend((gate, active))
+            for stage, action in (
+                ("lifecycle", b"L"),
+                ("producer", b"P"),
+                ("leaf", b"F"),
+            ):
+                await exchange(action)
                 if stage == "lifecycle":
                     lifecycle(root, plan["lifecycle_pid"])
                     continue
-                gates[stage] = os.fstat(gate.fileno())
+                gates[stage] = (root / stage).stat()
                 while True:
                     busy, totals[stage] = await sample(client, root, nodes, stage, key)
                     if not busy:
                         break
                     await asyncio.sleep(0.1)
             await verify()
-            async with executor(plan, expires, leases) as exchange:
+            await exchange(b"V")
+            await verify()
+            for change in plan["links"]:
+                await exchange(b"S")
+                installed[Path(change["path"])] = change["new"]
                 await verify()
-                for change in plan["links"]:
-                    await exchange(b"S")
-                    installed[Path(change["path"])] = change["new"]
-                    await verify()
-                print("isolated", flush=True)
-                async with asyncio.TaskGroup() as group:
-                    decision = group.create_task(command())
-                    while not decision.done():
-                        if not (await asyncio.wait({decision}, timeout=0.5))[0]:
-                            await verify()
-                require(decision.result() == b"commit\n", "coordinator disconnected")
-                await verify()
-                await exchange(b"C")
+            print("isolated", flush=True)
+            async with asyncio.TaskGroup() as group:
+                decision = group.create_task(command())
+                while not decision.done():
+                    if not (await asyncio.wait({decision}, timeout=0.5))[0]:
+                        await verify()
+            require(decision.result() == b"commit\n", "coordinator disconnected")
+            await verify()
+            await exchange(b"C")
 
 
 async def guardian(plan, key):

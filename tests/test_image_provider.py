@@ -1927,3 +1927,64 @@ async def test_window_blocks_images_preserves_metrics_auth(tmp_path, monkeypatch
             assert (await client.get("/metrics")).status_code == 401
             response = await client.get("/metrics", headers={"Authorization": "Bearer secret"})
             assert response.json()["drain"]["closed"]
+
+
+@pytest.mark.parametrize("stage", ["leaf", "producer"])
+async def test_window_blocks_active_reads_and_waits_for_health(tmp_path, monkeypatch, stage):
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock
+    from nim_openai.drain import acquire
+    from nim_openai.image_browser import ImageBrowser
+
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(tmp_path))
+    service = provider(tmp_path)
+    browser = service.browser
+    browser.snapshot = ImageBrowser.snapshot.__get__(browser)
+    browser._set_frozen = ImageBrowser._set_frozen.__get__(browser)
+    browser.cdp = AsyncMock()
+    for page in browser.pages.values():
+        page.enabled = page.frozen = True
+    downstream = AsyncMock()
+    if stage == "producer":
+        service.configure_workers([("http://synthetic.invalid", downstream)])
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def inspect(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        if stage == "producer":
+            return httpx.Response(200, json={"models": []})
+        return dict(run=True, hcaptcha="object", quota=None, upload=True, nebula={})
+
+    browser.cdp.evaluate.side_effect = downstream.get.side_effect = inspect
+    app = create_image_app(service, chrome_profile="fake")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization":"Bearer secret"},
+    ) as client:
+        for fence in ("locks", "marker"):
+            with ExitStack() as stack:
+                if fence == "locks":
+                    for lock in (stage, stage + ".active"):
+                        stack.enter_context(acquire(tmp_path, lock, True))
+                else:
+                    marker = tmp_path / "recovery-required"
+                    marker.touch()
+                    stack.callback(marker.unlink)
+                for path in ("/health", "/healthz", "/api/resources"):
+                    for method in ("GET", "HEAD"):
+                        assert (await client.request(method, path)).status_code == 503
+                assert (await client.get("/metrics")).status_code == 200
+                browser.cdp.send.assert_not_awaited()
+                browser.cdp.evaluate.assert_not_awaited()
+                downstream.get.assert_not_awaited()
+                assert all(page.frozen for page in browser.pages.values())
+        running = asyncio.create_task(client.get("/health"))
+        await asyncio.wait_for(started.wait(), 2)
+        with acquire(tmp_path, stage, True):
+            with pytest.raises(BlockingIOError):
+                acquire(tmp_path, stage + ".active", True)
+            finish.set()
+            assert (await running).status_code == 200
+            with acquire(tmp_path, stage + ".active", True):
+                pass
