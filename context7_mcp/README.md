@@ -1,7 +1,10 @@
 # Context7 文档缓存代理
 
-本地 MCP stdio server：OpenCode → `context7_mcp` → Context7 Streamable HTTP。
+本地 MCP server 支持 **Streamable HTTP（推荐）** 和 **stdio（兼容）** 两种接入方式：
+MCP 客户端 → `context7_mcp` → Context7 Streamable HTTP。
+HTTP 模式固定提供无状态的 `http://127.0.0.1:8081/mcp`；stdio 模式不监听端口。
 只代理 `resolve-library-id` 和 `query-docs`，成功文档响应持久化到 SQLite。
+Context7 API key 只保存在代理服务端，URL 和客户端配置都不携带上游密钥。
 
 ## 安装
 
@@ -12,17 +15,121 @@ python3 -m venv .venv-context7
 
 MCP SDK 固定为 `mcp==2.0.0`；代理核心测试不访问 Context7。
 
-## 启动
+## 启动与客户端接入
+
+不要把 API key 作为命令行参数。以下命令从权限为 `0600` 的密钥文件读取上游凭据：
 
 ```bash
 export CONTEXT7_API_KEY_FILE=~/.secrets/context7-api-key
 export CONTEXT7_CACHE_TTL_S=86400
+```
+
+### Streamable HTTP（推荐）
+
+在仓库根目录启动：
+
+```bash
+CONTEXT7_MCP_TRANSPORT=streamable-http \
 .venv-context7/bin/python -m context7_mcp
 ```
 
-`python -m context7_mcp` 是 stdio server，不监听端口。不要把 API key 作为命令行参数。
+客户端连接固定 endpoint：`http://127.0.0.1:8081/mcp`。HTTP 服务无状态，默认绑定
+`127.0.0.1:8081`；可用 `CONTEXT7_MCP_HOST` 和 `CONTEXT7_MCP_PORT` 调整监听地址，
+但 `/mcp` 路径不变。
 
-OpenCode 配置示例见 [`config/opencode.context7.example.jsonc`](../../config/opencode.context7.example.jsonc)。接入前备份配置，并移除原来的远程 `context7`，避免重复注册同名工具。
+**安全边界：默认 loopback 仅供本机客户端使用，不要把裸 8081 端口暴露到局域网或公网。**
+跨机器接入时，应在受控 HTTPS 网关后提供访问，配置 TLS、认证、授权和访问控制，并由网关转发到
+仅监听 loopback 的服务；不要仅通过改成 `0.0.0.0` 来开放服务。客户端 URL 不需要、也不应包含
+Context7 上游 API key；网关凭据与上游 Context7 凭据是不同边界。
+
+SDK 默认校验 Host 和 Origin。在 systemd unit 或 drop-in 中按实际域名配置精确白名单；
+生产环境不要使用通配符，多个值用逗号分隔。自定义值会追加到默认 loopback 白名单，不会替换它：
+
+```bash
+Environment=CONTEXT7_MCP_ALLOWED_HOSTS=mcp.example.com,127.0.0.1:8081,localhost:8081
+Environment=CONTEXT7_MCP_ALLOWED_ORIGINS=https://mcp.example.com
+```
+
+#### mcporter
+
+完整示例见 [`config/mcporter.context7.example.json`](../config/mcporter.context7.example.json)：
+
+```json
+{
+  "mcpServers": {
+    "context7": {
+      "baseUrl": "http://127.0.0.1:8081/mcp"
+    }
+  }
+}
+```
+
+也可以用命令注册或直接检查：
+
+```bash
+mcporter config add context7 http://127.0.0.1:8081/mcp --transport http
+mcporter list --http-url http://127.0.0.1:8081/mcp --allow-http
+```
+
+`--allow-http` 只用于明确的 loopback 地址；远程接入应使用受控 HTTPS URL。
+
+#### OMP
+
+```bash
+o2ctl mcp mount context7 --replace --url http://127.0.0.1:8081/mcp --transport http
+```
+
+#### 通用 HTTP MCP 配置
+
+部分客户端采用 `url` 和 `type` 字段，而非 mcporter 的 `baseUrl`：
+
+```json
+{
+  "mcpServers": {
+    "context7": {
+      "type": "http",
+      "url": "http://127.0.0.1:8081/mcp"
+    }
+  }
+}
+```
+
+字段形状以所用客户端当前文档为准。接入前备份配置，并**移除或替换客户端已有的同名
+`context7` 连接**，不要同时保留原远程连接和本地代理，避免重复注册同名工具。OMP 命令中的
+`--replace` 用于替换已有 mount。
+
+### stdio（兼容）
+
+保留默认 stdio 模式供只支持本地子进程的客户端使用：
+
+```bash
+.venv-context7/bin/python -m context7_mcp
+```
+
+也可显式设置 `CONTEXT7_MCP_TRANSPORT=stdio`。stdio 不监听端口；密钥通过服务端环境传入，
+不写入客户端配置。旧版 OpenCode legacy 配置仍见
+[`config/opencode.context7.example.jsonc`](../config/opencode.context7.example.jsonc)，其中路径需按实际环境修改。
+
+## systemd 独立部署与回退
+
+只安装并启动 Context7 MCP HTTP 服务：
+
+```bash
+scripts/nim-systemd.sh --context7-mcp
+```
+
+该独立入口安装并启动 `context7-mcp.service`，服务监听 `127.0.0.1:8081`，endpoint 为
+`http://127.0.0.1:8081/mcp`。它不会安装、启动或修改模型服务与路由。上游密钥仍在服务端配置，
+不会写入客户端 URL。
+
+**普通 `scripts/nim-systemd.sh` 安装流程只安装 unit，不启动该服务。** 需要 HTTP 接入时，
+使用上述独立入口显式启动。
+
+回退时停用并停止服务：
+
+```bash
+systemctl --user disable --now context7-mcp.service
+```
 
 ## 缓存语义
 
@@ -95,7 +202,12 @@ API 只返回元数据和历史，不返回文档正文、原始 query 或 API k
 |---|---|---|
 | `CONTEXT7_API_KEY` | 无 | 上游 Bearer token；优先于密钥文件 |
 | `CONTEXT7_API_KEY_FILE` | 无 | 从权限为 0600 的文件读取 API key |
-| `CONTEXT7_MCP_URL` | `https://mcp.context7.com/mcp` | 上游 MCP endpoint |
+| `CONTEXT7_MCP_URL` | `https://mcp.context7.com/mcp` | 上游 MCP endpoint，不是本地监听 URL |
+| `CONTEXT7_MCP_TRANSPORT` | `stdio` | 本地接入模式；HTTP 使用 `streamable-http` |
+| `CONTEXT7_MCP_HOST` | `127.0.0.1` | HTTP 监听地址；保持 loopback |
+| `CONTEXT7_MCP_PORT` | `8081` | HTTP 监听端口；路径固定为 `/mcp` |
+| `CONTEXT7_MCP_ALLOWED_HOSTS` | loopback | 逗号分隔的 Host 精确白名单；网关域名需含端口（若非默认端口） |
+| `CONTEXT7_MCP_ALLOWED_ORIGINS` | loopback | 逗号分隔的 Origin 精确白名单；非浏览器调用通常无 Origin |
 | `CONTEXT7_CACHE_PATH` | `~/.local/share/context7-mcp/cache.sqlite3` | SQLite 路径 |
 | `CONTEXT7_CACHE_SECRET_PATH` | 缓存目录下的 `hmac-secret` | HMAC secret 文件 |
 | `CONTEXT7_CACHE_HMAC_KEY_FILE` | 无 | `SECRET_PATH` 的兼容别名 |
@@ -116,7 +228,7 @@ python3 -m pytest -q tests/test_context7_mcp_*.py
 ruff check context7_mcp tests/test_context7_mcp_*.py
 ```
 
-集成测试启动本地模拟 MCP HTTP server 和真实 stdio 子进程，不调用外部 Context7，也不消耗配额。
+集成测试使用本地模拟 MCP HTTP server 覆盖真实 stdio 与 Streamable HTTP 接入，不调用外部 Context7，也不消耗配额。
 
 ## 当前边界
 

@@ -5,6 +5,7 @@ import pathlib
 import pytest
 from mcp import Client
 
+from context7_mcp.__main__ import transport_security
 from context7_mcp.config import Settings
 from context7_mcp.proxy import CacheProxy
 from context7_mcp.server import create_server
@@ -177,6 +178,11 @@ def test_default_cache_path_is_independent_of_working_directory(monkeypatch, tmp
 
 
 def test_settings_defaults_and_validation(monkeypatch, tmp_path):
+    for name in (
+        "CONTEXT7_MCP_TRANSPORT", "CONTEXT7_MCP_HOST", "CONTEXT7_MCP_PORT",
+        "CONTEXT7_MCP_ALLOWED_HOSTS", "CONTEXT7_MCP_ALLOWED_ORIGINS",
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
     monkeypatch.delenv("CONTEXT7_API_KEY_FILE", raising=False)
     monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(tmp_path / "cache.sqlite3"))
@@ -187,6 +193,15 @@ def test_settings_defaults_and_validation(monkeypatch, tmp_path):
     assert settings.secret_path == tmp_path / "hmac-secret"
     assert settings.ttl_seconds == 86400
     assert settings.api_key is None
+    assert settings.transport == "stdio"
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 8081
+    assert settings.allowed_hosts == ()
+    assert settings.allowed_origins == ()
+    monkeypatch.setenv("CONTEXT7_MCP_TRANSPORT", "invalid")
+    with pytest.raises(ValueError, match="CONTEXT7_MCP_TRANSPORT"):
+        Settings.from_env()
+    monkeypatch.delenv("CONTEXT7_MCP_TRANSPORT")
     monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", "0")
     with pytest.raises(ValueError, match="positive"):
         Settings.from_env()
@@ -197,6 +212,18 @@ def test_settings_defaults_and_validation(monkeypatch, tmp_path):
         monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", invalid)
         with pytest.raises(ValueError, match="finite positive"):
             Settings.from_env()
+
+
+def test_non_loopback_transport_keeps_protection_enabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("CONTEXT7_CACHE_PATH", str(tmp_path / "cache.sqlite3"))
+    monkeypatch.setenv("CONTEXT7_CACHE_SECRET_PATH", str(tmp_path / "secret"))
+    monkeypatch.setenv("CONTEXT7_MCP_HOST", "0.0.0.0")
+    monkeypatch.delenv("CONTEXT7_MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("CONTEXT7_MCP_ALLOWED_ORIGINS", raising=False)
+    security = transport_security(Settings.from_env())
+    assert security.enable_dns_rebinding_protection is True
+    assert "127.0.0.1:*" in security.allowed_hosts
+    assert "http://localhost:*" in security.allowed_origins
 
 
 def test_api_key_file_and_environment_precedence(monkeypatch, tmp_path):

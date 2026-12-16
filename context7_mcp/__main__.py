@@ -3,12 +3,28 @@ from __future__ import annotations
 import logging
 import time
 
+from mcp.server.transport_security import TransportSecuritySettings
+
 from .config import Settings
 from .identity import load_or_create_secret
 from .proxy import CacheProxy
 from .server import create_server
 from .store import CacheStore
 from .upstream import RemoteContext7
+
+
+def transport_security(settings: Settings) -> TransportSecuritySettings:
+    """Keep safe local origins when adding a reverse-proxy origin."""
+    return TransportSecuritySettings(
+        allowed_hosts=[
+            "127.0.0.1:*", "localhost:*", "[::1]:*",
+            *settings.allowed_hosts,
+        ],
+        allowed_origins=[
+            "http://127.0.0.1:*", "http://localhost:*",
+            "http://[::1]:*", *settings.allowed_origins,
+        ],
+    )
 
 
 def main() -> None:
@@ -43,7 +59,17 @@ def main() -> None:
         )
         # The remote connection is lazy: startup and fresh cache hits need no
         # upstream request or persistent remote session.
-        create_server(proxy).run()
+        server = create_server(proxy)
+        if settings.transport == "streamable-http":
+            server.run(
+                "streamable-http",
+                host=settings.host,
+                port=settings.port,
+                stateless_http=True,
+                transport_security=transport_security(settings),
+            )
+        else:
+            server.run()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,19 @@
+[Unit]
+Description=Context7 MCP cache proxy (Streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pc/projects/intercept_nvidia_nim_web
+Environment=CONTEXT7_MCP_TRANSPORT=streamable-http
+Environment=CONTEXT7_MCP_HOST=127.0.0.1
+Environment=CONTEXT7_MCP_PORT=8081
+Environment=CONTEXT7_API_KEY_FILE=%h/.secrets/context7-api-key
+Environment=CONTEXT7_CACHE_TTL_S=86400
+ExecStart=/home/pc/projects/intercept_nvidia_nim_web/.venv-context7/bin/python -m context7_mcp
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
