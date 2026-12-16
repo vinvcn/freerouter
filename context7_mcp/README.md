@@ -43,7 +43,7 @@ CONTEXT7_MCP_TRANSPORT=streamable-http \
 Context7 上游 API key；网关凭据与上游 Context7 凭据是不同边界。
 
 SDK 默认校验 Host 和 Origin。在 systemd unit 或 drop-in 中按实际域名配置精确白名单；
-生产环境不要使用通配符，多个值用逗号分隔：
+生产环境不要使用通配符，多个值用逗号分隔。自定义值会追加到默认 loopback 白名单，不会替换它：
 
 ```bash
 Environment=CONTEXT7_MCP_ALLOWED_HOSTS=mcp.example.com,127.0.0.1:8081,localhost:8081

@@ -13,6 +13,20 @@ from .store import CacheStore
 from .upstream import RemoteContext7
 
 
+def transport_security(settings: Settings) -> TransportSecuritySettings:
+    """Keep safe local origins when adding a reverse-proxy origin."""
+    return TransportSecuritySettings(
+        allowed_hosts=[
+            "127.0.0.1:*", "localhost:*", "[::1]:*",
+            *settings.allowed_hosts,
+        ],
+        allowed_origins=[
+            "http://127.0.0.1:*", "http://localhost:*",
+            "http://[::1]:*", *settings.allowed_origins,
+        ],
+    )
+
+
 def main() -> None:
     settings = Settings.from_env()
     logging.basicConfig(
@@ -52,14 +66,7 @@ def main() -> None:
                 host=settings.host,
                 port=settings.port,
                 stateless_http=True,
-                transport_security=(
-                    TransportSecuritySettings(
-                        allowed_hosts=list(settings.allowed_hosts),
-                        allowed_origins=list(settings.allowed_origins),
-                    )
-                    if settings.allowed_hosts or settings.allowed_origins
-                    else None
-                ),
+                transport_security=transport_security(settings),
             )
         else:
             server.run()

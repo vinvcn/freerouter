@@ -106,7 +106,7 @@ class Settings:
                 "CONTEXT7_HISTORY_RETENTION_DAYS",
             ),
             log_level=os.environ.get("CONTEXT7_LOG_LEVEL", "INFO").upper(),
-            transport=os.environ.get("CONTEXT7_MCP_TRANSPORT", "stdio"),
+            transport=transport,
             host=os.environ.get("CONTEXT7_MCP_HOST", "127.0.0.1"),
             port=int(os.environ.get("CONTEXT7_MCP_PORT", "8081")),
             allowed_hosts=comma_separated("CONTEXT7_MCP_ALLOWED_HOSTS"),

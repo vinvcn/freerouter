@@ -6,12 +6,13 @@ import socket
 import sys
 from pathlib import Path
 
+import httpx2
 import pytest
 import uvicorn
 from mcp import ClientSession, StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, LATEST_PROTOCOL_VERSION, TextContent
 
 from context7_mcp.identity import load_or_create_secret
 from context7_mcp.proxy import CacheProxy
@@ -103,6 +104,8 @@ async def test_real_http_proxy_supports_url_clients_and_shared_cache(tmp_path):
         "CONTEXT7_MCP_TRANSPORT": "streamable-http",
         "CONTEXT7_MCP_HOST": "127.0.0.1",
         "CONTEXT7_MCP_PORT": str(proxy_port),
+        "CONTEXT7_MCP_ALLOWED_HOSTS": f"mcp.example.com,127.0.0.1:{proxy_port}",
+        "CONTEXT7_MCP_ALLOWED_ORIGINS": "https://mcp.example.com",
         "CONTEXT7_MCP_URL": f"http://127.0.0.1:{upstream_port}/mcp",
         "CONTEXT7_CACHE_PATH": str(tmp_path / "http-cache.sqlite3"),
         "CONTEXT7_CACHE_SECRET_PATH": str(tmp_path / "hmac-secret"),
@@ -115,6 +118,7 @@ async def test_real_http_proxy_supports_url_clients_and_shared_cache(tmp_path):
         "context7_mcp",
         cwd=ROOT,
         env=env,
+        start_new_session=True,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -153,6 +157,26 @@ async def test_real_http_proxy_supports_url_clients_and_shared_cache(tmp_path):
                 assert result.is_error is False
                 assert result.content[0].text == "HTTP documentation"
         assert calls == [("/org/docs", "HTTP cache")]
+        async with httpx2.AsyncClient(
+            base_url=f"http://127.0.0.1:{proxy_port}", trust_env=False
+        ) as client:
+            response = await client.get(
+                "/mcp",
+                headers={
+                    "Host": "mcp.example.com",
+                    "Origin": "https://mcp.example.com",
+                    "MCP-Protocol-Version": LATEST_PROTOCOL_VERSION,
+                },
+            )
+            assert response.status_code == 405
+            response = await client.get(
+                "/mcp",
+                headers={
+                    "Origin": f"http://localhost:{proxy_port}",
+                    "MCP-Protocol-Version": LATEST_PROTOCOL_VERSION,
+                },
+            )
+            assert response.status_code == 405
     finally:
         process.terminate()
         try:
