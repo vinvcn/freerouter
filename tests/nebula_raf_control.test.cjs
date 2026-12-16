@@ -56,6 +56,11 @@ function requestHk05Current(callback) {
   try { return context.requestAnimationFrame(callback); }
   finally { context.requestSource = ''; }
 }
+function requestLatest(callback) {
+  context.requestSource = 'at https://build.nvidia.com/_next/static/chunks/27ux9loe0rq5z.js:1:8594';
+  try { return context.requestAnimationFrame(callback); }
+  finally { context.requestSource = ''; }
+}
 function requestOther(callback) {
   context.requestSource = 'at https://example.invalid/other.js:1:1';
   try { return context.requestAnimationFrame(callback); }
@@ -161,6 +166,17 @@ context.__nebulaRafControl.pause();
 for (const id of [...native.keys()]) step(id);
 assert.equal(hk05CurrentFrames, 0);
 assert.equal(state().chunkSource, 'chunks/42fbteaand2v2.js');
+context.__nebulaRafControl.resume();
+
+// The verified current site chunk owns the same native rAF/cancel loop.
+let latestFrames = 0;
+const beforeLatestPending = state().pendingNebula;
+requestLatest(() => { latestFrames++; });
+context.__nebulaRafControl.pause();
+for (const id of [...native.keys()]) step(id);
+assert.equal(latestFrames, 0);
+assert.equal(state().chunkSource, 'chunks/27ux9loe0rq5z.js');
+assert.equal(state().pendingNebula, beforeLatestPending + 1);
 context.__nebulaRafControl.resume();
 
 // Unknown chunks fail open and are never retained by the targeted pause.
