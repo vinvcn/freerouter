@@ -357,6 +357,60 @@ def test_window_controls_stick_without_freezing_title(dash) -> None:
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_header_clock_runs_while_stats_pending_and_after_failure(dash) -> None:
+    html = dash.overview_page()
+    header = html.split("<header", 1)[1].split("</header>", 1)[0]
+    assert header.index('id="totals"') < header.index('id="local-clock"')
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    harness = r"""
+import assert from "node:assert/strict";
+process.env.TZ = "America/New_York";
+let now = Date.parse("2026-01-02T04:59:59Z");
+Date.now = () => now;
+const clock = {}, totals = {};
+const elements = {
+  "local-clock": clock, totals,
+  "window-selector": {options: [], addEventListener() {}},
+  "dashboard-shell": {classList: {toggle() {}}},
+  "sidebar-toggle": {setAttribute() {}},
+};
+const window = {addEventListener() {}};
+const document = {getElementById: id => elements[id], addEventListener() {}};
+const timers = new Map();
+function setInterval(fn, ms) { timers.set(ms, fn); }
+let requests = 0, rejectPoll;
+function fetch() {
+  requests++;
+  return new Promise((_, reject) => { rejectPoll = reject; });
+}
+"""
+    checks = r"""
+assert.equal(clock.textContent, "23:59:59");
+assert.equal(requests, 1);
+now += 1000;
+timers.get(1000)();
+assert.equal(clock.textContent, "00:00:00");
+assert.equal(shortTime(now / 1000), "00:00");
+rejectPoll(new Error("offline"));
+await Promise.resolve();
+assert.match(totals.textContent, /读取失败/);
+now += 1000;
+timers.get(1000)();
+assert.equal(clock.textContent, "00:00:01");
+assert.equal(requests, 1);
+timers.get(2000)();
+assert.equal(requests, 2);
+now = Date.parse("2026-01-02T12:08:09Z");
+timers.get(1000)();
+assert.equal(clock.textContent, "07:08:09");
+"""
+    subprocess.run(
+        ["node", "--input-type=module"], input=harness + script + checks,
+        text=True, check=True,
+    )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
 def test_compact_metrics_feed_every_chart_builder(dash) -> None:
     page = dash.PAGE
     parts = [page[page.index("const GLOBAL_COLOR ="):page.index("function fmtTokens(")]]

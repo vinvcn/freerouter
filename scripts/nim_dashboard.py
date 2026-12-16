@@ -2719,7 +2719,10 @@ PAGE = """
   .dashboard-title-bar { padding-bottom: 12px; }
   h1 { font-size: 25px; margin: 0; color: #e6edf3; letter-spacing: -.02em; }
   h2 { font-size: 19px; margin: 0; color: #e6edf3; }
-  .totals { color: #8b949e; align-self: center; font-size: 14px; }
+  .totals { display: flex; flex-wrap: wrap; gap: 4px 16px; align-self: center;
+            color: #8b949e; font-size: 14px; }
+  #totals:empty { display: none; }
+  .local-clock { white-space: nowrap; }
   .window-sticky { position: sticky; top: 0; z-index: 60; margin: 0 0 14px;
                    padding: 0 24px; background: rgba(13, 17, 23, .96);
                    border-bottom: 1px solid #30363d; backdrop-filter: blur(10px); }
@@ -3098,7 +3101,10 @@ PAGE = """
         aria-controls="sidebar" aria-label="展开区域导航" title="展开区域导航">☰</button>
 <div class="dashboard-content">
 <header class="dashboard-title-bar"><h1>模型自动路由</h1>
-  <span class="totals" id="totals"></span>
+  <div class="totals">
+    <span id="totals"></span>
+    <span class="local-clock">本地时间 <time class="num" id="local-clock"></time></span>
+  </div>
 </header>
 <div class="window-sticky" id="window-sticky">
   <div class="window-sticky-inner">
@@ -3322,7 +3328,7 @@ function showChartTooltip(canvas, event, text) {
 function shortTime(ts, withSeconds = false) {
   return new Date(ts * 1000).toLocaleTimeString("zh-CN", {
     hour: "2-digit", minute: "2-digit", ...(withSeconds ? {second: "2-digit"} : {}),
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 function shortDateTime(ts) {
@@ -5191,6 +5197,12 @@ document.addEventListener("keydown", event => {
 });
 
 // -- main loop -------------------------------------------------------------
+function updateClock() {
+  document.getElementById("local-clock").textContent = shortTime(Date.now() / 1000, true);
+}
+updateClock();
+setInterval(updateClock, 1000);
+
 initializeSidebar();
 let selectedWindow = DEFAULT_WINDOW_S;
 try {
@@ -5226,7 +5238,10 @@ async function tick() {
   catch (err) { console.error("render failed", err); }
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) tick();
+  if (!document.hidden) {
+    updateClock();
+    tick();
+  }
 });
 tick();
 setInterval(tick, 2000);
