@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import time
 
+from mcp.server.transport_security import TransportSecuritySettings
+
 from .config import Settings
 from .identity import load_or_create_secret
 from .proxy import CacheProxy
@@ -43,7 +45,24 @@ def main() -> None:
         )
         # The remote connection is lazy: startup and fresh cache hits need no
         # upstream request or persistent remote session.
-        create_server(proxy).run()
+        server = create_server(proxy)
+        if settings.transport == "streamable-http":
+            server.run(
+                "streamable-http",
+                host=settings.host,
+                port=settings.port,
+                stateless_http=True,
+                transport_security=(
+                    TransportSecuritySettings(
+                        allowed_hosts=list(settings.allowed_hosts),
+                        allowed_origins=list(settings.allowed_origins),
+                    )
+                    if settings.allowed_hosts or settings.allowed_origins
+                    else None
+                ),
+            )
+        else:
+            server.run()
 
 
 if __name__ == "__main__":

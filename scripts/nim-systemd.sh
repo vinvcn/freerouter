@@ -4,6 +4,7 @@
 #   scripts/nim-systemd.sh                    # install all enabled instances
 #   scripts/nim-systemd.sh kimi-k3.1-pro-ph01 # install one instance
 #   scripts/nim-systemd.sh --prune-disabled   # prune manual disabled-model units
+#   scripts/nim-systemd.sh --context7-mcp     # install and start Context7 HTTP MCP only
 # Node/model wrappers share the retained node Chrome unit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,6 +26,14 @@ systemctl --user show-environment >/dev/null 2>&1 || {
   echo "systemd user manager is not available" >&2
   exit 1
 }
+if [ "${1:-}" = "--context7-mcp" ]; then
+  install -m 0644 systemd/context7-mcp.service \
+    "$UNIT_DIR/context7-mcp.service"
+  systemctl --user daemon-reload
+  systemctl --user enable --now context7-mcp.service
+  echo "Context7 MCP: http://127.0.0.1:8081/mcp"
+  exit 0
+fi
 if ! systemctl --user cat graphical-session.target >/dev/null 2>&1; then
   echo "graphical-session.target not available" >&2
   exit 1
@@ -94,6 +103,8 @@ install -m 0644 systemd/nim-router.service \
   "$UNIT_DIR/nim-router.service"
 install -m 0644 systemd/nim-lifecycle.service \
   "$UNIT_DIR/nim-lifecycle.service"
+install -m 0644 systemd/context7-mcp.service \
+  "$UNIT_DIR/context7-mcp.service"
 
 # Find all instances with env files
 INSTANCES=()

@@ -510,14 +510,14 @@
           <button class="guide-tab" id="tab-start" type="button" role="tab" aria-selected="true"
                   aria-controls="panel-start" data-guide-tab="start">1. 启动代理</button>
           <button class="guide-tab" id="tab-config" type="button" role="tab" aria-selected="false"
-                  aria-controls="panel-config" data-guide-tab="config" tabindex="-1">2. OpenCode 配置</button>
+                  aria-controls="panel-config" data-guide-tab="config" tabindex="-1">2. 客户端 URL 配置</button>
           <button class="guide-tab" id="tab-verify" type="button" role="tab" aria-selected="false"
                   aria-controls="panel-verify" data-guide-tab="verify" tabindex="-1">3. 验证缓存</button>
         </div>
 
         <div class="guide-step" id="panel-start" role="tabpanel" aria-labelledby="tab-start" data-guide-panel="start">
-          <h3>在本机启动 stdio 代理</h3>
-          <p class="sub">API key 从权限为 0600 的密钥文件读取；不要写进 OpenCode 配置、看板或 HTML。</p>
+          <h3>在本机启动 Streamable HTTP 代理（推荐）</h3>
+          <p class="sub">API key 从权限为 0600 的服务端密钥文件读取；不要写进客户端配置、URL、看板或 HTML。</p>
           <div class="code-block"><pre><code id="start-command">cd /home/pc/projects/intercept_nvidia_nim_web
 
 python3 -m venv .venv-context7
@@ -526,40 +526,24 @@ python3 -m venv .venv-context7
 export CONTEXT7_API_KEY_FILE=~/.secrets/context7-api-key
 export CONTEXT7_CACHE_TTL_S=86400
 
+CONTEXT7_MCP_TRANSPORT=streamable-http \
 .venv-context7/bin/python -m context7_mcp</code></pre></div>
           <dl class="connection-facts">
             <div><dt>默认缓存位置</dt><dd><code>~/.local/share/context7-mcp/cache.sqlite3</code></dd></div>
-            <div><dt>本地传输</dt><dd>stdio · 不新增监听端口</dd></div>
+            <div><dt>本地 MCP endpoint</dt><dd><code>http://127.0.0.1:8081/mcp</code> · 无状态 HTTP</dd></div>
             <div><dt>Context7 上游</dt><dd><code>https://mcp.context7.com/mcp</code></dd></div>
           </dl>
-          <p class="guide-note">此页面不会启动进程、读取环境变量或保存密钥。实时模式只读取本地 SQLite 的元数据。</p>
+          <p class="guide-note">8081 默认只绑定 loopback，不要直接暴露公网；远程接入需经过有 TLS、认证和授权的 HTTPS 网关。兼容客户端可省略 transport 环境变量，以默认 stdio 启动；stdio 不监听端口。此页面不会启动进程、读取环境变量或保存密钥。</p>
         </div>
 
         <div class="guide-step" id="panel-config" role="tabpanel" aria-labelledby="tab-config" data-guide-panel="config" hidden>
-          <h3>替换现有 Context7 MCP 连接</h3>
-          <p class="sub">服务器仍命名为 <code>context7</code>，因此工具名称和调用习惯保持不变。</p>
-          <div class="code-block"><pre><code id="opencode-config">{
-  "mcp": {
-    "servers": {
-      "context7": {
-        "type": "local",
-        "command": [
-          "/home/pc/projects/intercept_nvidia_nim_web/.venv-context7/bin/python",
-          "-m",
-          "context7_mcp"
-        ],
-        "cwd": "/home/pc/projects/intercept_nvidia_nim_web",
-        "environment": {
-          "CONTEXT7_API_KEY_FILE": "~/.secrets/context7-api-key",
-          "CONTEXT7_CACHE_TTL_S": "86400",
-          "CONTEXT7_CACHE_PATH": "~/.local/share/context7-mcp/cache.sqlite3"
-        },
-        "protocol": "legacy"
-      }
-    }
-  }
-}</code></pre></div>
-          <p class="guide-note">安装完成后使用此配置。代理直接读取密钥文件，API key 不写入 OpenCode 配置或页面。</p>
+          <h3>用 URL 替换现有 Context7 MCP 连接</h3>
+          <p class="sub">先备份客户端配置，再移除或替换已有的 <code>context7</code>，避免同名工具重复注册。URL 不包含 Context7 上游密钥。</p>
+          <div class="code-block"><pre><code id="opencode-config">mcporter config add context7 http://127.0.0.1:8081/mcp --transport http
+mcporter list --http-url http://127.0.0.1:8081/mcp --allow-http
+
+o2ctl mcp mount context7 --replace --url http://127.0.0.1:8081/mcp --transport http</code></pre></div>
+          <p class="guide-note">mcporter 配置文件使用 <code>mcpServers.context7.baseUrl</code>，示例见 <code>config/mcporter.context7.example.json</code>。OMP 的 <code>--replace</code> 会替换已有 mount；其他客户端需自行删除原同名连接。字段形状可能不同，完整说明见 <code>context7_mcp/README.md</code>。</p>
         </div>
 
         <div class="guide-step" id="panel-verify" role="tabpanel" aria-labelledby="tab-verify" data-guide-panel="verify" hidden>

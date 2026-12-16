@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 
@@ -79,6 +81,87 @@ async def test_remote_http_mcp_call_round_trip(tmp_path):
     finally:
         server_task.cancel()
         await asyncio.gather(server_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_real_http_proxy_supports_url_clients_and_shared_cache(tmp_path):
+    calls = []
+    upstream = MCPServer("fixture-context7-http-client")
+
+    @upstream.tool(name="query-docs")
+    async def query_docs(libraryId: str, query: str) -> CallToolResult:
+        calls.append((libraryId, query))
+        return CallToolResult(content=[TextContent(type="text", text="HTTP documentation")])
+
+    upstream_port = free_port()
+    ready = asyncio.Event()
+    upstream_task = asyncio.create_task(serve_upstream(upstream, upstream_port, ready))
+    await asyncio.wait_for(ready.wait(), 5)
+    proxy_port = free_port()
+    env = os.environ.copy()
+    env.update({
+        "CONTEXT7_MCP_TRANSPORT": "streamable-http",
+        "CONTEXT7_MCP_HOST": "127.0.0.1",
+        "CONTEXT7_MCP_PORT": str(proxy_port),
+        "CONTEXT7_MCP_URL": f"http://127.0.0.1:{upstream_port}/mcp",
+        "CONTEXT7_CACHE_PATH": str(tmp_path / "http-cache.sqlite3"),
+        "CONTEXT7_CACHE_SECRET_PATH": str(tmp_path / "hmac-secret"),
+        "CONTEXT7_API_KEY": "fixture-key",
+        "PYTHONPATH": str(ROOT),
+    })
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "context7_mcp",
+        cwd=ROOT,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        for _ in range(100):
+            if process.returncode is not None:
+                _, stderr = await process.communicate()
+                raise RuntimeError(stderr.decode())
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                writer.close()
+                await writer.wait_closed()
+                break
+            except OSError:
+                await asyncio.sleep(0.05)
+        else:
+            raise RuntimeError("HTTP proxy did not start")
+        args = {"libraryId": "/org/docs", "query": "HTTP cache"}
+        with socket.create_connection(("127.0.0.1", proxy_port)) as sock:
+            sock.sendall(
+                b"GET /mcp HTTP/1.1\r\n"
+                b"Host: untrusted.example\r\nConnection: close\r\n\r\n"
+            )
+            assert b" 421 " in sock.recv(1024)
+        for _ in range(2):
+            async with streamable_http_client(
+                f"http://127.0.0.1:{proxy_port}/mcp"
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    assert {tool.name for tool in tools.tools} == {
+                        "resolve-library-id", "query-docs"
+                    }
+                    result = await session.call_tool("query-docs", args)
+                assert result.is_error is False
+                assert result.content[0].text == "HTTP documentation"
+        assert calls == [("/org/docs", "HTTP cache")]
+    finally:
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+        upstream_task.cancel()
+        await asyncio.gather(upstream_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

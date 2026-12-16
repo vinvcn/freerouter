@@ -22,6 +22,12 @@ def positive_float(value: str, name: str) -> float:
     return result
 
 
+def comma_separated(name: str) -> tuple[str, ...]:
+    return tuple(
+        value.strip() for value in os.environ.get(name, "").split(",") if value.strip()
+    )
+
+
 def api_key_from_env() -> str | None:
     value = os.environ.get("CONTEXT7_API_KEY") or None
     if value:
@@ -50,6 +56,11 @@ class Settings:
     cache_unused_days: float
     history_retention_days: float
     log_level: str
+    transport: str
+    host: str
+    port: int
+    allowed_hosts: tuple[str, ...]
+    allowed_origins: tuple[str, ...]
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -62,6 +73,9 @@ class Settings:
             or cache_path.parent / "hmac-secret"
         ).expanduser()
         api_key = api_key_from_env()
+        transport = os.environ.get("CONTEXT7_MCP_TRANSPORT", "stdio")
+        if transport not in ("stdio", "streamable-http"):
+            raise ValueError("CONTEXT7_MCP_TRANSPORT must be stdio or streamable-http")
         return cls(
             endpoint=os.environ.get("CONTEXT7_MCP_URL", DEFAULT_ENDPOINT),
             api_key=api_key,
@@ -92,4 +106,9 @@ class Settings:
                 "CONTEXT7_HISTORY_RETENTION_DAYS",
             ),
             log_level=os.environ.get("CONTEXT7_LOG_LEVEL", "INFO").upper(),
+            transport=os.environ.get("CONTEXT7_MCP_TRANSPORT", "stdio"),
+            host=os.environ.get("CONTEXT7_MCP_HOST", "127.0.0.1"),
+            port=int(os.environ.get("CONTEXT7_MCP_PORT", "8081")),
+            allowed_hosts=comma_separated("CONTEXT7_MCP_ALLOWED_HOSTS"),
+            allowed_origins=comma_separated("CONTEXT7_MCP_ALLOWED_ORIGINS"),
         )

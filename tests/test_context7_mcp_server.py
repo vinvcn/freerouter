@@ -187,6 +187,15 @@ def test_settings_defaults_and_validation(monkeypatch, tmp_path):
     assert settings.secret_path == tmp_path / "hmac-secret"
     assert settings.ttl_seconds == 86400
     assert settings.api_key is None
+    assert settings.transport == "stdio"
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 8081
+    assert settings.allowed_hosts == ()
+    assert settings.allowed_origins == ()
+    monkeypatch.setenv("CONTEXT7_MCP_TRANSPORT", "invalid")
+    with pytest.raises(ValueError, match="CONTEXT7_MCP_TRANSPORT"):
+        Settings.from_env()
+    monkeypatch.delenv("CONTEXT7_MCP_TRANSPORT")
     monkeypatch.setenv("CONTEXT7_CACHE_TTL_S", "0")
     with pytest.raises(ValueError, match="positive"):
         Settings.from_env()
