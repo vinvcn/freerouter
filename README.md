@@ -287,8 +287,9 @@ all current and future Playground models. New tabs install the reversible
 controller before navigation; existing tabs are adopted without a reload.
 
 The controller matches only the verified current and legacy Nebula chunks
-(`2byb0u2k1gvgd.js`, `0zm327vdmyxvy.js` and `2pu-5ges11duc.js`). Unknown chunks fail open through
-native rAF; a site redeploy requires a fresh trace. Other rAF callbacks,
+(`27ux9loe0rq5z.js`, `2byb0u2k1gvgd.js`, `0zm327vdmyxvy.js`,
+`1-6pvhbnk6lq-.js`, `42fbteaand2v2.js` and `2pu-5ges11duc.js`). Unknown chunks
+fail open through native rAF; a site redeploy requires a fresh trace. Other rAF callbacks,
 hCaptcha and model requests are not intercepted. Explicit `pause`, `resume` and
 `restore` operations require an intentionally selected WebSocket and model:
 

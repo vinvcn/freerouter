@@ -2773,26 +2773,49 @@ def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, mo
     dash._nebula_cdp_ports["kimi-k3.1-pro-hk05"] = 9341
     evidence = iter([
         "chunks/1-6pvhbnk6lq-.js", "chunks/42fbteaand2v2.js",
-        "chunks/future-unknown.js", None,
+        "chunks/27ux9loe0rq5z.js", "chunks/future-unknown.js", None,
     ])
     sources = iter([
         "chunks/1-6pvhbnk6lq-.js", "chunks/42fbteaand2v2.js",
-        "chunks/future-unknown.js", "chunks/42fbteaand2v2.js",
+        "chunks/27ux9loe0rq5z.js", "chunks/future-unknown.js",
+        "chunks/42fbteaand2v2.js",
     ])
 
     class FakePageCDP:
+        chunk_evidence = dash.NebulaPageCDP.chunk_evidence
+
         def __init__(self, url, *, deadline=None):
             assert deadline is not None
-        def evaluate(self, expression):
-            assert expression == dash.NEBULA_RAF_STATE_JS
+            chunk = next(evidence)
+            self.scripts = {
+                "1": f"https://build.nvidia.com/_next/static/{chunk}" if chunk else "",
+            }
+
+        def evaluate(self, expression, *, by_value=True):
+            if expression != dash.NEBULA_RAF_STATE_JS:
+                assert by_value is False
+                return {"objectId": "nebula-element"}
             return {"value": {"installed": True, "paused": True,
                               "nebulaCallbacks": 0, "nebulaRequests": 2,
                               "chunkSource": next(sources)}}
-        def chunk_evidence(self):
-            chunk = next(evidence)
-            if chunk and not any(chunk == known for known in dash.NEBULA_KNOWN_CHUNKS):
-                return chunk
-            return None
+
+        def call(self, method, params=None):
+            if method == "Debugger.enable":
+                return {}
+            object_id = (params or {})["objectId"]
+            if object_id == "nebula-element":
+                return {"result": [{"name": "__reactFiber$test", "value": {
+                    "type": "object", "objectId": "nebula-fiber",
+                }}]}
+            if object_id == "nebula-fiber":
+                return {"result": [{"name": "type", "value": {
+                    "type": "function", "objectId": "nebula-component",
+                }}]}
+            assert object_id == "nebula-component"
+            return {"internalProperties": [{"name": "[[FunctionLocation]]", "value": {
+                "value": {"scriptId": 1},
+            }}]}
+
         def close(self):
             pass
 
@@ -2809,6 +2832,11 @@ def test_nebula_read_recognizes_hk05_chunk_and_keeps_unknown_diagnostic(dash, mo
 
     result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
     assert result["chunkSource"] == "chunks/42fbteaand2v2.js"
+    assert "chunkEvidence" not in result
+    assert dash.classify_nebula(result)["status"] == "ok"
+
+    result = dash.read_nebula_state(cfg, dash.DEFAULT_MODEL)
+    assert result["chunkSource"] == "chunks/27ux9loe0rq5z.js"
     assert "chunkEvidence" not in result
     assert dash.classify_nebula(result)["status"] == "ok"
 
