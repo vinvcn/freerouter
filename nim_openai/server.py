@@ -18,6 +18,7 @@ from starlette.routing import Route
 from .adapter import ChatRequest, sse_event, validate_request
 from .backend import Backend, StreamHandle, build_backend
 from .config import Config
+from .drain import Barrier, evidence, tracked_task
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
 from .openapi import build_openapi
@@ -172,7 +173,7 @@ async def _open_stream_until_disconnect(
     exactly one owner: before a normal return this helper closes an
     undelivered ``StreamHandle``; after the return the caller owns it.
     """
-    operation = asyncio.create_task(backend.open_stream(req, timings=timings))
+    operation = tracked_task(backend.open_stream(req, timings=timings))
     handed_off = False
     disconnected = False
     try:
@@ -1001,6 +1002,15 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
                 max(0.0, now - float(started)) * 1000, 1
             )
         stages.append(item)
+    proof = evidence(request.app.state.drain_role)
+    if proof and "routing" in payload:
+        proof["drain"]["wrappers"] = {
+            name: int(entry["port"]) for name, entry in backend.instances.items()
+        }
+        gauges = payload["routing"]["inflight"]
+        for name in backend.instances:
+            gauges.setdefault(name, 0)
+    payload.update(proof)
     payload["probe_timings"] = stages
     return JSONResponse(payload)
 
@@ -1095,6 +1105,8 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
         ],
         lifespan=lifespan,
     )
+    app.state.drain_role = "router" if getattr(backend, "is_router", False) else "wrapper"
+    app.add_middleware(Barrier, role=app.state.drain_role)
     app.state.cfg = cfg
     app.state.backend = backend
     app.state.metrics = Metrics()

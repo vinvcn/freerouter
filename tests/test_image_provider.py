@@ -1911,3 +1911,19 @@ def test_control_disable_does_not_run_or_wake_other_pages(tmp_path):
         )
         assert response.status_code == 200
         assert service.browser.enabled[IMAGE_MODELS[0].public_id] is True
+
+
+async def test_window_blocks_images_preserves_metrics_auth(tmp_path, monkeypatch):
+    from nim_openai.drain import acquire
+
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(tmp_path))
+    app = create_image_app(provider(tmp_path), chrome_profile="owned-chrome")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        with acquire(tmp_path, "leaf", True):
+            for path in ("/v1/images/generations", "/v1/images/edits"):
+                assert (await client.post(path)).status_code == 503
+            assert (await client.get("/metrics")).status_code == 401
+            response = await client.get("/metrics", headers={"Authorization": "Bearer secret"})
+            assert response.json()["drain"]["closed"]

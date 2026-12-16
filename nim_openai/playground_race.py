@@ -12,6 +12,7 @@ from typing import Any, Protocol
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
+from .drain import tracked_task
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event
@@ -222,7 +223,7 @@ class PlaygroundRace:
         )
         try:
             for lane in self.lanes:
-                lane.task = asyncio.create_task(
+                lane.task = tracked_task(
                     self._run_lane(lane),
                     name=f"playground-race-{self.model}-{lane.index}",
                 )
@@ -535,7 +536,7 @@ class PlaygroundRace:
             cancellation = asyncio.gather(
                 *(loser.cancel() for loser in losers), return_exceptions=True,
             )
-            lane.task = asyncio.create_task(self._collect_winner(lane))
+            lane.task = tracked_task(self._collect_winner(lane))
             await cancellation
             return await self._await_aggregate(lane)
         # Streaming clients get the winner immediately, but losing wrapper
@@ -543,7 +544,7 @@ class PlaygroundRace:
         # holding N slots for the whole generation. The task is awaited by
         # _deliver_winner's finally so cleanup exceptions stay observable,
         # including downstream cancellation and never-iterated responses.
-        self._loser_cleanup = asyncio.create_task(
+        self._loser_cleanup = tracked_task(
             self._cancel_lanes(exclude=lane)
         )
         return StreamingResponse(

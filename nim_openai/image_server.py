@@ -15,6 +15,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from .drain import Barrier, evidence
 from .errors import InvalidRequest, OpenAIError
 from .image_api import image_data_url
 from .image_dashboard import DASHBOARD_HTML
@@ -158,7 +159,12 @@ def route(name: str):
             if name == "health":
                 return JSONResponse(await provider.health())
             if name == "metrics":
-                return JSONResponse(provider.metrics.snapshot())
+                proof = evidence(request.app.state.drain_role)
+                if proof and provider.workers:
+                    proof["drain"]["worker_ports"] = sorted(
+                        urlsplit(worker.base_url).port for worker in provider.workers
+                    )
+                return JSONResponse({**provider.metrics.snapshot(), **proof})
             if name == "resources":
                 return JSONResponse(
                     await provider.resources(request.app.state.resources.snapshot())
@@ -216,6 +222,8 @@ def create_image_app(provider: ImageProvider, *, chrome_profile: str) -> Starlet
         ],
         lifespan=lifespan,
     )
+    app.state.drain_role = "frontend" if getattr(provider, "workers", None) else "worker"
+    app.add_middleware(Barrier, role=app.state.drain_role)
     app.state.provider = provider
     app.state.resources = ResourceMonitor(chrome_profile.split(","))
     app.state.logger = logging.getLogger("nim_openai.image_server")

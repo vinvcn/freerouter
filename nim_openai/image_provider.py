@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from .drain import tracked_task, admission
 from .errors import OpenAIError, UpstreamProtocolError
 from .image_api import ImageStore, decode_artifacts, validate_job
 from .image_browser import ImageBrowser, adopt_pages
@@ -409,22 +410,24 @@ class ImageProvider:
 
     async def _worker_watchdog(self) -> None:
         while True:
-            for worker in self.workers:
-                try:
-                    response = await worker.client.get(
-                        worker.base_url + "/api/state",
-                        headers={"Authorization": f"Bearer {self.cfg.local_api_key}"},
-                    )
-                    result = response.json()
-                    if response.status_code != 200:
-                        raise RuntimeError("worker state is unavailable")
-                    pages = result.get("pages") or []
-                    for page in pages:
-                        page["worker"] = worker.id
-                    self._worker_pages[worker.id] = pages
-                    self._worker_errors.pop(worker.id, None)
-                except Exception as exc:
-                    self._worker_errors[worker.id] = type(exc).__name__
+            with admission("frontend") as accepted:
+                if accepted:
+                    for worker in self.workers:
+                        try:
+                            response = await worker.client.get(
+                                worker.base_url + "/api/state",
+                                headers={"Authorization": f"Bearer {self.cfg.local_api_key}"},
+                            )
+                            result = response.json()
+                            if response.status_code != 200:
+                                raise RuntimeError("worker state is unavailable")
+                            pages = result.get("pages") or []
+                            for page in pages:
+                                page["worker"] = worker.id
+                            self._worker_pages[worker.id] = pages
+                            self._worker_errors.pop(worker.id, None)
+                        except Exception as exc:
+                            self._worker_errors[worker.id] = type(exc).__name__
             await asyncio.sleep(5)
 
     async def resources(self, local: dict[str, Any]) -> dict[str, Any]:
@@ -578,7 +581,9 @@ class ImageProvider:
     async def _idle_watchdog(self) -> None:
         while True:
             try:
-                await self.browser.freeze_idle()
+                with admission("worker") as accepted:
+                    if accepted:
+                        await self.browser.freeze_idle()
             except Exception as exc:
                 log.debug("idle freeze: %s", exc)
             await asyncio.sleep(5)
@@ -657,7 +662,7 @@ class ImageProvider:
             if self.workers
             else self._generate_local(job, state)
         )
-        operation_task = asyncio.create_task(operation)
+        operation_task = tracked_task(operation)
         operation_task.add_done_callback(self._operation_done)
         try:
             done, _ = await asyncio.wait(
@@ -734,7 +739,7 @@ class ImageProvider:
                 self.metrics.start_running()
                 state["running"] = True
             path = "/v1/images/edits" if editing else "/v1/images/generations"
-            task = asyncio.create_task(
+            task = tracked_task(
                 self._worker_generate(worker, path, body, started, state)
             )
             self._worker_tasks.add(task)

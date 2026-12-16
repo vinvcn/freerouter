@@ -1454,3 +1454,22 @@ async def test_router_ignores_client_supplied_request_id() -> None:
     assert backend.request_id is not None
     assert backend.request_id != "req-abcdef123456"
     assert re.fullmatch(r"req-[0-9a-f]{12}", backend.request_id)
+
+
+@pytest.mark.parametrize("router", [True, False])
+async def test_window_blocks_text_before_body(tmp_path, monkeypatch, router):
+    from nim_openai.drain import acquire
+
+    monkeypatch.setenv("NIM_DRAIN_DIR", str(tmp_path))
+    backend = QueueBackend()
+    backend.is_router = router
+    cfg = Config(router_maintenance_state=str(tmp_path / "router.json"))
+    client, _ = make_client(cfg, backend)
+    async with client:
+        with acquire(tmp_path, "producer" if router else "leaf", True):
+            assert (await client.post("/v1/chat/completions")).status_code == 503
+            if router:
+                assert not backend.maintenance.enabled
+            else:
+                assert (await client.get("/metrics")).json()["drain"]["closed"]
+        assert (await client.post("/v1/chat/completions")).status_code != 503
