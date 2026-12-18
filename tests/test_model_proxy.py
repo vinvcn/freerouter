@@ -109,7 +109,7 @@ async def test_config_and_restart(tmp_path):
     p = ModelProxy(r, path)
     assert not p.health and p.stats[NAME, None].requests == 1
     r.available = [A]
-    assert (await p.control(None))["items"][0]["status"] == "降级"
+    assert (await p.control(None))["items"][0]["status"] == "未知"
     await p.chat(BODY)
     assert r.calls[-1] == A
     await p.control({"action": "delete", "original": NAME})
@@ -311,6 +311,9 @@ async def test_dashboard_tracks_pool_limits_and_recovery_before_breaker_trips():
             "config": {"id": "proxied/pinned", "targets": [{"model": pinned}]},
         }
     )
+    router._probe_snapshot = lambda: {
+        m: {"status": "healthy"} for m in router.available
+    }
     pool._record_rate_limit(A, 0)
     auto, fixed = (await proxy.control(None))["items"]
     assert auto["status"] == "正常"
@@ -346,8 +349,159 @@ async def test_http_disconnect_settles_without_asgi_exception(monkeypatch):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client:
-        result = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        result = await client.post(
+            "/v1/chat/completions", json={**BODY, "stream": True}
+        )
     assert result.status_code == 499
     assert router.calls == [A] and router.closed == 1
     assert proxy.health[NAME, A].failures == 0
     assert proxy.stats[NAME, None].retries == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["ok", 503])
+async def test_old_attempt_cannot_reset_or_extend_new_breaker(late):
+    r = Router("wait", 503, "backup", "backup")
+    p = await setup(r, failure_threshold=1)
+    original = r.proxy_chat
+
+    async def delayed(body, **kw):
+        if r.results and r.results[0] == "wait":
+            r.results.pop(0)
+            r.entered.set()
+            await r.gate.wait()
+            r.results.insert(0, late)
+        return await original(body, **kw)
+
+    r.proxy_chat = delayed
+    old = asyncio.create_task(p.chat(BODY))
+    await asyncio.wait_for(r.entered.wait(), 1)
+    await p.chat(BODY)
+    until = p.health[NAME, A].until
+    r.gate.set()
+    await old
+    assert p.stats[NAME, A].trips == 1
+    assert p.health[NAME, A].until == until and until > time.monotonic()
+    await p.chat(BODY)
+    assert r.calls[-1] == B
+
+
+@pytest.mark.asyncio
+async def test_committed_half_open_error_reopens_without_switch():
+    r = Router(503, "backup")
+    p = await setup(r, failure_threshold=1)
+    await p.chat(BODY)
+    h = p.health[NAME, A]
+    h.until = time.monotonic() - 1
+
+    async def failed_stream(body, **kw):
+        r.calls.append(body["model"])
+
+        async def chunks():
+            yield encode({"choices": [{"delta": {"content": "partial"}}]})
+            yield encode({"error": {"status": 429}})
+
+        return StreamingResponse(chunks())
+
+    r.proxy_chat = failed_stream
+    result = await p.chat({**BODY, "stream": True})
+    output = b"".join([x async for x in result.body_iterator])
+    assert b"partial" in output and b"error" in output
+    assert h.remaining() > 0 and r.calls == [A, B, A]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include", [True, False])
+async def test_proxy_internal_usage_with_optional_stream_visibility(include):
+    r = Router()
+    p = await setup(r)
+    result = await p.chat(
+        {**BODY, "stream": True, "stream_options": {"include_usage": include}}
+    )
+    output = b"".join([x async for x in result.body_iterator])
+    assert r.bodies[0]["stream_options"]["include_usage"]
+    assert (b'"usage"' in output) == include
+    assert p.stats[NAME, None].tokens == result.proxy_usage["total_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_manual_probe_does_not_change_nim_account_affinity(tmp_path):
+    from nim_openai.nim_pool import NimKeyPool
+    from nim_openai.router import RouterBackend
+
+    cfg = Config(
+        router_instances_dir=str(tmp_path),
+        router_api_keys_file=str(tmp_path / "unused"),
+    )
+    backend = RouterBackend(cfg)
+    pool = backend.nim_pool = NimKeyPool(cfg, ["fake"], models=[A])
+
+    async def upstream(request):
+        return httpx.Response(
+            200,
+            content=encode({"choices": [{"delta": {"content": "ok"}}]})
+            + b"data: [DONE]\n\n",
+        )
+
+    pool._client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        proxy = ModelProxy(backend)
+        for _ in range(2):
+            await proxy.control(
+                {"action": "test", "config": {"id": NAME, "targets": [{"model": A}]}}
+            )
+        assert not pool._affinity and pool.snapshot()["routes_total"] == 0
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_after_proxy_primed_closes_undelivered_route(monkeypatch):
+    from starlette.requests import Request
+
+    router = Router()
+    app = create_app(Config(), backend=router)
+    proxy = app.state.model_proxy
+    await proxy.control({"action": "save", "config": config()})
+
+    async def disconnect_after_first_token(request):
+        await asyncio.sleep(0)
+        assert router.calls == [A]
+        return True
+
+    monkeypatch.setattr(Request, "is_disconnected", disconnect_after_first_token)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        response = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+    assert response.status_code == 499
+    assert router.closed == 1
+    assert proxy.health[NAME, A].failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_on", ["http.response.start", "http.response.body"])
+async def test_proxy_send_disconnect_releases_metrics_and_upstream(abort_on):
+    from starlette.requests import ClientDisconnect
+
+    router = Router()
+    app = create_app(Config(), backend=router)
+    await app.state.model_proxy.control({"action": "save", "config": config()})
+    scope = {
+        "type": "http", "asgi": {"spec_version": "2.4"}, "method": "POST",
+        "path": "/v1/chat/completions", "query_string": b"", "headers": [],
+    }
+    incoming = asyncio.Queue()
+    incoming.put_nowait({
+        "type": "http.request", "body": json.dumps({**BODY, "stream": True}).encode(),
+    })
+
+    async def send(event):
+        if event["type"] == abort_on:
+            raise OSError("client disconnected")
+
+    with pytest.raises(ClientDisconnect):
+        await app(scope, incoming.get, send)
+    stats = app.state.metrics.snapshot()
+    assert stats["active_requests"] == stats["active_streams"] == 0
+    assert router.closed == 1

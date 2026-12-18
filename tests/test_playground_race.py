@@ -1614,3 +1614,36 @@ async def test_non_stream_malformed_usage_is_not_internal_error(
         assert routing["completion_tokens_total"] == 0
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", [True, False])
+async def test_proxy_done_closes_wrapper_as_success(tmp_path, monkeypatch, race):
+    from nim_openai.model_proxy import ModelProxy
+
+    transport = LaneTransport()
+    winner = transport.add(LanePlan("winner", [content("winner"), DONE]))
+    winner.release.set()
+    if race:
+        transport.add(LanePlan("loser", [content("loser")]))
+    app = await make_race_app(tmp_path, monkeypatch, transport)
+    try:
+        if race:
+            await app.enable()
+        proxy = ModelProxy(app.backend)
+        name = "proxied/check"
+        await proxy.control({"action": "save", "config": {
+            "id": name, "targets": [{"model": KIMI}],
+        }})
+        response = await proxy.chat({
+            "model": name, "messages": [{"role": "user", "content": "check"}],
+        }, race_canary=True)
+        assert json.loads(response.body)["choices"][0]["message"]["content"] == "winner"
+        assert any(row["last_success_ts"] for row in app.backend._failure_state.values())
+        assert not any(app.backend._inflight.values())
+        if race:
+            stats = app.backend.playground_race_metrics()["models"][KIMI]
+            assert stats["completed_total"] == 1
+            assert stats["errors_total"] == stats["client_cancelled_total"] == 0
+    finally:
+        await app.close()

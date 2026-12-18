@@ -42,6 +42,7 @@ from .opencode_go_settings import (
 from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
+from .sse import complete_sse_events, sse_done
 from .probe import measure_stream, probe_headers, proxy_test
 
 log = logging.getLogger(__name__)
@@ -1039,7 +1040,7 @@ class RouterBackend:
         skew where business is balanced; overflow accounting uses ``_load``.
         ``avoid`` skips nodes a race already placed a lane on.
         """
-        sticky = self._affinity.get(key, (None, 0.0))[0]
+        sticky = None if proxy_test.get() else self._affinity.get(key, (None, 0.0))[0]
         pool = [
             name for name in candidates if not avoid or name not in avoid
         ]
@@ -1064,8 +1065,9 @@ class RouterBackend:
                 self._overflow_routes += 1
         self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
         self._note_reservation(chosen)
-        self._affinity[key] = (chosen, now)
-        self._routes_total += 1
+        if not proxy_test.get():
+            self._affinity[key] = (chosen, now)
+            self._routes_total += 1
         return chosen
 
     def _wake_waiter(self, model: str | None = None) -> None:
@@ -1653,6 +1655,8 @@ class RouterBackend:
             return 0
 
     def _record_usage(self, payload: Any) -> None:
+        if proxy_test.get():
+            return
         usage = payload.get("usage") if isinstance(payload, dict) else None
         if not isinstance(usage, dict):
             return
@@ -2064,13 +2068,18 @@ class RouterBackend:
                 async def stream():
                     error_text = None
                     completed = False
+                    pending = b""
                     try:
                         async for chunk in upstream.aiter_bytes():
                             if "@" in model:
                                 chunk = _restore_stream_model(chunk, model)
-                            sse_error = self._observe_sse(chunk)
-                            if sse_error and error_text is None:
-                                error_text = sse_error
+                            events, pending = complete_sse_events(pending + chunk)
+                            for event in events:
+                                sse_error = self._observe_sse(event)
+                                if sse_error and error_text is None:
+                                    error_text = sse_error
+                                if sse_done(event):
+                                    completed = True
                             yield chunk
                         completed = True
                     except asyncio.CancelledError:
@@ -2302,9 +2311,19 @@ class RouterBackend:
         return chosen, self.instances[chosen]
 
     async def _race_track_stream(self, model: str, stream: Any, status_code: int):
+        pending = b""
+        done = False
         try:
             async for chunk in stream:
+                frames, pending = complete_sse_events(pending + chunk)
+                done = done or any(sse_done(frame) for frame in frames)
                 yield chunk
+        except GeneratorExit as exc:
+            if done:
+                self._race_finish_status(model, status_code)
+            else:
+                self._race_finish_exception(model, exc)
+            raise
         except BaseException as exc:
             self._race_finish_exception(model, exc)
             raise
@@ -2312,6 +2331,8 @@ class RouterBackend:
             self._race_finish_status(model, status_code)
         finally:
             self._race_end(model)
+            if hasattr(stream, "aclose"):
+                await stream.aclose()
 
     def _race_begin(self, model: str) -> None:
         metrics = self._race_model_metrics(model)

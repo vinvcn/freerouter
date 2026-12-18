@@ -3427,3 +3427,14 @@ def test_image_http_security_and_management_routes(dash, monkeypatch) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_model_proxy_dashboard_navigation(dash):
+    html = dash.overview_page()
+    assert 'href="/model-proxy.html" title="模型代理"' in html
+    assert 'id="section-proxied"' in html
+    assert 'id="proxy-rows"' in html
+    assert '"/model-proxy.html?model=" + encodeURIComponent(config.id)' in html
+    page = (dash.NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_text()
+    assert 'href="/#section-proxied"' in page
+    assert "new URLSearchParams(location.search).get('model')" in page

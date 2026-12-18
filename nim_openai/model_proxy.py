@@ -87,6 +87,7 @@ class Health:
     failures: int = 0
     until: float = 0
     probing: bool = False
+    generation: int = 0
 
     def remaining(self):
         return max(0, math.ceil(self.until - time.monotonic()))
@@ -109,7 +110,7 @@ class Health:
             or stats.last_success <= (probe.get("checked_ts") or 0)
         ):
             return "不可用"
-        if probe.get("status") == "unknown" and not stats.last_success:
+        if probe.get("status", "unknown") == "unknown" and not stats.last_success:
             return "未知"
         return "正常"
 
@@ -209,6 +210,33 @@ def meaningful(chunk):
 
 def encode(chunk):
     return b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n"
+
+
+class ProxyStream(StreamingResponse):
+    """Own the primed route even before the downstream iterator starts."""
+
+    def __init__(self, output, route, usage):
+        super().__init__(output, media_type="text/event-stream")
+        self.route = route
+        self.proxy_usage = usage
+        self.on_close = None
+
+    async def close(self):
+        try:
+            await self.body_iterator.aclose()
+        finally:
+            try:
+                await self.route.aclose()
+            finally:
+                callback, self.on_close = self.on_close, None
+                if callback:
+                    callback()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close()
 
 
 class ModelProxy:
@@ -371,30 +399,39 @@ class ModelProxy:
             raise OpenAIError(
                 "Unknown proxy model", status_code=404, code="model_not_found"
             )
-        if not body.get("stream"):
-            body = {
-                **body,
-                "stream_options": {
-                    **(body.get("stream_options") or {}),
-                    "include_usage": True,
-                },
-            }
+        options = body.get("stream_options") or {}
+        include_usage = options.get("include_usage", False)
+        body = {**body, "stream_options": {**options, "include_usage": True}}
         stream = self.route(alias, body, kwargs, started)
         first = await anext(stream)
         if body.get("stream"):
 
+            stream_usage = {}
+
+            def visible(chunk):
+                if "usage" in chunk:
+                    if isinstance(chunk["usage"], dict):
+                        stream_usage.update(chunk["usage"])
+                    if not include_usage:
+                        if not chunk.get("choices"):
+                            return None
+                        chunk = {k: v for k, v in chunk.items() if k != "usage"}
+                return encode(chunk)
+
             async def output():
                 async with aclosing(stream):
-                    yield encode(first)
+                    if frame := visible(first):
+                        yield frame
                     try:
                         async for chunk in stream:
-                            yield encode(chunk)
+                            if frame := visible(chunk):
+                                yield frame
                     except OpenAIError as exc:
                         yield encode(exc.to_dict())
                         return
                     yield b"data: [DONE]\n\n"
 
-            return StreamingResponse(output(), media_type="text/event-stream")
+            return ProxyStream(output(), stream, stream_usage)
         async with aclosing(stream):
             chunks = [first] + [chunk async for chunk in stream]
         usage = next((x["usage"] for x in reversed(chunks) if x.get("usage")), None)
@@ -457,6 +494,7 @@ class ModelProxy:
                     if now >= deadline:
                         raise timeout()
                     probing = bool(h.until)
+                    generation = h.generation
                     h.probing = probing
                     if attempt:
                         stats.retries += 1
@@ -501,7 +539,9 @@ class ModelProxy:
                             raise OpenAIError(
                                 "Empty response", status_code=502, code="empty_response"
                             )
-                        h.failures = h.until = 0
+                        # A stream admitted before a trip cannot reset its cooldown.
+                        if h.generation == generation:
+                            h.failures = h.until = 0
                         for metric in (stats, total):
                             metric.record_success(usage, time.monotonic() - first)
                         return
@@ -522,12 +562,13 @@ class ModelProxy:
                             if isinstance(exc, TimeoutError)
                             else f"HTTP {status}"
                         )
-                        if committed and status < 500:
+                        if committed and status < 500 and status not in (408, 429):
                             raise OpenAIError(
                                 "Proxy stream interrupted", status_code=502
                             ) from exc
                         if status in (401, 403, 404):
                             if probing:
+                                h.generation += 1
                                 h.until = time.monotonic() + target.cooldown_seconds
                             log.warning(
                                 "Proxy target configuration error %s %s HTTP %s",
@@ -542,8 +583,15 @@ class ModelProxy:
                             raise OpenAIError(
                                 "Invalid target request", status_code=status
                             ) from exc
+                        if generation != h.generation:
+                            if committed:
+                                raise OpenAIError(
+                                    "Proxy stream interrupted", status_code=502
+                                ) from exc
+                            break
                         h.failures += 1
                         if probing or h.failures >= target.failure_threshold:
+                            h.generation += 1
                             h.until = time.monotonic() + target.cooldown_seconds
                             stats.trips += 1
                             total.trips += 1

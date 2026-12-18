@@ -21,7 +21,7 @@ from .config import Config
 from .drain import Barrier, evidence, tracked_task
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
-from .model_proxy import ModelProxy
+from .model_proxy import ModelProxy, ProxyStream
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
 from .sse import (
@@ -243,6 +243,13 @@ async def _open_stream_until_disconnect(
                     )
 
 
+async def _cancel_proxy_open(operation):
+    operation.cancel()
+    result, = await asyncio.gather(operation, return_exceptions=True)
+    if isinstance(result, ProxyStream):
+        await result.close()
+
+
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = _request_id(request)
     metrics: Metrics = request.app.state.metrics
@@ -418,19 +425,17 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     while not operation.done():
                         if await request.is_disconnected():
                             disconnected = True
-                            operation.cancel()
                             break
                         await asyncio.wait({operation}, timeout=_OPEN_STREAM_POLL_INTERVAL)
                     if disconnected:
-                        await asyncio.gather(operation, return_exceptions=True)
+                        await _cancel_proxy_open(operation)
                         _finish("cancelled", completed=False)
                         # The peer is gone. Finish ASGI normally so uvicorn does
                         # not log an application failure for a client abort.
                         return JSONResponse(None, status_code=499)
                     response = await operation
                 except asyncio.CancelledError:
-                    operation.cancel()
-                    await asyncio.gather(operation, return_exceptions=True)
+                    await _cancel_proxy_open(operation)
                     _finish("cancelled", completed=False)
                     raise
             else:
@@ -438,9 +443,19 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             if is_stream:
                 if isinstance(response, StreamingResponse):
                     original_stream = response.body_iterator
+                    proxy_usage = getattr(response, "proxy_usage", None)
+                    settled = False
+
+                    def settle_undelivered():
+                        # Sending headers can fail before tracked_stream starts.
+                        if not settled:
+                            _finish("cancelled", completed=False)
+
+                    if isinstance(response, ProxyStream):
+                        response.on_close = settle_undelivered
 
                     async def tracked_stream():
-                        nonlocal first_token_s
+                        nonlocal first_token_s, settled
                         error_text = None
                         final_usage = None
                         completed = False
@@ -479,6 +494,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                         finally:
                             if req.model.startswith("proxied/") and hasattr(original_stream, "aclose"):
                                 await original_stream.aclose()
+                                final_usage = proxy_usage or final_usage
+                            settled = True
                             _finish(
                                 "error" if error_text else "ok",
                                 usage=final_usage,

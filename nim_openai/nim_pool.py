@@ -1069,7 +1069,7 @@ class NimKeyPool:
                     code="model_not_found",
                 )
             if pinned is None:
-                index = await self._auto_select(base, self._session(body))
+                index = await self._auto_select(base, self._session(body), count=not proxy_test.get())
             else:
                 index = pinned
             leaf = self._leaf(base, index)

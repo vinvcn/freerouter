@@ -2962,6 +2962,16 @@ PAGE = """
   }
   @media (max-width: 650px) {
     th, td { padding: 8px 6px; font-size: 12px; }
+    #proxy-table thead { display: none; }
+    #proxy-table table, #proxy-table tbody { display: block; }
+    #proxy-rows tr { display: grid; grid-template-columns: repeat(4,minmax(0,1fr));
+                     border-bottom: 1px solid #30363d; padding: 10px; }
+    #proxy-rows td { border: none; padding: 3px; overflow-wrap: anywhere; }
+    #proxy-rows td:first-child { grid-column: span 3; font-size: 14px; }
+    #proxy-rows td:nth-child(2) { text-align: right; }
+    #proxy-rows td:nth-child(3) { grid-column: 1/-1; margin-bottom: 5px; }
+    #proxy-rows td:nth-child(n+3)::before { content: attr(data-label) " "; color: #8b949e; }
+    #proxy-rows td:nth-child(n+4)::before { display: block; }
     .metrics, .aggregate-trends .metrics { grid-template-columns: 1fr; }
     .metrics { gap: 12px; padding: 0 12px 14px; }
     .metrics > div { padding: 12px; }
@@ -3141,7 +3151,18 @@ PAGE = """
     NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
     直接调用沿用原路由，proxied/ 模型按配置顺序切换目标。</p>
   <div id="providers"></div>
-  <a class="nav-link" href="/model-proxy.html" id="proxy-summary">Proxied · 模型代理</a>
+  <section class="provider" id="section-proxied" aria-label="Proxied 模型代理">
+    <div class="provider-heading">
+      <div><h2>Proxied · 模型代理</h2><p class="sub" id="proxy-summary" role="status">正在读取代理状态…</p></div>
+      <div class="provider-actions"><a class="expand" href="/model-proxy.html">管理模型代理</a></div>
+    </div>
+    <div class="model-card table-wrap" id="proxy-table" hidden>
+      <table>
+        <thead><tr><th>代理模型</th><th>状态</th><th>主目标</th><th>累计请求</th><th>重试</th><th>切换</th><th>熔断</th></tr></thead>
+        <tbody id="proxy-rows"></tbody>
+      </table>
+    </div>
+  </section>
 
   <section class="provider image-provider" id="section-image-provider" aria-label="图片 Provider">
     <div class="provider-heading">
@@ -3171,19 +3192,47 @@ PAGE = """
 </div>
 </div>
 <script>
-    async function refreshProxySummary() {
-      try {
-        const {items} = await (await fetch('/api/model-proxy')).json();
-        const count = state => items.filter(i => i.status === state).length;
-        document.getElementById('proxy-summary').textContent =
-          'Proxied · 模型代理　' + items.length + ' 个　正常 ' + count('正常') +
-          '　降级 ' + count('降级') + '　不可用 ' + count('不可用');
-      } catch {}
+async function refreshProxySummary() {
+  const summary = document.getElementById("proxy-summary");
+  const table = document.getElementById("proxy-table");
+  try {
+    const response = await fetch("/api/model-proxy", {signal: AbortSignal.timeout(10000)});
+    if (!response.ok) throw Error();
+    const {items} = await response.json();
+    const rows = document.createDocumentFragment();
+    const counts = new Map();
+    for (const {config, status, stats} of items) {
+      counts.set(status, (counts.get(status) || 0) + 1);
+      const row = document.createElement("tr");
+      const link = document.createElement("a");
+      link.href = "/model-proxy.html?model=" + encodeURIComponent(config.id);
+      link.textContent = config.id;
+      row.insertCell().append(link);
+      const health = row.insertCell();
+      health.textContent = status;
+      health.style.color = ({"正常":"#56d364","降级":"#e3b341","不可用":"#ff8585"})[status] || "#a0afc0";
+      row.insertCell().textContent = config.targets.find(t => t.enabled)?.model || "—";
+      for (const key of ["requests","retries","switches","trips"]) {
+        row.insertCell().textContent = stats[key].toLocaleString();
+      }
+      const headings = table.querySelectorAll("th");
+      Array.from(row.cells).forEach((cell,i) => { cell.dataset.label = headings[i].textContent; });
+      rows.append(row);
     }
-    if (document.getElementById("proxy-summary")) {
-      refreshProxySummary();
-      setInterval(refreshProxySummary, 15000);
-    }
+    document.getElementById("proxy-rows").replaceChildren(rows);
+    table.hidden = items.length === 0;
+    summary.textContent = items.length
+      ? [items.length + " 个模型", ...Array.from(counts, ([s,n]) => s + " " + n)].join(" · ")
+      : "尚未创建代理模型";
+  } catch {
+    table.hidden = true;
+    summary.textContent = "代理状态暂时不可用";
+  }
+}
+if (document.getElementById("proxy-summary")) {
+  refreshProxySummary();
+  setInterval(refreshProxySummary, 15000);
+}
 
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",

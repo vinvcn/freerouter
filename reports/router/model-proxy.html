@@ -38,7 +38,7 @@ fieldset{background:#10161f}
 footer{justify-content:flex-end;position:sticky;bottom:-24px;padding-bottom:16px;background:#161b22}
 @media(max-width:600px){fieldset .grow{flex-basis:80%}fieldset .actions{gap:7px}body{margin:16px auto}button{padding:6px 9px}article,fieldset,dialog{padding:12px}footer{bottom:-12px}}
 </style>
-<a href="/">← 全局概览</a>
+<a href="/#section-proxied">← 返回主 Dashboard</a>
 <header><h1>模型代理 <small>Proxied</small></h1><button class="primary" id="create">＋ 创建代理模型</button></header>
 <div id="counts"></div>
 <div class="actions"><input id="search" placeholder="搜索模型、描述或目标" aria-label="搜索"><select id="filter" aria-label="状态"></select><button id="refresh">刷新</button><small id="updated"></small></div>
@@ -181,6 +181,8 @@ async function runTest(single){
   output.textContent='命中 '+target+'　重试 '+stats.retries+'　切换 '+stats.switches+'　首 Token '+stats.ttft_ms+' ms\n'+JSON.stringify(message,null,2);
  }catch(e){output.textContent=e.message}
 }
+const selected = new URLSearchParams(location.search).get('model');
+if(selected) $('#search').value=selected;
 $('#create').onclick=()=>openEditor();
 $('#close').onclick=()=>dialog.close();
 $('#add').onclick=()=>addTarget();
@@ -188,7 +190,11 @@ $('#test').onclick=()=>runTest();
 $('#refresh').onclick=()=>load();
 $('#filter').onchange=$('#search').oninput=render;
 form.onsubmit=e=>{e.preventDefault();load({action:'save',original,config:config()})};
-load();
+load().then(()=>{
+ if(!selected)return;
+ const details=[...document.querySelectorAll('main details')].find(d=>d.dataset.id===selected);
+ if(details)details.open=true;
+});
 setInterval(()=>{if(!dialog.open&&!document.hidden)load()},10000);
 </script>
 </html>
