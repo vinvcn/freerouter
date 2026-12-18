@@ -413,11 +413,20 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             if req.model.startswith("proxied/"):
                 proxy = request.app.state.model_proxy
                 operation = tracked_task(proxy.chat(body, **options))
+                disconnected = False
                 try:
                     while not operation.done():
                         if await request.is_disconnected():
-                            raise asyncio.CancelledError
+                            disconnected = True
+                            operation.cancel()
+                            break
                         await asyncio.wait({operation}, timeout=_OPEN_STREAM_POLL_INTERVAL)
+                    if disconnected:
+                        await asyncio.gather(operation, return_exceptions=True)
+                        _finish("cancelled", completed=False)
+                        # The peer is gone. Finish ASGI normally so uvicorn does
+                        # not log an application failure for a client abort.
+                        return JSONResponse(None, status_code=499)
                     response = await operation
                 except asyncio.CancelledError:
                     operation.cancel()

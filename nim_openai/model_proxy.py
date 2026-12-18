@@ -91,7 +91,7 @@ class Health:
     def remaining(self):
         return max(0, math.ceil(self.until - time.monotonic()))
 
-    def status(self, target, catalog, probe, stats):
+    def status(self, target, catalog, probe, stats, limited):
         if not target.enabled:
             return "已停用"
         if target.model not in catalog:
@@ -100,6 +100,8 @@ class Health:
             return "冷却"
         if self.probing:
             return "试探中"
+        if target.model in limited:
+            return "限流中"
         if self.until:
             return "待试探"
         if probe.get("status") == "unhealthy" and (
@@ -252,6 +254,8 @@ class ModelProxy:
 
     def snapshot(self, catalog):
         probes = getattr(self.backend, "_probe_snapshot", dict)()
+        pool = getattr(self.backend, "nim_pool", None)
+        limited = pool.rate_limited_targets() if pool is not None else set()
         items = []
         for a in self.aliases.values():
             rows = []
@@ -260,7 +264,7 @@ class ModelProxy:
                 key = a.id, t.model
                 h = self.health.get(key, Health())
                 stats = self.stats.get(key, Stats())
-                status = h.status(t, catalog, probes.get(t.model, {}), stats)
+                status = h.status(t, catalog, probes.get(t.model, {}), stats, limited)
                 if t.enabled:
                     enabled.append(status)
                 rows.append(

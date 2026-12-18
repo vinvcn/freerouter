@@ -294,3 +294,60 @@ async def test_failed_recovery_and_disabled_target():
     with pytest.raises(OpenAIError) as err:
         await p.chat(BODY)
     assert err.value.status_code == 503 and len(r.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_dashboard_tracks_pool_limits_and_recovery_before_breaker_trips():
+    from nim_openai.nim_pool import NimKeyPool
+
+    router = Router()
+    pool = router.nim_pool = NimKeyPool(Config(), ["one", "two"], models=[A])
+    pinned = f"{A}@{pool.accounts[0]}"
+    router.available.append(pinned)
+    proxy = await setup(router)
+    await proxy.control(
+        {
+            "action": "save",
+            "config": {"id": "proxied/pinned", "targets": [{"model": pinned}]},
+        }
+    )
+    pool._record_rate_limit(A, 0)
+    auto, fixed = (await proxy.control(None))["items"]
+    assert auto["status"] == "正常"
+    assert fixed["status"] == "不可用"
+    assert fixed["rows"][0]["status"] == "限流中"
+
+    pool._record_rate_limit(A, 1)
+    auto, fixed = (await proxy.control(None))["items"]
+    assert auto["status"] == "降级"
+    assert auto["rows"][0]["failures"] == 0
+    assert auto["rows"][0]["status"] == "限流中"
+
+    pool._record_success(A, 0)
+    assert all(
+        item["status"] == "正常" for item in (await proxy.control(None))["items"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_settles_without_asgi_exception(monkeypatch):
+    from starlette.requests import Request
+
+    router = Router("wait")
+    app = create_app(Config(), backend=router)
+    proxy = app.state.model_proxy
+    await proxy.control({"action": "save", "config": config()})
+
+    async def disconnected(request):
+        await asyncio.wait_for(router.entered.wait(), 1)
+        return True
+
+    monkeypatch.setattr(Request, "is_disconnected", disconnected)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        result = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+    assert result.status_code == 499
+    assert router.calls == [A] and router.closed == 1
+    assert proxy.health[NAME, A].failures == 0
+    assert proxy.stats[NAME, None].retries == 0

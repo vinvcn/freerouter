@@ -561,6 +561,20 @@ class NimKeyPool:
         leaf = self._leaves.get((model, index))
         return leaf is None or leaf.rate_limit_state == "available"
 
+    def rate_limited_targets(self) -> set[str]:
+        """Public IDs without an available account, including pinned aliases."""
+        limited = set()
+        for model in self.models:
+            available = False
+            for index, label in enumerate(self.accounts):
+                if self._available(model, index):
+                    available = True
+                else:
+                    limited.add(f"{model}@{label}")
+            if self.accounts and not available:
+                limited.add(model)
+        return limited
+
     def _pool_exhausted(self, model: str) -> OpenAIError:
         if not self.keys:
             return OpenAIError(
