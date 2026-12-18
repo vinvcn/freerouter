@@ -149,6 +149,10 @@ class OpenCodeGoBackend:
         leaf.prompt += prompt
         leaf.completion += completion
         leaf.cached += cached
+        leaf.record_direct(
+            prompt_tokens_total=prompt, completion_tokens_total=completion,
+            cached_tokens_total=cached,
+        )
 
     def _commit_usage(
         self, base: str, usage: Any, *, started: float,
@@ -184,8 +188,10 @@ class OpenCodeGoBackend:
         if ok and ttft_s is not None:
             leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
             leaf.ttft_samples += 1
+            leaf.record_direct(ttft_ms_total=max(0.0, ttft_s) * 1000, ttft_samples_total=1)
         if not ok:
             leaf.errors += 1
+            leaf.record_direct(errors_total=1)
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
 
@@ -244,6 +250,7 @@ class OpenCodeGoBackend:
 
     def _release(self, base: str) -> None:
         self._leaves[base].inflight = max(0, self._leaves[base].inflight - 1)
+        self._leaves[base].record_direct(inflight=-1)
 
     async def forward(
         self,
@@ -261,6 +268,7 @@ class OpenCodeGoBackend:
             started = time.perf_counter()
         leaf = self._leaves[base]
         leaf.inflight += 1
+        leaf.record_direct(inflight=1, requests_total=1)
         if not proxy_test.get():
             leaf.requests += 1
         public_model = str(body.get("model") or base)
@@ -510,6 +518,7 @@ class OpenCodeGoBackend:
         now = time.time()
         return {
             "inflight": leaf.inflight,
+            "direct": dict(leaf.direct),
             "prompt_tokens_total": leaf.prompt,
             "completion_tokens_total": leaf.completion,
             "cached_tokens_total": leaf.cached,

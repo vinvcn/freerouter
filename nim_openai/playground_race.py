@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .drain import tracked_task
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
+from .probe import wrapper_origin_headers
 from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 
 log = logging.getLogger(__name__)
@@ -314,10 +315,10 @@ class PlaygroundRace:
             lane.cm = self.router._get_client().stream(
                 "POST", lane.inst["url"] + "/v1/chat/completions",
                 json=self.payload,
-                headers=(
-                    {"x-request-id": self.request_id}
-                    if self.request_id else None
-                ),
+                headers={
+                    **wrapper_origin_headers(),
+                    **({"x-request-id": self.request_id} if self.request_id else {}),
+                } or None,
             )
             lane.closed = False
             try:

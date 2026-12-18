@@ -15,6 +15,14 @@ import httpx
 
 # Only the local admin test runs in this context. It never comes from a client header.
 proxy_test = ContextVar("proxy_test", default=False)
+# Internal dispatch only. Unlike a test, a proxy attempt uses ordinary routing,
+# capacity, affinity, rate limiting and provider accounting.
+proxy_attempt = ContextVar("proxy_attempt", default=False)
+
+
+def wrapper_origin_headers() -> dict[str, str]:
+    return {"x-nim-traffic-origin": "proxied"} if proxy_attempt.get() else {}
+
 
 _PROBE_HEADER = "x-nim-monitor-probe"
 _TIMING_HEADER = "x-nim-timings"

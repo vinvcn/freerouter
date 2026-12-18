@@ -253,6 +253,14 @@ async def _cancel_proxy_open(operation):
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = _request_id(request)
     metrics: Metrics = request.app.state.metrics
+    # Only the local wrapper hop accepts origin metadata. It never bypasses
+    # admission, authentication, or the wrapper's full resource counters.
+    router = getattr(request.app.state.backend, "is_router", False)
+    proxied = bool(
+        not router and request.client and request.client.host in ("127.0.0.1", "::1")
+        and request.headers.get("x-nim-traffic-origin") == "proxied"
+    )
+    counters = (metrics,) if router or proxied else (metrics, request.app.state.direct_metrics)
     started = time.perf_counter()
     first_token_s: float | None = None
     is_stream = False
@@ -330,10 +338,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         )
         _log_release(final_status, usage, queue_wait_ms)
         if final_status == "cancelled":
-            metrics.record_cancel(
-                stream=is_stream,
-                duration_s=time.perf_counter() - started,
-            )
+            for counter in counters:
+                counter.record_cancel(
+                    stream=is_stream,
+                    duration_s=time.perf_counter() - started,
+                )
             return
         ptok, ctok, rtok = _usage_tokens(usage)
         router_stream = is_stream and getattr(backend, "is_router", False)
@@ -344,18 +353,19 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         # streams recorded prompt/reasoning deltas; router streams did not.
         prompt_tokens = ptok if not is_stream or router_stream else 0
         reasoning_tokens = rtok if not is_stream or router_stream else 0
-        metrics.record_end(
-            stream=is_stream,
-            status=status,
-            duration_s=time.perf_counter() - started,
-            ttft_s=first_token_s if completed else None,
-            request_completion_tokens=ctok if completion_known else None,
-            usage_known=completion_known,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=ctok if not is_stream or router_stream else 0,
-            reasoning_tokens=reasoning_tokens,
-            error=error,
-        )
+        for counter in counters:
+            counter.record_end(
+                stream=is_stream,
+                status=status,
+                duration_s=time.perf_counter() - started,
+                ttft_s=first_token_s if completed else None,
+                request_completion_tokens=ctok if completion_known else None,
+                usage_known=completion_known,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=ctok if not is_stream or router_stream else 0,
+                reasoning_tokens=reasoning_tokens,
+                error=error, proxied=proxied,
+            )
 
     try:
         backend: Backend = request.app.state.backend
@@ -396,7 +406,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 )
             request_counted = True
         elif not monitor_probe:
-            metrics.record_start(stream=is_stream)
+            for counter in counters:
+                counter.record_start(stream=is_stream)
             request_counted = True
 
         log.info(
@@ -593,11 +604,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     return
                 ptok, ctok, rtok = _usage_tokens(handle.usage)
                 if (ptok, ctok, rtok) != (seen_ptok, seen_ctok, seen_rtok):
-                    metrics.record_tokens(
-                        prompt_delta=max(0, ptok - seen_ptok),
-                        completion_delta=max(0, ctok - seen_ctok),
-                        reasoning_delta=max(0, rtok - seen_rtok),
-                    )
+                    for counter in counters:
+                        counter.record_tokens(
+                            prompt_delta=max(0, ptok - seen_ptok),
+                            completion_delta=max(0, ctok - seen_ctok),
+                            reasoning_delta=max(0, rtok - seen_rtok),
+                        )
                     seen_ptok, seen_ctok, seen_rtok = ptok, ctok, rtok
 
             try:
@@ -1046,6 +1058,8 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
         payload["maintenance"] = backend.maintenance.snapshot()
+    else:
+        payload["direct"] = request.app.state.direct_metrics.snapshot()
     # Local wrapper admission state: slots in use and requests waiting for one.
     queue_snapshot = getattr(backend, "queue_snapshot", None)
     if callable(queue_snapshot):
@@ -1182,6 +1196,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     app.state.backend = backend
     app.state.model_proxy = ModelProxy(backend, cfg.model_proxy_file if getattr(backend, "is_router", False) else None)
     app.state.metrics = Metrics()
+    app.state.direct_metrics = Metrics()
     app.state.probe_timings = {}
     app.state.openapi = build_openapi(cfg)
     return app

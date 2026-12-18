@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .adapter import ChatRequest, aggregate_chunks
 from .errors import OpenAIError
-from .probe import proxy_test
+from .probe import proxy_attempt, proxy_test
 from .proxy_metrics import ProxyHistory, ProxyRequest, bucket_step, summarize
 from .sse import complete_sse_events, payload_has_token
 
@@ -132,6 +132,16 @@ def timeout():
     )
 
 
+async def _target_call(operation):
+    # A stream may be opened, consumed and closed in three different tasks.
+    # Never keep a context token across a yield to the downstream consumer.
+    token = proxy_attempt.set(True)
+    try:
+        return await operation
+    finally:
+        proxy_attempt.reset(token)
+
+
 async def events(response, alias):
     """Read complete frames, including those split across transport chunks."""
     if response.status_code >= 400:
@@ -153,7 +163,11 @@ async def events(response, alias):
     buf = b""
     source = response.body_iterator
     try:
-        async for chunk in source:
+        iterator = aiter(source)
+        while True:
+            chunk = await _target_call(anext(iterator, None))
+            if chunk is None:
+                break
             buf += chunk if isinstance(chunk, bytes) else chunk.encode()
             frames, buf = complete_sse_events(buf)
             for frame in frames:
@@ -199,7 +213,7 @@ async def events(response, alias):
         raise OpenAIError("Incomplete stream", status_code=502)
     finally:
         if hasattr(source, "aclose"):
-            await source.aclose()
+            await _target_call(source.aclose())
 
 
 def meaningful(chunk):
@@ -533,10 +547,12 @@ class ModelProxy:
                         async with asyncio.timeout(
                             min(cutoff, deadline) - now
                         ) as timer:
-                            response = await self.backend.proxy_chat(
-                                {**body, "model": target.model, "stream": True},
-                                started=time.perf_counter(),
-                                **kwargs,
+                            response = await _target_call(
+                                self.backend.proxy_chat(
+                                    {**body, "model": target.model, "stream": True},
+                                    started=time.perf_counter(),
+                                    **kwargs,
+                                )
                             )
                             async with aclosing(events(response, a.id)) as source:
                                 async for chunk in source:

@@ -43,7 +43,7 @@ from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
 from .sse import complete_sse_events, sse_done
-from .probe import measure_stream, probe_headers, proxy_test
+from .probe import measure_stream, probe_headers, proxy_attempt, proxy_test, wrapper_origin_headers
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +201,8 @@ class RouterBackend:
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
+        self._direct_overflow = 0
+        self._direct_prompt = self._direct_cached = 0
         self.playground_race_settings = PlaygroundRaceSettings(
             getattr(cfg, "playground_race_settings_file", "")
         )
@@ -1063,6 +1065,8 @@ class RouterBackend:
                 and self._load(sticky) >= self._capacity(sticky)
             ):
                 self._overflow_routes += 1
+                if not proxy_attempt.get():
+                    self._direct_overflow += 1
         self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
         self._note_reservation(chosen)
         if not proxy_test.get():
@@ -1660,15 +1664,19 @@ class RouterBackend:
         usage = payload.get("usage") if isinstance(payload, dict) else None
         if not isinstance(usage, dict):
             return
-        self._prompt_tokens_total += self._token_count(usage.get("prompt_tokens"))
+        prompt = self._token_count(usage.get("prompt_tokens"))
+        self._prompt_tokens_total += prompt
+        if not proxy_attempt.get():
+            self._direct_prompt += prompt
         self._completion_tokens_total += self._token_count(
             usage.get("completion_tokens")
         )
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict):
-            self._cached_tokens_total += self._token_count(
-                details.get("cached_tokens")
-            )
+            cached = self._token_count(details.get("cached_tokens"))
+            self._cached_tokens_total += cached
+            if not proxy_attempt.get():
+                self._direct_cached += cached
 
     def _observe_sse(self, chunk: bytes) -> str | None:
         error: str | None = None
@@ -1750,6 +1758,11 @@ class RouterBackend:
             "routes_total": self._routes_total,
             "sticky_routes": self._sticky_routes,
             "overflow_routes": self._overflow_routes,
+            "direct": {
+                "overflow_routes": self._direct_overflow,
+                "prompt_tokens_total": self._direct_prompt,
+                "cached_tokens_total": self._direct_cached,
+            },
             "queued_now": self._queued_now,
             "queue_waits_total": self._queue_waits_total,
             "queue_wait_samples_total": self._queue_wait_samples_total,
@@ -1981,6 +1994,8 @@ class RouterBackend:
             if payload.get("stream"):
                 try:
                     options = {}
+                    if proxy_attempt.get():
+                        options["headers"] = wrapper_origin_headers()
                     if proxy_test.get() and inst.get("probe_key"):
                         options["headers"] = probe_headers(
                             inst["probe_key"], uuid.uuid4().hex,
@@ -2279,6 +2294,8 @@ class RouterBackend:
         before: tuple[dict[tuple[str, str], tuple[str, float]], int, int, int],
         selected: list[str],
     ) -> None:
+        if not proxy_attempt.get():
+            self._direct_overflow -= self._overflow_routes - before[3]
         self._affinity, self._routes_total, self._sticky_routes, self._overflow_routes = before
         for name in selected:
             # A rollback restores tentative reservations; it does not free
@@ -2438,6 +2455,8 @@ class RouterBackend:
             lane.sticky = False
         if lane.overflow:
             self._overflow_routes -= 1
+            if not proxy_attempt.get():
+                self._direct_overflow -= 1
             lane.overflow = False
         if lane.route_counted:
             lane.route_counted = False

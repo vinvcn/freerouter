@@ -24,6 +24,7 @@ import logging
 import math
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
-from .probe import proxy_test, empty_measurement, upstream_error_text
+from .probe import proxy_attempt, proxy_test, empty_measurement, upstream_error_text
 from .request_metrics import (
     add_request_metrics,
     empty_request_metrics,
@@ -125,6 +126,7 @@ class _Leaf:
     """Counters for one (model, account) pair."""
 
     __slots__ = (
+        "direct",
         "inflight",
         "prompt",
         "completion",
@@ -150,7 +152,12 @@ class _Leaf:
         "success_generation",
     )
 
+    def record_direct(self, **increments):
+        if not proxy_attempt.get() and not proxy_test.get():
+            self.direct.update(increments)
+
     def __init__(self) -> None:
+        self.direct = Counter(ttft_ms_total=0, ttft_samples_total=0)
         self.inflight = 0
         self.prompt = 0
         self.completion = 0
@@ -890,6 +897,7 @@ class NimKeyPool:
     def _release(self, model: str, index: int, leaf: _Leaf | None = None) -> None:
         leaf = leaf or self._leaf(model, index)
         leaf.inflight = max(0, leaf.inflight - 1)
+        leaf.record_direct(inflight=-1)
 
     def _record_usage(
         self, model: str, index: int, usage: Any, leaf: _Leaf | None = None,
@@ -904,6 +912,10 @@ class NimKeyPool:
         leaf.prompt += prompt
         leaf.completion += completion
         leaf.cached += cached
+        leaf.record_direct(
+            prompt_tokens_total=prompt, completion_tokens_total=completion,
+            cached_tokens_total=cached,
+        )
 
     def _commit_usage(
         self, model: str, index: int, usage: Any, *, started: float,
@@ -937,8 +949,10 @@ class NimKeyPool:
         if ok and ttft_s is not None:
             leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
             leaf.ttft_samples += 1
+            leaf.record_direct(ttft_ms_total=max(0.0, ttft_s) * 1000, ttft_samples_total=1)
         if not ok:
             leaf.errors += 1
+            leaf.record_direct(errors_total=1)
             leaf.last_error = error or "upstream error"
             leaf.last_error_ts = time.time()
 
@@ -1078,6 +1092,7 @@ class NimKeyPool:
             request_epoch = leaf.rate_limit_epoch
             request_success_generation = leaf.success_generation
             leaf.inflight += 1
+            leaf.record_direct(inflight=1, requests_total=1)
             if not proxy_test.get():
                 leaf.requests += 1
             api_key = self.keys[index]
@@ -1301,6 +1316,7 @@ class NimKeyPool:
         now = time.time()
         return {
             "inflight": leaf.inflight,
+            "direct": dict(leaf.direct),
             "prompt_tokens_total": leaf.prompt,
             "completion_tokens_total": leaf.completion,
             "cached_tokens_total": leaf.cached,

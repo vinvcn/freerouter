@@ -3434,10 +3434,59 @@ def test_model_proxy_dashboard_navigation(dash):
     assert 'href="/model-proxy.html" title="模型代理"' in html
     assert 'id="section-proxied"' in html
     assert 'id="proxy-rows"' in html
-    assert 'row.id = "proxy-aggregate"' in html
+    assert "proxy-aggregate" not in html
+    assert "全局聚合仅统计直连请求" in html
     assert 'fetch("/api/model-proxy?window="+seconds' in html
     assert "目标命中占比" in html and "尝试放大倍数" in html
     assert '"/model-proxy.html?model=" + encodeURIComponent(config.id)' in html
     page = (dash.NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_text()
     assert 'href="/#section-proxied"' in page
     assert "new URLSearchParams(location.search).get('model')" in page
+
+
+@pytest.mark.parametrize("window", [300, 172800])
+def test_global_aggregate_excludes_proxy_attempts(dash, monkeypatch, window):
+    now = 600001.0
+    monkeypatch.setattr(dash.time, "time", lambda: now)
+    model = "nim/test"
+    scope = f"nim|{model}|account-1"
+    dash.router_state["routing"] = {
+        "nim": {
+            "configured": True, "models": [model],
+            "models_state": {model: {"accounts": {"account-1": {}}}},
+        },
+    }
+    dash.record_traffic(scope, now - 5, {"direct": {"ttft_ms_total": 0}}, 10)
+    raw = {
+        "requests_total": 3, "errors_total": 2, "inflight": 1,
+        "prompt_tokens_total": 30, "cached_tokens_total": 20,
+        "ttft_ms_total": 123, "ttft_samples_total": 1, "direct": {},
+    }
+    dash.record_traffic(scope, now - 3, raw, 12)
+    event = {
+        "provider": "nim", "account": "account-1", "model": model,
+        "start_ts": now - 4, "end_ts": now - 3, "first_token_ts": now - 3.9,
+        "status": "ok", "stream": True, "completion_tokens": 10,
+    }
+    dash.set_usage_events_available(True)
+    dash.record_usage_event({**event, "proxied": True})
+    data = dash.api_stats(window)
+    assert data["providers"][0]["metrics"]["requests_window"] == 3
+    for metrics in (data["metrics"], data["providers"][0]["direct_metrics"]):
+        assert metrics["requests_window"] == metrics["errors_window"] == 0
+        assert metrics["inflight"] == metrics["ttft_samples"] == 0
+        assert metrics["cache_rate"] is None and not metrics["series"]["ttft"]
+        assert metrics["tokens_window"] == {"input": 0, "output": 0, "cached": 0}
+    direct = {
+        "requests_total": 1, "prompt_tokens_total": 6, "cached_tokens_total": 3,
+        "ttft_ms_total": 100, "ttft_samples_total": 1,
+    }
+    dash.record_traffic(scope, now - 1, {**raw, "direct": direct}, 14)
+    dash.record_usage_event({**event, "completion_tokens": 4})
+    data = dash.api_stats(window)
+    assert data["totals"]["tps_10s"] == 0.4
+    for metrics in (data["metrics"], data["providers"][0]["direct_metrics"]):
+        assert metrics["requests_window"] == metrics["ttft_samples"] == 1
+        assert metrics["ttft_ms"] == 100
+        assert metrics["cache_rate"] == 0.5
+        assert metrics["tokens_window"] == {"input": 6, "output": 4, "cached": 3}

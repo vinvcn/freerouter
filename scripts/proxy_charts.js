@@ -3,31 +3,6 @@ let proxyWindow = null;
 let proxyRequest = null;
 const proxyFactor = n => n == null ? "–" : n.toFixed(2) + "×";
 const proxySeconds = n => n == null ? "–" : fmtTtftMs(n * 1000);
-const proxyTokens = m => {
-  const {input, output} = m.tokens_window;
-  return input == null || output == null ? "–" : fmtTokens(input + output);
-};
-
-function proxyAggregate() {
-  if (!document.getElementById("section-proxied") || state.openTrends) return;
-  const rows = document.getElementById("aggregate-rows");
-  let row = rows.querySelector("#proxy-aggregate");
-  if (!row) {
-    row = rows.insertRow();
-    row.id = "proxy-aggregate";
-  }
-  const m = proxyWindow?.seconds === windowSeconds() ? proxyWindow.metrics : null;
-  row.innerHTML = `<td><a class="name" href="#section-proxied">Proxied ↘</a><br>
-    <span class="sub">代理流量已计入底层，不重复加总</span></td>
-    <td class="num"><strong>${fmt(m?.tps_window)}</strong></td>
-    <td class="num">${fmtInt(m?.inflight)}<br><span class="sub">客户端请求</span></td>
-    <td class="num">${fmtPct(m?.cache_rate)}</td>
-    <td class="num">–</td>
-    <td class="num"><strong>${m ? proxyTokens(m) : "–"}</strong><br>
-      <span class="sub">${fmtTokens(m?.tokens_window.input)} / ${fmtTokens(m?.tokens_window.output)}</span></td>
-    <td class="num">${fmtInt(m?.requests_window)} / ${fmtInt(m?.errors_window)}</td>`;
-}
-
 function proxyCells(m, target, parent) {
   const s = m.series;
   const base = {liveBucket:true,bucketS:m.bucket_s,asOf:m.as_of,allowSingle:true, chartLabel:`最近 ${windowLabel()} · 每桶 ${m.bucket_s}s`};
@@ -198,5 +173,4 @@ async function refreshProxySummary(data) {
     clearTimeout(timer);
     if(proxyRequest?.controller===controller)proxyRequest=null;
   }
-  proxyAggregate();
 }
