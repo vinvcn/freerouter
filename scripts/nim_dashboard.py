@@ -3079,6 +3079,9 @@ PAGE = """
     </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
+    <a class="nav-link" href="/model-proxy.html" title="模型代理">
+      <span class="nav-icon">P</span><span class="nav-label">模型代理</span>
+    </a>
     <span class="nav-section-label">图片 Provider</span>
     <a class="nav-link" href="/images" title="Playground Images">
       <span class="nav-icon" aria-hidden="true">I</span><span class="nav-label">Playground Images</span>
@@ -3136,8 +3139,10 @@ PAGE = """
   </section>
   <p class="hint">同一会话尽量走同一节点 / 账号；活动节点有空位时优先，满后才唤醒冻结节点；
     NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
-    上游错误原样返回，Provider、账号与节点之间都不自动转移。</p>
+    直接调用沿用原路由，proxied/ 模型按配置顺序切换目标。</p>
   <div id="providers"></div>
+  <a class="nav-link" href="/model-proxy.html" id="proxy-summary">Proxied · 模型代理</a>
+
   <section class="provider image-provider" id="section-image-provider" aria-label="图片 Provider">
     <div class="provider-heading">
       <div><h2>图片 Provider</h2><p class="sub">独立 Images API；不折算为文本 TPS、缓存命中率或 Tokens</p></div>
@@ -3166,6 +3171,20 @@ PAGE = """
 </div>
 </div>
 <script>
+    async function refreshProxySummary() {
+      try {
+        const {items} = await (await fetch('/api/model-proxy')).json();
+        const count = state => items.filter(i => i.status === state).length;
+        document.getElementById('proxy-summary').textContent =
+          'Proxied · 模型代理　' + items.length + ' 个　正常 ' + count('正常') +
+          '　降级 ' + count('降级') + '　不可用 ' + count('不可用');
+      } catch {}
+    }
+    if (document.getElementById("proxy-summary")) {
+      refreshProxySummary();
+      setInterval(refreshProxySummary, 15000);
+    }
+
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",
       NIM_TTFT_COLOR = "#b392f0", PG_TTFT_COLOR = "#e2c9ff",
@@ -5706,6 +5725,7 @@ NIM_UPSTREAM_TO_PUBLIC = {
     upstream: public for public, (upstream, _) in NIM_SETTINGS_ROUTES.items()
 }
 PROTECTED_POST_ROUTES = {
+    "/api/model-proxy",
     "/api/playground-race/settings",
     "/api/smoke",
     "/api/smoke/cancel",
@@ -6023,6 +6043,13 @@ class Handler(BaseHTTPRequestHandler):
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
+        elif path == "/model-proxy.html":
+            body = (NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_bytes()
+            ctype = "text/html; charset=utf-8"
+        elif path == "/api/model-proxy":
+            status, result = _router_settings_action(None, "/control/model-proxy", 10)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
         elif path == "/api/nim/settings":
             status, result = nim_settings_action(None)
             body = json.dumps(result).encode("utf-8")
@@ -6103,6 +6130,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
         if path not in {
+            "/api/model-proxy",
             "/api/control/models",
             "/api/playground-race/settings",
             "/api/smoke",
@@ -6164,7 +6192,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if path == "/api/playground-race/settings":
+                if path == "/api/model-proxy":
+                    status, result = _router_settings_action(payload, "/control/model-proxy", 300)
+                elif path == "/api/playground-race/settings":
                     status, result = playground_race_action(
                         payload, "/control/playground-race/settings",
                     )

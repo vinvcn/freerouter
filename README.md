@@ -1,5 +1,21 @@
 # NVIDIA Playground / NIM OpenAI-compatible router
 
+## Model proxy
+
+In the router Dashboard, open **模型代理** (`/model-proxy.html`), create a
+name, and select internal models in priority order. Use the resulting
+`proxied/<name>` ID with the same Chat Completions endpoint. The router can
+retry and switch targets until the first meaningful output. The default
+180-second wait budget covers all attempts. Set it to zero to apply only
+the per-attempt timeout. Manual tests send a short request to the selected
+upstream and can consume provider quota.
+
+The router CLI stores configuration and cumulative statistics in
+`~/.local/share/nim-openai/model-proxy.json`. Override the path with
+`--model-proxy-file` or `NIM_MODEL_PROXY_FILE`. Restarting clears live
+circuit breakers. See [模型代理 V1](docs/model-proxy.md) for behavior and
+acceptance cases.
+
 ## Isolated image provider (this worktree)
 
 The Images worktrees include a separate Playground Images API,

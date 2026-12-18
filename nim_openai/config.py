@@ -102,6 +102,7 @@ class Config:
     opencode_go_settings_file: str = os.environ.get(
         "NIM_OPENCODE_GO_SETTINGS_FILE", ""
     )
+    model_proxy_file: str = os.environ.get("NIM_MODEL_PROXY_FILE", "")
     # Per-model manual Playground request-racing settings.
     playground_race_settings_file: str = os.environ.get(
         "NIM_PLAYGROUND_RACE_SETTINGS_FILE", ""

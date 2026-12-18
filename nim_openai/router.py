@@ -42,7 +42,7 @@ from .opencode_go_settings import (
 from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
-from .probe import measure_stream, probe_headers
+from .probe import measure_stream, probe_headers, proxy_test
 
 log = logging.getLogger(__name__)
 
@@ -1976,7 +1976,13 @@ class RouterBackend:
                 payload["stream_options"] = stream_options
             if payload.get("stream"):
                 try:
-                    cm = client.stream("POST", url, json=payload)
+                    options = {}
+                    if proxy_test.get() and inst.get("probe_key"):
+                        options["headers"] = probe_headers(
+                            inst["probe_key"], uuid.uuid4().hex,
+                            timeout=self.cfg.nim_probe_timeout_s,
+                        )
+                    cm = client.stream("POST", url, json=payload, **options)
                     upstream = await cm.__aenter__()
                 except BaseException as exc:
                     if isinstance(exc, httpx.TimeoutException):

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模型代理 · Proxied</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;font:15px/1.65 system-ui,sans-serif;background:#0d1117;color:#e6edf3}
+body{width:min(1120px,94%);margin:34px auto}
+a,code{color:#79c0ff;text-decoration:none}
+header,.line,.actions,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.line{justify-content:space-between}
+h1,h2,h3,p{margin:6px 0}
+small,.muted,label{color:#a0afc0}
+button,input,select{padding:7px 12px;font:inherit;color:inherit;background:#212b37;border:1px solid #384553;border-radius:7px;max-width:100%}
+input,select{background:#0d1117;color:#e6edf3}
+button,summary{cursor:pointer}
+button:hover,summary:hover{color:#79c0ff;border-color:#79c0ff}
+button.primary{background:#238636;color:white;border-color:#319744}
+button.danger,#error{color:#ff8585}
+button:disabled{opacity:.5}
+#counts{display:flex;gap:12px;margin:24px 0;flex-wrap:wrap}
+#counts div,article,fieldset,dialog{background:#161b22;border:1px solid #303d4c;border-radius:12px}
+#counts div{padding:14px 18px;flex:1;min-width:105px}
+b{font-size:24px;display:block;font-variant-numeric:tabular-nums}
+article,fieldset{margin:14px 0;padding:18px;min-width:0;overflow-wrap:anywhere}
+summary{font-weight:600;padding:6px 0}
+.target,footer{border-top:1px solid #303d4c;padding-top:14px;margin-top:14px}
+p,pre{overflow-wrap:anywhere;white-space:pre-wrap}
+dialog{width:min(790px,96%);padding:24px;color:inherit}
+dialog::backdrop{background:#05080dc9}
+label{display:block;margin:8px 0}
+label input:not([type=checkbox]){display:block;width:100%}
+.grow{flex:1;min-width:150px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+fieldset{background:#10161f}
+.drag{cursor:grab;color:#79c0ff}
+footer{justify-content:flex-end;position:sticky;bottom:-24px;padding-bottom:16px;background:#161b22}
+@media(max-width:600px){fieldset .grow{flex-basis:80%}fieldset .actions{gap:7px}body{margin:16px auto}button{padding:6px 9px}article,fieldset,dialog{padding:12px}footer{bottom:-12px}}
+</style>
+<a href="/">← 全局概览</a>
+<header><h1>模型代理 <small>Proxied</small></h1><button class="primary" id="create">＋ 创建代理模型</button></header>
+<div id="counts"></div>
+<div class="actions"><input id="search" placeholder="搜索模型、描述或目标" aria-label="搜索"><select id="filter" aria-label="状态"></select><button id="refresh">刷新</button><small id="updated"></small></div>
+<p id="error" role="alert"></p>
+<main></main>
+<dialog>
+<form>
+<div class="line"><h2 id="title"></h2><button type="button" id="close">关闭</button></div>
+<div class="line"><code>proxied/</code><input class="grow" id="alias" required placeholder="team-a/coding/fast" aria-label="模型名称"><label><input id="enabled" type="checkbox"> 启用</label></div>
+<label>描述<input id="description"></label>
+<details id="advanced"><summary>高级配置</summary><label>总等待预算（秒，0 表示关闭）<input type="number" min="0" step="any" required id="budget"></label><small>所有尝试共享此预算，收到首个有效响应后停止计时。</small></details>
+<div class="line target"><h3>代理目标</h3><button type="button" id="add">＋ 添加目标</button></div>
+<small>按从上到下的顺序尝试，可拖动或使用上下箭头排序。</small>
+<datalist id="catalog"></datalist>
+<div id="targets"></div>
+<pre id="result" role="status"></pre>
+<footer><button type="button" id="test">测试代理</button><button class="primary" type="submit">保存</button></footer>
+</form>
+</dialog>
+<script>
+const $ = s => document.querySelector(s);
+const dialog = $('dialog'), form = $('form'), targets = $('#targets');
+const states = {'全部':'#79c0ff','正常':'#56d364','降级':'#e3b341','不可用':'#ff8585','未知':'#b392f0','已停用':'#9aaaba'};
+const fields = {
+ max_retries:['最大重试次数',1,0,1],
+ retry_interval_seconds:['重试间隔 (秒)',1,0],
+ failure_threshold:['连续失败阈值',3,1,1],
+ cooldown_seconds:['冷却时间 (秒)',60,0.001],
+ first_response_timeout_seconds:['首响应超时 (秒)',60,0.001]
+};
+let items=[], original=null, dragging=null, version=0, saving=false;
+const esc = value => String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const stamp = t => t ? new Date(t*1000).toLocaleString() : '—';
+const badge = s => '<span style="color:'+(states[s]||'#e3b341')+'">● '+esc(s)+'</span>';
+for(const s in states) $('#filter').add(new Option(s,s));
+async function api(data){
+ const r=await fetch('/api/model-proxy',data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
+ const value=await r.json();
+ if(!r.ok || value.error) throw Error(value.error?.message||value.error||r.status);
+ return value;
+}
+async function load(data){
+ if(saving)return;
+ saving=!!data;
+ const id=++version;
+ try{
+  const value=await api(data);
+  if(id!==version)return;
+  items=value.items;
+  $('#catalog').innerHTML=value.models.map(m=>'<option value="'+esc(m)+'"></option>').join('');
+  $('#updated').textContent='更新于 '+new Date().toLocaleTimeString();
+  $('#error').textContent='';
+  render();
+  if(data)dialog.close();
+ }catch(e){$(dialog.open?'#result':'#error').textContent=e.message}
+ finally{if(id===version)saving=false}
+}
+function metrics(s){
+ const rate=s.requests?(100*s.successes/s.requests).toFixed(1)+'%':'—';
+ return '<p class="muted">请求 '+s.requests+'　成功率 '+rate+'　重试 '+s.retries+'　切换 '+s.switches+
+ '　熔断 '+s.trips+'　Token '+s.tokens+'　最近首 Token '+(s.ttft_ms??'—')+' ms　TPS '+(s.tps??'—')+
+ '</p><small>最近成功 '+stamp(s.last_success)+'　最近失败 '+esc(s.error||'—')+'</small>';
+}
+function render(){
+ const expanded=new Set([...document.querySelectorAll('main details[open]')].map(x=>x.dataset.id));
+ $('#counts').innerHTML=Object.keys(states).map(s=>'<div>'+badge(s)+'<b>'+items.filter(x=>s==='全部'||x.status===s).length+'</b></div>').join('');
+ const filter=$('#filter').value,q=$('#search').value.trim().toLowerCase();
+ $('main').replaceChildren();
+ items.forEach(({config:c,status,stats,rows})=>{
+  if(filter!=='全部'&&filter!==status)return;
+  if(![c.id,c.description,...c.targets.map(t=>t.model)].join(' ').toLowerCase().includes(q))return;
+  const node=document.createElement('article');
+  node.innerHTML='<div class="line"><h3><code>'+esc(c.id)+'</code>　'+badge(status)+'</h3><div class="actions"><button>编辑</button><button>复制</button><button>'+(c.enabled?'停用':'启用')+'</button><button class="danger">删除</button></div></div><p>'+esc(c.description)+'</p>'+metrics(stats)+'<details><summary>目标与优先级 · '+rows.length+'</summary></details>';
+  const [edit,copy,toggle,remove]=node.querySelectorAll('button');
+  edit.onclick=()=>openEditor(c);
+  copy.onclick=()=>openEditor({...c,id:c.id+'-copy'},true);
+  toggle.onclick=()=>load({action:'save',original:c.id,config:{...c,enabled:!c.enabled}});
+  remove.onclick=()=>{if(confirm('确认删除 '+c.id+'？'))load({action:'delete',original:c.id})};
+  const details=node.querySelector('details');
+  details.dataset.id=c.id;
+  details.open=expanded.has(c.id);
+  rows.forEach((row,i)=>{
+   const t=c.targets[i],div=document.createElement('div');
+   div.className='target';
+   div.innerHTML='<div class="line"><span>'+(i+1)+'　'+esc(t.model)+'　'+badge(row.status)+'　连续失败 '+row.failures+'/'+t.failure_threshold+(row.remaining?'　剩余 '+row.remaining+' 秒':'')+'</span><button>清零并解除冷却</button></div>'+metrics(row.stats);
+   div.querySelector('button').onclick=()=>load({action:'reset',original:c.id,model:t.model});
+   details.append(div);
+  });
+  $('main').append(node);
+ });
+ if(!$('main').children.length)$('main').innerHTML='<article>'+(items.length?'没有匹配的代理模型':'还没有代理模型。创建一个名称并选择内部目标，即可开始使用。')+'</article>';
+}
+function addTarget(t={}){
+ const row=document.createElement('fieldset');
+ row.innerHTML='<div class="actions"><span class="drag" draggable="true">⠿</span><input class="grow" list="catalog" required aria-label="目标模型" placeholder="搜索内部模型" value="'+esc(t.model)+'"><label><input type="checkbox" '+(t.enabled===false?'':'checked')+'> 启用</label><button type="button" aria-label="上移">↑</button><button type="button" aria-label="下移">↓</button><button type="button">测试</button><button type="button">移除</button></div>'+
+ '<details><summary>重试与熔断策略</summary><div class="grid">'+Object.entries(fields).map(([k,[label,v,min,step]])=>'<label>'+label+'<input type="number" name="'+k+'" required min="'+min+'" step="'+(step||'any')+'" value="'+(t[k]??v)+'"></label>').join('')+'</div></details>';
+ const [up,down,test,remove]=row.querySelectorAll('button');
+ up.onclick=()=>row.previousElementSibling?.before(row);
+ down.onclick=()=>row.nextElementSibling?.after(row);
+ remove.onclick=()=>{if(targets.childElementCount>1)row.remove()};
+ test.onclick=()=>runTest(row);
+ row.ondragstart=()=>dragging=row;
+ row.ondragend=()=>dragging=null;
+ row.ondragover=e=>e.preventDefault();
+ row.ondrop=e=>{
+  e.preventDefault();
+  if(!dragging||dragging===row)return;
+  if(dragging.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)row.after(dragging);
+  else row.before(dragging);
+ };
+ targets.append(row);
+}
+function openEditor(c={id:'proxied/',targets:[{}]},copy=false){
+ original=copy?null:c.id==='proxied/'?null:c.id;
+ $('#title').textContent=original?'编辑代理模型':'创建代理模型';
+ $('#alias').value=c.id.slice(8);
+ $('#enabled').checked=c.enabled!==false;
+ $('#budget').value=c.wait_budget_seconds??180;
+ $('#description').value=c.description||'';
+ $('#advanced').open=false;
+ $('#result').textContent='';
+ targets.replaceChildren();
+ c.targets.forEach(addTarget);
+ dialog.showModal();
+}
+function config(single){
+ return {id:'proxied/'+($('#alias').value.trim()||(single?'test':'')),enabled:$('#enabled').checked,
+ description:$('#description').value,wait_budget_seconds:$('#budget').valueAsNumber,
+ targets:(single?[single]:[...targets.children]).map(row=>({
+ model:row.querySelector('input').value.trim(),enabled:!!single||row.querySelector('[type=checkbox]').checked,
+ ...Object.fromEntries([...row.querySelectorAll('[name]')].map(input=>[input.name,input.valueAsNumber]))
+ }))};
+}
+async function runTest(single){
+ if(!single&&!form.reportValidity())return;
+ const output=$('#result');
+ output.textContent='正在测试…';
+ try{
+  const {target,stats,message}=await api({action:'test',original,config:config(single)});
+  output.textContent='命中 '+target+'　重试 '+stats.retries+'　切换 '+stats.switches+'　首 Token '+stats.ttft_ms+' ms\n'+JSON.stringify(message,null,2);
+ }catch(e){output.textContent=e.message}
+}
+$('#create').onclick=()=>openEditor();
+$('#close').onclick=()=>dialog.close();
+$('#add').onclick=()=>addTarget();
+$('#test').onclick=()=>runTest();
+$('#refresh').onclick=()=>load();
+$('#filter').onchange=$('#search').oninput=render;
+form.onsubmit=e=>{e.preventDefault();load({action:'save',original,config:config()})};
+load();
+setInterval(()=>{if(!dialog.open&&!document.hidden)load()},10000);
+</script>
+</html>

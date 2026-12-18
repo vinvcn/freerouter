@@ -8,9 +8,13 @@ import hmac
 import json
 import secrets
 import time
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
+
+# Only the local admin test runs in this context. It never comes from a client header.
+proxy_test = ContextVar("proxy_test", default=False)
 
 _PROBE_HEADER = "x-nim-monitor-probe"
 _TIMING_HEADER = "x-nim-timings"

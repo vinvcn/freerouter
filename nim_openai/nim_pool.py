@@ -32,7 +32,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
-from .probe import empty_measurement, upstream_error_text
+from .probe import proxy_test, empty_measurement, upstream_error_text
 from .request_metrics import (
     add_request_metrics,
     empty_request_metrics,
@@ -896,7 +896,7 @@ class NimKeyPool:
         first_token_s: float | None, stream: bool, status: str,
         leaf: _Leaf | None = None, account: str | None = None,
     ) -> None:
-        if not isinstance(usage, dict):
+        if proxy_test.get() or not isinstance(usage, dict):
             return
         self._record_usage(model, index, usage, leaf=leaf)
         if self.usage_events is not None:
@@ -917,6 +917,8 @@ class NimKeyPool:
         self, model: str, index: int, *, ok: bool, error: str | None,
         ttft_s: float | None = None, leaf: _Leaf | None = None,
     ) -> None:
+        if proxy_test.get():
+            return
         leaf = leaf or self._leaf(model, index)
         if ok and ttft_s is not None:
             leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
@@ -1062,7 +1064,8 @@ class NimKeyPool:
             request_epoch = leaf.rate_limit_epoch
             request_success_generation = leaf.success_generation
             leaf.inflight += 1
-            leaf.requests += 1
+            if not proxy_test.get():
+                leaf.requests += 1
             api_key = self.keys[index]
         public_model = str(body.get("model") or base)
         payload = dict(body)

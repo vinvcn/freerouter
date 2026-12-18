@@ -21,6 +21,7 @@ from .config import Config
 from .drain import Barrier, evidence, tracked_task
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
+from .model_proxy import ModelProxy
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
 from .sse import (
@@ -88,7 +89,7 @@ async def models_endpoint(request: Request) -> JSONResponse:
         _check_auth(request)
         backend: Backend = request.app.state.backend
         return JSONResponse(
-            {"object": "list", "data": await backend.models()},
+            {"object": "list", "data": await backend.models() + request.app.state.model_proxy.entries()},
             headers={"x-request-id": request_id},
         )
     except OpenAIError as exc:
@@ -402,14 +403,29 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
-            response = await backend.proxy_chat(
-                body,
+            options = dict(
                 started=started,
                 session=request.headers.get("x-opencode-session"),
                 race_canary=None if monitor_probe
                 else request.headers.get("x-nim-race-canary") == "1",
                 request_id=request_id,
             )
+            if req.model.startswith("proxied/"):
+                proxy = request.app.state.model_proxy
+                operation = tracked_task(proxy.chat(body, **options))
+                try:
+                    while not operation.done():
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError
+                        await asyncio.wait({operation}, timeout=_OPEN_STREAM_POLL_INTERVAL)
+                    response = await operation
+                except asyncio.CancelledError:
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
+                    _finish("cancelled", completed=False)
+                    raise
+            else:
+                response = await backend.proxy_chat(body, **options)
             if is_stream:
                 if isinstance(response, StreamingResponse):
                     original_stream = response.body_iterator
@@ -452,6 +468,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             error_text = f"{type(exc).__name__}: {exc}"
                             raise
                         finally:
+                            if req.model.startswith("proxied/") and hasattr(original_stream, "aclose"):
+                                await original_stream.aclose()
                             _finish(
                                 "error" if error_text else "ok",
                                 usage=final_usage,
@@ -734,6 +752,27 @@ def _router_for_settings(request: Request) -> Backend | JSONResponse:
         return JSONResponse({"ok": False, "error": "router backend required"}, 400)
     return backend
 
+
+
+async def model_proxy_endpoint(request: Request) -> JSONResponse:
+    denied = _maintenance_control_allowed(request)
+    if denied:
+        return JSONResponse({"error": denied}, 403)
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    try:
+        data = await request.json() if request.method == "POST" else None
+        if isinstance(data, dict) and data.get("action") == "test" and backend.maintenance.enabled:
+            return JSONResponse({"error": "维护期间无法测试"}, 503)
+        result = await request.app.state.model_proxy.control(data)
+        return JSONResponse(result, headers={"cache-control": "no-store"})
+    except (ValueError, TypeError, KeyError) as exc:
+        return JSONResponse({"error": str(exc)}, 400)
+    except OSError:
+        return JSONResponse({"error": "无法保存代理配置"}, 500)
+    except OpenAIError as exc:
+        return _error_response(exc, _request_id(request))
 
 
 async def nim_settings_endpoint(request: Request) -> JSONResponse:
@@ -1069,6 +1108,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     app = Starlette(
         routes=[
             Route("/", index_endpoint, methods=["GET"]),
+            Route("/control/model-proxy", model_proxy_endpoint, methods=["GET", "POST"]),
             Route("/v1/models", models_endpoint, methods=["GET"]),
             Route("/v1/chat/completions", chat_endpoint, methods=["POST"]),
             Route("/healthz", health_endpoint, methods=["GET"]),
@@ -1109,6 +1149,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     app.add_middleware(Barrier, role=app.state.drain_role)
     app.state.cfg = cfg
     app.state.backend = backend
+    app.state.model_proxy = ModelProxy(backend, cfg.model_proxy_file if getattr(backend, "is_router", False) else None)
     app.state.metrics = Metrics()
     app.state.probe_timings = {}
     app.state.openapi = build_openapi(cfg)

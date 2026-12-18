@@ -19,7 +19,7 @@ from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
 from .nim_pool import _Leaf
 from .opencode_go_settings import OpenCodeGoSettings, public_model
-from .probe import empty_measurement, measure_stream, upstream_error_text
+from .probe import proxy_test, empty_measurement, measure_stream, upstream_error_text
 from .request_metrics import (
     add_request_metrics,
     request_metric_sample,
@@ -154,7 +154,7 @@ class OpenCodeGoBackend:
         self, base: str, usage: Any, *, started: float,
         first_token_s: float | None, stream: bool, status: str,
     ) -> None:
-        if not isinstance(usage, dict):
+        if proxy_test.get() or not isinstance(usage, dict):
             return
         self._record_usage(base, usage)
         if self.usage_events is not None:
@@ -178,6 +178,8 @@ class OpenCodeGoBackend:
         error: str | None,
         ttft_s: float | None = None,
     ) -> None:
+        if proxy_test.get():
+            return
         leaf = self._leaves[base]
         if ok and ttft_s is not None:
             leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
@@ -259,7 +261,8 @@ class OpenCodeGoBackend:
             started = time.perf_counter()
         leaf = self._leaves[base]
         leaf.inflight += 1
-        leaf.requests += 1
+        if not proxy_test.get():
+            leaf.requests += 1
         public_model = str(body.get("model") or base)
         payload = dict(body)
         payload["model"] = base.removeprefix("opencode-go/")
