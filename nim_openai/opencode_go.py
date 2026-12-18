@@ -139,20 +139,7 @@ class OpenCodeGoBackend:
     # -- accounting ------------------------------------------------------
 
     def _record_usage(self, base: str, usage: Any) -> None:
-        if not isinstance(usage, dict):
-            return
-        prompt = int(usage.get("prompt_tokens") or 0)
-        completion = int(usage.get("completion_tokens") or 0)
-        details = usage.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or 0)
-        leaf = self._leaves[base]
-        leaf.prompt += prompt
-        leaf.completion += completion
-        leaf.cached += cached
-        leaf.record_direct(
-            prompt_tokens_total=prompt, completion_tokens_total=completion,
-            cached_tokens_total=cached,
-        )
+        self._leaves[base].record_usage(usage)
 
     def _commit_usage(
         self, base: str, usage: Any, *, started: float,
@@ -185,15 +172,7 @@ class OpenCodeGoBackend:
         if proxy_test.get():
             return
         leaf = self._leaves[base]
-        if ok and ttft_s is not None:
-            leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
-            leaf.ttft_samples += 1
-            leaf.record_direct(ttft_ms_total=max(0.0, ttft_s) * 1000, ttft_samples_total=1)
-        if not ok:
-            leaf.errors += 1
-            leaf.record_direct(errors_total=1)
-            leaf.last_error = error or "upstream error"
-            leaf.last_error_ts = time.time()
+        leaf.record_result(ok, error, ttft_s)
 
     # -- forwarding ------------------------------------------------------
 

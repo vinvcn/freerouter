@@ -177,7 +177,7 @@ async function runTest(single){
  const output=$('#result');
  output.textContent='正在测试…';
  try{
-  const {target,stats,message}=await api({action:'test',original,config:config(single)});
+  const {target,stats,message}=await api({action:'test',original,single_target:!!single,config:config(single)});
   output.textContent='命中 '+target+'　重试 '+stats.retries+'　切换 '+stats.switches+'　首 Token '+stats.ttft_ms+' ms\n'+JSON.stringify(message,null,2);
  }catch(e){output.textContent=e.message}
 }

@@ -168,8 +168,7 @@ class Metrics:
                 )
                 if usage_known:
                     add_request_metrics(self._request_metrics, request_sample)
-                    if proxied:
-                        request_sample["proxied"] = True
+                    request_sample["proxied"] = proxied
                     self._request_metric_events.record(request_sample, end_ts=now)
             self._events.append(
                 {

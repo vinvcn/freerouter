@@ -8,7 +8,7 @@ import logging
 import math
 import time
 from contextlib import aclosing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -90,6 +90,29 @@ class Health:
     probing: bool = False
     generation: int = 0
     tripped_at: float | None = None
+    missing: bool = False
+
+    def cooldown(self, seconds, *, missing=False, trip=False):
+        self.generation += 1
+        now = time.monotonic()
+        self.until = now + seconds
+        self.missing = missing
+        if trip and self.tripped_at is None:
+            self.tripped_at = now
+
+    def recovered(self, generation):
+        # A response admitted before a newer cooldown cannot clear it.
+        if generation != self.generation:
+            return None
+        elapsed = (
+            time.monotonic() - self.tripped_at
+            if self.probing and self.tripped_at is not None
+            else None
+        )
+        self.tripped_at = None
+        self.missing = False
+        self.failures = self.until = 0
+        return elapsed
 
     def remaining(self):
         return max(0, math.ceil(self.until - time.monotonic()))
@@ -97,7 +120,7 @@ class Health:
     def status(self, target, catalog, probe, stats, limited):
         if not target.enabled:
             return "已停用"
-        if target.model not in catalog:
+        if target.model not in catalog or (self.missing and self.remaining()):
             return "目标不存在"
         if self.remaining():
             return "冷却"
@@ -295,7 +318,13 @@ class ModelProxy:
         ]
 
     async def catalog(self):
-        return {m["id"] for m in await self.backend.models()}
+        catalog = {m["id"] for m in await self.backend.models()}
+        # Once the local catalog confirms a 404, it controls re-admission.
+        for (_, model), health in self.health.items():
+            if health.missing and model not in catalog:
+                health.missing = False
+                health.until = 0
+        return catalog
 
     def snapshot(self, catalog):
         probes = getattr(self.backend, "_probe_snapshot", dict)()
@@ -379,6 +408,13 @@ class ModelProxy:
             if action == "test":
                 probe = ModelProxy(self.backend)
                 probe.aliases[a.id] = a.model_copy(update={"enabled": True})
+                # An explicit single-target check can diagnose a cooling target.
+                # A whole-proxy check starts from a copy of the live route state.
+                if not data.get("single_target"):
+                    for target in a.targets:
+                        health = self.health.get((name or a.id, target.model))
+                        if health is not None:
+                            probe.health[a.id, target.model] = replace(health)
                 token = proxy_test.set(True)
                 try:
                     response = await probe.chat(
@@ -488,19 +524,21 @@ class ModelProxy:
             result["choices"][0]["message"]["refusal"] = refusal
         return JSONResponse(result)
 
-    async def route(self, a, body, kwargs, request_start):
-        total = self.stats.setdefault((a.id, None), Stats())
+    async def route(self, alias, body, kwargs, request_start):
+        total = self.stats.setdefault((alias.id, None), Stats())
         total.requests += 1
-        tracking = ProxyRequest(self.history, a)
+        tracking = ProxyRequest(self.history, alias)
         started = time.monotonic()
         elapsed = (
             time.perf_counter() - request_start if request_start is not None else 0
         )
         started -= max(0, elapsed)
-        deadline = started + (a.wait_budget_seconds or math.inf)
+        deadline = started + (alias.wait_budget_seconds or math.inf)
         try:
             async with asyncio.timeout(
-                max(0, deadline - time.monotonic()) if a.wait_budget_seconds else None
+                max(0, deadline - time.monotonic())
+                if alias.wait_budget_seconds
+                else None
             ):
                 catalog = await self.catalog()
             if time.monotonic() >= deadline:
@@ -508,28 +546,28 @@ class ModelProxy:
             candidates = [
                 (
                     t,
-                    self.health.setdefault((a.id, t.model), Health()),
-                    self.stats.setdefault((a.id, t.model), Stats()),
+                    self.health.setdefault((alias.id, t.model), Health()),
+                    self.stats.setdefault((alias.id, t.model), Stats()),
                 )
-                for t in a.targets
+                for t in alias.targets
                 if t.enabled and t.model in catalog
             ]
             attempted = False
-            for target, h, stats in candidates:
+            for target, health, stats in candidates:
                 for attempt in range(target.max_retries + 1):
-                    if h.remaining() or h.probing:
+                    if health.remaining() or health.probing:
                         break
                     if attempt:
                         async with asyncio.timeout(max(0, deadline - time.monotonic())):
                             await asyncio.sleep(target.retry_interval_seconds)
-                        if h.remaining() or h.probing:
+                        if health.remaining() or health.probing:
                             break
                     now = time.monotonic()
                     if now >= deadline:
                         raise timeout()
-                    probing = bool(h.until)
-                    generation = h.generation
-                    h.probing = probing
+                    probing = bool(health.until)
+                    generation = health.generation
+                    health.probing = probing
                     if attempt:
                         stats.retries += 1
                         total.retries += 1
@@ -554,7 +592,7 @@ class ModelProxy:
                                     **kwargs,
                                 )
                             )
-                            async with aclosing(events(response, a.id)) as source:
+                            async with aclosing(events(response, alias.id)) as source:
                                 async for chunk in source:
                                     if isinstance(chunk.get("usage"), dict):
                                         usage = chunk["usage"]
@@ -577,13 +615,7 @@ class ModelProxy:
                             raise OpenAIError(
                                 "Empty response", status_code=502, code="empty_response"
                             )
-                        # A stream admitted before a trip cannot reset its cooldown.
-                        recovery = None
-                        if h.generation == generation:
-                            if probing and h.tripped_at is not None:
-                                recovery = time.monotonic() - h.tripped_at
-                            h.tripped_at = None
-                            h.failures = h.until = 0
+                        recovery = health.recovered(generation)
                         tracking.success(attempt, recovery)
                         for metric in (stats, total):
                             metric.record_success(usage, time.monotonic() - first)
@@ -613,12 +645,15 @@ class ModelProxy:
                                 "Proxy stream interrupted", status_code=502
                             ) from exc
                         if status in (401, 403, 404):
-                            if probing:
-                                h.generation += 1
-                                h.until = time.monotonic() + target.cooldown_seconds
+                            if generation == health.generation and (
+                                probing or status == 404
+                            ):
+                                health.cooldown(
+                                    target.cooldown_seconds, missing=status == 404
+                                )
                             log.warning(
                                 "Proxy target configuration error %s %s HTTP %s",
-                                a.id,
+                                alias.id,
                                 target.model,
                                 status,
                             )
@@ -629,18 +664,15 @@ class ModelProxy:
                             raise OpenAIError(
                                 "Invalid target request", status_code=status
                             ) from exc
-                        if generation != h.generation:
+                        if generation != health.generation:
                             if committed:
                                 raise OpenAIError(
                                     "Proxy stream interrupted", status_code=502
                                 ) from exc
                             break
-                        h.failures += 1
-                        if probing or h.failures >= target.failure_threshold:
-                            h.generation += 1
-                            h.until = time.monotonic() + target.cooldown_seconds
-                            if h.tripped_at is None:
-                                h.tripped_at = time.monotonic()
+                        health.failures += 1
+                        if probing or health.failures >= target.failure_threshold:
+                            health.cooldown(target.cooldown_seconds, trip=True)
                             tracking.trip()
                             stats.trips += 1
                             total.trips += 1
@@ -648,16 +680,18 @@ class ModelProxy:
                             raise OpenAIError(
                                 "Proxy stream interrupted", status_code=502
                             ) from exc
-                        if h.until:
+                        if health.until:
                             break
                     finally:
                         if probing:
-                            h.probing = False
+                            health.probing = False
                         tracking.end_attempt(usage)
             headers = None
-            if candidates and all(h.remaining() for _, h, _ in candidates):
+            if candidates and all(health.remaining() for _, health, _ in candidates):
                 headers = {
-                    "Retry-After": str(min(h.remaining() for _, h, _ in candidates))
+                    "Retry-After": str(
+                        min(health.remaining() for _, health, _ in candidates)
+                    )
                 }
             if not attempted:
                 total.error = "无可用目标"

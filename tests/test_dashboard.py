@@ -3490,3 +3490,22 @@ def test_global_aggregate_excludes_proxy_attempts(dash, monkeypatch, window):
         assert metrics["ttft_ms"] == 100
         assert metrics["cache_rate"] == 0.5
         assert metrics["tokens_window"] == {"input": 6, "output": 4, "cached": 3}
+
+
+def test_split_router_excludes_unclassified_wrappers_from_overview(dash):
+    dash.state.update(alpha=fake_entry("alpha"), beta=fake_entry("beta"))
+    dash.router_state["routing"] = {"direct": {}}
+    now = time.time()
+    for name, inst in dash.state.items():
+        model = inst["config"].get("model", dash.DEFAULT_MODEL)
+        dash.record_traffic(
+            f"playground|{model}|{name}", now - 1,
+            {"requests_total": 3, "active_streams": 2, "completion_tokens_total": 9},
+            10, wrapper=True, baseline=False,
+        )
+    data = dash.api_stats(300)
+    assert data["window"]["unclassified_nodes"] == 2
+    assert data["totals"]["active_streams"] == data["totals"]["tps_10s"] == 0
+    assert data["metrics"]["requests_window"] == 0
+    assert data["providers"][-1]["metrics"]["requests_window"] == 6
+    assert data["providers"][-1]["direct_metrics"]["requests_window"] == 0

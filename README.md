@@ -17,7 +17,9 @@ circuit breakers. The main Dashboard aggregate table and trends count only
 direct traffic. The separate Proxied section tracks client requests and attempts.
 Provider details retain actual load, including forwarded calls. Upgrade the
 Playground wrappers alongside the router and Dashboard so each wrapper reports
-direct traffic separately. The router stores rolling numeric aggregates for up to
+direct traffic separately. The router connects to wrappers over loopback.
+The aggregate excludes older wrappers without traffic origin data and reports
+their count during an upgrade. The router stores rolling numeric aggregates for up to
 48 hours alongside the configuration in `<model-proxy-file>.history.sqlite3`.
 History starts with the first recorded request after upgrade. See [模型代理 V1](docs/model-proxy.md) for behavior and
 acceptance cases.

@@ -2203,7 +2203,7 @@ def global_tps_history(instances: list[dict], now: float) -> list[list[float]]:
     return timeline
 
 
-def direct_history(history):
+def direct_history(history, *, split=False):
     """Use the same window functions for the aggregate, including P90 and TPS.
 
     Older sources without a direct series predate the split. Replace each
@@ -2219,6 +2219,10 @@ def direct_history(history):
         }
     for index in (7, 11):
         direct[index] = tuple(e for e in history[index] if not e.get("proxied"))
+    if split:
+        # Old wrapper events have no origin marker, including those retained
+        # across an upgrade. Never infer direct traffic from those samples.
+        direct[11] = tuple(e for e in direct[11] if e.get("proxied") is False)
     return tuple(direct)
 
 
@@ -2285,7 +2289,13 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     total_tps_10s = 0.0
     total_tps_60s = 0.0
     total_active = 0
-    for inst in instances:
+    split = "direct" in (routing or {}) or "direct:playground" in history[2]
+    unclassified = {
+        inst["name"] for inst in instances
+        if split and inst["metrics"] and "direct" not in inst["metrics"]
+    }
+    classified = [inst for inst in instances if inst["name"] not in unclassified]
+    for inst in classified:
         raw = inst["metrics"] or {}
         direct = raw.get("direct", raw)
         wins = direct.get("windows") or {}
@@ -2521,8 +2531,9 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     # providers' own cached tokens (node rows carry cached_tokens = 0, so
     # they must stay out of the denominator).
     global_cache_from = api_scopes + ["playground"]
-    global_scopes = pg_scopes + api_scopes
-    overview = direct_history(history)
+    direct_pg = [s for s in pg_scopes if not split or "direct:" + s in scope_started]
+    global_scopes = direct_pg + api_scopes
+    overview = direct_history(history, split=split)
     _usage_events = overview[7]
 
     def direct_window(scopes, cache_from=None):
@@ -2532,7 +2543,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     direct_providers = {
         "nim": direct_window(nim_scopes),
         "opencode-go": direct_window(go_scopes),
-        "playground": direct_window(pg_scopes, ["playground"]),
+        "playground": direct_window(direct_pg, ["playground"]),
     }
     total_tps_10s += _usage_window(api_scopes, now - 10, now, _usage_events) / 10
     total_tps_60s += _usage_window(api_scopes, now - 60, now, _usage_events) / 60
@@ -2619,6 +2630,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "seconds": int(window), "label": WINDOW_OPTIONS[window],
             "bucket_s": int(chart_bucket_s(window)),
             "coverage_s": global_metrics["coverage_s"],
+            "unclassified_nodes": len(unclassified),
         },
         "totals": {
             "tps_10s": round(total_tps_10s, 3),
@@ -2632,7 +2644,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             ),
         },
         "instances": instances,
-        "global_tps_history": global_tps_history(instances, now),
+        "global_tps_history": global_tps_history(classified, now),
         "router": routing,
         "control": control,
         "race_settings": race_settings,
@@ -5062,6 +5074,8 @@ function update(data) {
       : w.coverage_s + 1 < w.seconds
         ? `本次进程已积累 ${formatCoverage(w.coverage_s)}，未积累部分不计为零`
         : `已覆盖完整 ${w.label}`;
+  if (w.unclassified_nodes) document.getElementById("window-coverage").textContent +=
+    ` · ${w.unclassified_nodes} 个节点未区分直连流量，已从全局聚合排除`;
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
   refreshProxySummary(data);

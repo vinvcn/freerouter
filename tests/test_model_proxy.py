@@ -602,3 +602,49 @@ async def test_proxy_rolling_usage_and_expiry(monkeypatch):
     now += 172800
     assert not await history.window(172800)
     history.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_missing_target_skipped_until_catalog_returns():
+    router = Router(404, "ok", "ok", "ok", "ok")
+    proxy = await setup(router)
+    await proxy.chat(BODY)
+    await proxy.chat(BODY)
+    assert router.calls == [A, B, B]
+    item = (await proxy.control(None))["items"][0]
+    assert item["rows"][0]["status"] == "目标不存在"
+    assert item["stats"]["trips"] == item["rows"][0]["failures"] == 0
+    router.available = [B]
+    await proxy.chat(BODY)
+    router.available = [A, B]
+    await proxy.chat(BODY)
+    assert router.calls == [A, B, B, B, A]
+
+
+@pytest.mark.asyncio
+async def test_runtime_404_rechecks_stale_catalog_after_cooldown():
+    router = Router(404, "ok", "ok")
+    proxy = await setup(router)
+    await proxy.chat(BODY)
+    health = proxy.health[NAME, A]
+    health.until = time.monotonic() - 1
+    await proxy.chat(BODY)
+    assert router.calls == [A, B, A]
+    assert not health.missing and not health.until
+
+
+@pytest.mark.asyncio
+async def test_proxy_test_honours_cooldown_but_single_target_is_independent():
+    router = Router(503, "ok", "ok", "ok")
+    proxy = await setup(router, failure_threshold=1)
+    await proxy.chat(BODY)
+    health = proxy.health[NAME, A]
+    before = (health.failures, health.until, health.generation)
+    test = {"action": "test", "original": NAME, "config": config()}
+    assert (await proxy.control(test))["target"] == B
+    test["single_target"] = True
+    test["config"]["targets"] = [{"model": A}]
+    assert (await proxy.control(test))["target"] == A
+    assert router.calls == [A, B, B, A]
+    assert before == (health.failures, health.until, health.generation)
+    assert (await proxy.dashboard(300))["metrics"]["requests_window"] == 1

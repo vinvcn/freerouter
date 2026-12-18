@@ -182,6 +182,33 @@ class _Leaf:
         self.rate_limit_epoch = 0
         self.success_generation = 0
 
+    def record_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or {}
+        cached = int(details.get("cached_tokens") or 0)
+        self.prompt += prompt
+        self.completion += completion
+        self.cached += cached
+        self.record_direct(
+            prompt_tokens_total=prompt, completion_tokens_total=completion,
+            cached_tokens_total=cached,
+        )
+
+    def record_result(self, ok: bool, error: str | None, ttft_s: float | None) -> None:
+        if ok and ttft_s is not None:
+            ms = max(0.0, ttft_s) * 1000
+            self.ttft_ms_total += ms
+            self.ttft_samples += 1
+            self.record_direct(ttft_ms_total=ms, ttft_samples_total=1)
+        if not ok:
+            self.errors += 1
+            self.record_direct(errors_total=1)
+            self.last_error = error or "upstream error"
+            self.last_error_ts = time.time()
+
 
 class NimKeyPool:
     """Route NIM API models over the configured accounts; no failover."""
@@ -902,20 +929,7 @@ class NimKeyPool:
     def _record_usage(
         self, model: str, index: int, usage: Any, leaf: _Leaf | None = None,
     ) -> None:
-        if not isinstance(usage, dict):
-            return
-        prompt = int(usage.get("prompt_tokens") or 0)
-        completion = int(usage.get("completion_tokens") or 0)
-        details = usage.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or 0)
-        leaf = leaf or self._leaf(model, index)
-        leaf.prompt += prompt
-        leaf.completion += completion
-        leaf.cached += cached
-        leaf.record_direct(
-            prompt_tokens_total=prompt, completion_tokens_total=completion,
-            cached_tokens_total=cached,
-        )
+        (leaf or self._leaf(model, index)).record_usage(usage)
 
     def _commit_usage(
         self, model: str, index: int, usage: Any, *, started: float,
@@ -946,15 +960,7 @@ class NimKeyPool:
         if proxy_test.get():
             return
         leaf = leaf or self._leaf(model, index)
-        if ok and ttft_s is not None:
-            leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
-            leaf.ttft_samples += 1
-            leaf.record_direct(ttft_ms_total=max(0.0, ttft_s) * 1000, ttft_samples_total=1)
-        if not ok:
-            leaf.errors += 1
-            leaf.record_direct(errors_total=1)
-            leaf.last_error = error or "upstream error"
-            leaf.last_error_ts = time.time()
+        leaf.record_result(ok, error, ttft_s)
 
     def recovery_timeout(self, model: str) -> float:
         """Recovery probes wait as long as a healthy model needs to answer."""
