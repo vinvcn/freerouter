@@ -3434,6 +3434,9 @@ def test_model_proxy_dashboard_navigation(dash):
     assert 'href="/model-proxy.html" title="模型代理"' in html
     assert 'id="section-proxied"' in html
     assert 'id="proxy-rows"' in html
+    assert 'row.id = "proxy-aggregate"' in html
+    assert 'fetch("/api/model-proxy?window="+seconds' in html
+    assert "目标命中占比" in html and "尝试放大倍数" in html
     assert '"/model-proxy.html?model=" + encodeURIComponent(config.id)' in html
     page = (dash.NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_text()
     assert 'href="/#section-proxied"' in page

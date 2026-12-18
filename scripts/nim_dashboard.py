@@ -102,6 +102,7 @@ smoke_manager = SmokeJobManager(
 )
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
+PROXY_CHARTS = Path(__file__).with_name("proxy_charts.js").read_text(encoding="utf-8")
 TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
 REQUEST_METRIC_CHARTS = Path(__file__).with_name(
     "request_metric_charts.js"
@@ -2787,6 +2788,18 @@ PAGE = """
                  margin-right: 5px; border-radius: 3px; }
   /* providers → models → accounts/nodes */
   .provider { margin-top: 28px; }
+  .proxy-head,.proxy-detail summary { padding: 12px 16px; overflow-wrap: anywhere; }
+  .proxy-head { display:flex; gap:6px 18px; justify-content:space-between; flex-wrap:wrap;
+                border-bottom:1px solid #30363d; font-weight:600; }
+  .proxy-head span { font-size:13px; font-weight:400; }
+  .proxy-detail summary { cursor:pointer; font-size:14px; }
+  .proxy-detail summary:hover { background:#1a2330; }
+  .proxy-detail .provider-summary { margin:6px 0 0 16px; }
+  .proxy-detail .provider-summary span { white-space:nowrap; }
+  .proxy-detail .proxy-detail { border-top:1px solid #30363d; margin-left:14px; }
+  #proxy-rows > .proxy-detail { background:#10161f; border:1px solid #30363d; border-radius:8px; margin-top:12px; }
+  #proxy-aggregate { background:#161b22; }
+  #proxy-aggregate a.name { color:#79c0ff; }
   .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
                       gap: 16px; flex-wrap: wrap; }
   .provider-heading > div:first-child p { margin: 2px 0 0; }
@@ -2962,16 +2975,9 @@ PAGE = """
   }
   @media (max-width: 650px) {
     th, td { padding: 8px 6px; font-size: 12px; }
-    #proxy-table thead { display: none; }
-    #proxy-table table, #proxy-table tbody { display: block; }
-    #proxy-rows tr { display: grid; grid-template-columns: repeat(4,minmax(0,1fr));
-                     border-bottom: 1px solid #30363d; padding: 10px; }
-    #proxy-rows td { border: none; padding: 3px; overflow-wrap: anywhere; }
-    #proxy-rows td:first-child { grid-column: span 3; font-size: 14px; }
-    #proxy-rows td:nth-child(2) { text-align: right; }
-    #proxy-rows td:nth-child(3) { grid-column: 1/-1; margin-bottom: 5px; }
-    #proxy-rows td:nth-child(n+3)::before { content: attr(data-label) " "; color: #8b949e; }
-    #proxy-rows td:nth-child(n+4)::before { display: block; }
+    .proxy-detail .metrics { grid-template-columns:minmax(0,1fr); padding:8px; }
+    .proxy-detail .proxy-detail { margin-left:4px; }
+    .proxy-detail .provider-summary { margin-left:0; gap:4px 12px; }
     .metrics, .aggregate-trends .metrics { grid-template-columns: 1fr; }
     .metrics { gap: 12px; padding: 0 12px 14px; }
     .metrics > div { padding: 12px; }
@@ -3156,12 +3162,8 @@ PAGE = """
       <div><h2>Proxied · 模型代理</h2><p class="sub" id="proxy-summary" role="status">正在读取代理状态…</p></div>
       <div class="provider-actions"><a class="expand" href="/model-proxy.html">管理模型代理</a></div>
     </div>
-    <div class="model-card table-wrap" id="proxy-table" hidden>
-      <table>
-        <thead><tr><th>代理模型</th><th>状态</th><th>主目标</th><th>累计请求</th><th>重试</th><th>切换</th><th>熔断</th></tr></thead>
-        <tbody id="proxy-rows"></tbody>
-      </table>
-    </div>
+    <p class="sub">独立统计客户端请求，不重复计入全局。仅统计业务流量，按结束时间归属，输出按生成区间回填。</p>
+    <div id="proxy-rows" hidden></div>
   </section>
 
   <section class="provider image-provider" id="section-image-provider" aria-label="图片 Provider">
@@ -3192,48 +3194,7 @@ PAGE = """
 </div>
 </div>
 <script>
-async function refreshProxySummary() {
-  const summary = document.getElementById("proxy-summary");
-  const table = document.getElementById("proxy-table");
-  try {
-    const response = await fetch("/api/model-proxy", {signal: AbortSignal.timeout(10000)});
-    if (!response.ok) throw Error();
-    const {items} = await response.json();
-    const rows = document.createDocumentFragment();
-    const counts = new Map();
-    for (const {config, status, stats} of items) {
-      counts.set(status, (counts.get(status) || 0) + 1);
-      const row = document.createElement("tr");
-      const link = document.createElement("a");
-      link.href = "/model-proxy.html?model=" + encodeURIComponent(config.id);
-      link.textContent = config.id;
-      row.insertCell().append(link);
-      const health = row.insertCell();
-      health.textContent = status;
-      health.style.color = ({"正常":"#56d364","降级":"#e3b341","不可用":"#ff8585"})[status] || "#a0afc0";
-      row.insertCell().textContent = config.targets.find(t => t.enabled)?.model || "—";
-      for (const key of ["requests","retries","switches","trips"]) {
-        row.insertCell().textContent = stats[key].toLocaleString();
-      }
-      const headings = table.querySelectorAll("th");
-      Array.from(row.cells).forEach((cell,i) => { cell.dataset.label = headings[i].textContent; });
-      rows.append(row);
-    }
-    document.getElementById("proxy-rows").replaceChildren(rows);
-    table.hidden = items.length === 0;
-    summary.textContent = items.length
-      ? [items.length + " 个模型", ...Array.from(counts, ([s,n]) => s + " " + n)].join(" · ")
-      : "尚未创建代理模型";
-  } catch {
-    table.hidden = true;
-    summary.textContent = "代理状态暂时不可用";
-  }
-}
-if (document.getElementById("proxy-summary")) {
-  refreshProxySummary();
-  setInterval(refreshProxySummary, 15000);
-}
-
+__PROXY_CHARTS__
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",
       NIM_TTFT_COLOR = "#b392f0", PG_TTFT_COLOR = "#e2c9ff",
@@ -4087,18 +4048,20 @@ function drawCells(panel, cells) {
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
-    const bucketS = (DATA.window || {}).bucket_s || 1;
-    const chartStart = Math.floor((DATA.now - windowSeconds()) / bucketS) * bucketS;
+    const bucketS = c.bucketS || (DATA.window || {}).bucket_s || 1;
+    const now = c.asOf ?? DATA.now;
+    const chartStart = Math.floor((now - windowSeconds()) / bucketS) * bucketS;
+    const chartEnd = c.liveBucket ? Math.floor(now / bucketS) * bucketS + bucketS : chartStart + windowSeconds();
     const opts = {fixedMax: c.fixedMax, emptyText: c.empty, currentFmt: c.currentFmt,
                   cumulative: c.cumulative,
-                  windowStart: chartStart, windowEnd: chartStart + windowSeconds()};
+                  windowStart: chartStart, windowEnd: chartEnd};
     const lines = (c.lines || [{name: "TPS", values: c.points || [], color: c.color || BLUE}])
       .map(l => ({...l, values: (l.values || []).filter(p =>
-                  p[1] != null && p[0] >= chartStart && p[0] < chartStart + windowSeconds()),
+                  p[1] != null && p[0] >= chartStart && p[0] < chartEnd),
                   alwaysVisible: c.allowSingle}));
     const enough = c.allowSingle ? 1 : 2;
     const ttftSamplePoints = Array.isArray(c.ttftPoints) &&
-      c.ttftPoints.length && !Array.isArray(c.ttftPoints[0])
+      c.ttftPoints.length && Array.isArray(c.ttftPoints[0])
       ? c.ttftPoints
       : (c.ttftPoints || []).flatMap(series => series.values || []);
     const comboHasPoints = c.chartType === "ttftCombo" && (
@@ -4644,6 +4607,7 @@ function renderAggregate(data) {
       apiRows +
       aggRow("Playground", `${(pg.models || []).length} 个模型 · ${(data.totals || {}).instances || 0} 个节点`,
         pg.metrics || {}, true);
+    proxyAggregate();
     return;
   }
   const legend = legendHTML(providers.map(p => [p.style.color, p.label]));
@@ -5061,6 +5025,7 @@ function update(data) {
         : `已覆盖完整 ${w.label}`;
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
+  refreshProxySummary(data);
   renderTopology(data);
   renderImages(data.images || {});
   renderControl(data.control || {});
@@ -5590,6 +5555,7 @@ setInterval(tick, 1000);
 def overview_page() -> str:
     return (
         PAGE.replace("__TTFT_CHARTS__", TTFT_CHARTS)
+        .replace("__PROXY_CHARTS__", PROXY_CHARTS)
         .replace("__REQUEST_METRIC_CHARTS__", REQUEST_METRIC_CHARTS)
         .replace("__ROUTER_V1__", ROUTER_V1)
         .replace("__ROUTER_BASE__", f"http://127.0.0.1:{ROUTER_PORT}")
@@ -6096,7 +6062,18 @@ class Handler(BaseHTTPRequestHandler):
             body = (NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_bytes()
             ctype = "text/html; charset=utf-8"
         elif path == "/api/model-proxy":
-            status, result = _router_settings_action(None, "/control/model-proxy", 10)
+            endpoint = "/control/model-proxy"
+            params = urllib.parse.parse_qs(split.query)
+            if "window" in params:
+                try:
+                    window = int(params["window"][0])
+                except ValueError:
+                    window = 0
+                if window not in WINDOW_OPTIONS:
+                    self.send_error(400)
+                    return
+                endpoint += f"?window={window}"
+            status, result = _router_settings_action(None, endpoint, 10)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
         elif path == "/api/nim/settings":

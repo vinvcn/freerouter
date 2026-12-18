@@ -213,6 +213,10 @@ async def test_api():
             )
         test = await c.post(path, json={"action": "test", "config": config()})
         assert test.json()["target"] == A
+        window = (await c.get(path + "?window=172800")).json()
+        assert window["metrics"]["requests_window"] == 2
+        assert window["items"][0]["metrics"]["attempts"] == 2
+        assert (await c.get(path + "?window=9")).status_code == 400
         assert (await c.get(path)).json()["items"][0]["stats"]["requests"] == 2
 
 
@@ -473,7 +477,9 @@ async def test_disconnect_after_proxy_primed_closes_undelivered_route(monkeypatc
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client:
-        response = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        response = await client.post(
+            "/v1/chat/completions", json={**BODY, "stream": True}
+        )
     assert response.status_code == 499
     assert router.closed == 1
     assert proxy.health[NAME, A].failures == 0
@@ -488,13 +494,20 @@ async def test_proxy_send_disconnect_releases_metrics_and_upstream(abort_on):
     app = create_app(Config(), backend=router)
     await app.state.model_proxy.control({"action": "save", "config": config()})
     scope = {
-        "type": "http", "asgi": {"spec_version": "2.4"}, "method": "POST",
-        "path": "/v1/chat/completions", "query_string": b"", "headers": [],
+        "type": "http",
+        "asgi": {"spec_version": "2.4"},
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [],
     }
     incoming = asyncio.Queue()
-    incoming.put_nowait({
-        "type": "http.request", "body": json.dumps({**BODY, "stream": True}).encode(),
-    })
+    incoming.put_nowait(
+        {
+            "type": "http.request",
+            "body": json.dumps({**BODY, "stream": True}).encode(),
+        }
+    )
 
     async def send(event):
         if event["type"] == abort_on:
@@ -505,3 +518,87 @@ async def test_proxy_send_disconnect_releases_metrics_and_upstream(abort_on):
     stats = app.state.metrics.snapshot()
     assert stats["active_requests"] == stats["active_streams"] == 0
     assert router.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_window_attempts_and_recovery(tmp_path):
+    path = tmp_path / "state.json"
+    r = Router(503, 503, "ok", "ok")
+    p = await setup(r, path, max_retries=1, failure_threshold=2)
+    await p.chat(BODY)
+    data = await p.dashboard(300)
+    item = data["items"][0]
+    m = item["metrics"]
+    assert data["metrics"] == m
+    assert m["requests_window"] == m["successes"] == m["backup_rate"] == 1
+    assert m["attempts"] == m["amplification"] == 3
+    assert m["trips"] == m["retries"] == m["switches"] == m["switch_rate"] == 1
+    assert m["retry_rate"] == m["errors_window"] == 0
+    a, b = [row["metrics"] for row in item["rows"]]
+    assert a["errors_window"] == a["requests_window"] == 2
+    assert a["retry_rate"] == 0 and a["ttft_ms"] is None
+    assert b["switch_rate"] == b["requests_window"] == 1
+    assert m["ttft_ms"] >= b["ttft_ms"]
+    assert m["cache_rate"] is None and m["recovery_s"] is None
+    p.health[NAME, A].until = time.monotonic() - 1
+    await p.chat(BODY)
+    p.history.close()
+    restored = ModelProxy(r, path)
+    m = (await restored.dashboard(172800))["metrics"]
+    assert m["requests_window"] == 2 and m["primary_rate"] == 0.5
+    assert m["recovery_s"] > 0 and m["inflight"] == 0
+    restored.history.close()
+
+
+@pytest.mark.asyncio
+async def test_proxy_inflight_and_cancellation():
+    r = Router("wait")
+    p = await setup(r)
+    task = asyncio.create_task(p.chat(BODY))
+    await asyncio.wait_for(r.entered.wait(), 1)
+    data = await p.dashboard(60)
+    assert data["metrics"]["inflight"] == 1
+    assert data["items"][0]["rows"][0]["metrics"]["inflight"] == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    m = (await p.dashboard(60))["metrics"]
+    assert m["inflight"] == m["errors_window"] == 0
+    assert m["cancelled"] == 1 and m["success_rate"] is None
+
+
+@pytest.mark.asyncio
+async def test_proxy_rolling_usage_and_expiry(monkeypatch):
+    from types import SimpleNamespace
+
+    from nim_openai import proxy_metrics
+
+    now = 600000
+    monkeypatch.setattr(proxy_metrics, "time", SimpleNamespace(time=lambda: now))
+    history = proxy_metrics.ProxyHistory(None)
+    sample = history.begin(NAME)
+    sample.token(1)
+    sample.usage(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        }
+    )
+    now += 3
+    assert (await history.window(1))[NAME, ""]["inflight"] == 1
+    history.finish(sample, "ok")
+    extra = history.begin(NAME)
+    extra.usage({"prompt_tokens": 100})
+    history.finish(extra, "ok")
+    m = (await history.window(10))["", ""]
+    assert m["cache_rate"] == 0.4
+    assert m["tokens_window"] == {"input": 110, "output": 20}
+    assert m["ttft_ms"] == 1000 and m["tps_window"] == 2
+    assert [v for _, v in m["series"]["tps"]] == [10, 10, 0]
+    now += 60
+    assert not await history.window(60)
+    assert (await history.window(172800))["", ""]["requests_window"] == 2
+    now += 172800
+    assert not await history.window(172800)
+    history.close()

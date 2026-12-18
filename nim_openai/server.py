@@ -791,7 +791,11 @@ async def model_proxy_endpoint(request: Request) -> JSONResponse:
         data = await request.json() if request.method == "POST" else None
         if isinstance(data, dict) and data.get("action") == "test" and backend.maintenance.enabled:
             return JSONResponse({"error": "维护期间无法测试"}, 503)
-        result = await request.app.state.model_proxy.control(data)
+        proxy = request.app.state.model_proxy
+        if request.method == "GET" and "window" in request.query_params:
+            result = await proxy.dashboard(int(request.query_params["window"]))
+        else:
+            result = await proxy.control(data)
         return JSONResponse(result, headers={"cache-control": "no-store"})
     except (ValueError, TypeError, KeyError) as exc:
         return JSONResponse({"error": str(exc)}, 400)
@@ -1129,6 +1133,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                     await task
                 except asyncio.CancelledError:
                     pass
+            app.state.model_proxy.history.close()
             await backend.close()
 
     app = Starlette(

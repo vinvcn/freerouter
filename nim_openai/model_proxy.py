@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .adapter import ChatRequest, aggregate_chunks
 from .errors import OpenAIError
 from .probe import proxy_test
+from .proxy_metrics import ProxyHistory, ProxyRequest, bucket_step, summarize
 from .sse import complete_sse_events, payload_has_token
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class Health:
     until: float = 0
     probing: bool = False
     generation: int = 0
+    tripped_at: float | None = None
 
     def remaining(self):
         return max(0, math.ceil(self.until - time.monotonic()))
@@ -243,6 +245,7 @@ class ModelProxy:
     def __init__(self, backend, path=None):
         self.backend = backend
         self.path = Path(path).expanduser() if path else None
+        self.history = ProxyHistory(self.path)
         self.health: dict[tuple[str, str], Health] = {}
         self.stats: dict[tuple[str, str | None], Stats] = {}
         self.aliases: dict[str, Alias] = {}
@@ -323,6 +326,22 @@ class ModelProxy:
             )
         return {"models": sorted(catalog), "items": items}
 
+    async def dashboard(self, seconds):
+        metrics = await self.history.window(seconds)
+        snapshot = self.snapshot(await self.catalog())
+        empty = summarize({}, 0, int(time.time()), seconds, bucket_step(seconds))
+        for item in snapshot["items"]:
+            config = item["config"]
+            name = config["id"]
+            item["metrics"] = metrics.get((name, ""), empty)
+            for t, row in zip(config["targets"], item["rows"]):
+                row["metrics"] = metrics.get((name, t["model"]), empty)
+        return {
+            "seconds": seconds,
+            "metrics": metrics.get(("", ""), empty),
+            "items": snapshot["items"],
+        }
+
     async def control(self, data):
         catalog = await self.catalog()
         if data is None:
@@ -358,6 +377,7 @@ class ModelProxy:
                     )
                 finally:
                     proxy_test.reset(token)
+                    probe.history.close()
                 stats = probe.stats[a.id, None]
                 hit = next(
                     t.model
@@ -405,7 +425,6 @@ class ModelProxy:
         stream = self.route(alias, body, kwargs, started)
         first = await anext(stream)
         if body.get("stream"):
-
             stream_usage = {}
 
             def visible(chunk):
@@ -458,6 +477,7 @@ class ModelProxy:
     async def route(self, a, body, kwargs, request_start):
         total = self.stats.setdefault((a.id, None), Stats())
         total.requests += 1
+        tracking = ProxyRequest(self.history, a)
         started = time.monotonic()
         elapsed = (
             time.perf_counter() - request_start if request_start is not None else 0
@@ -504,6 +524,7 @@ class ModelProxy:
                         total.switches += 1
                     attempted = True
                     stats.requests += 1
+                    tracking.begin_attempt(target.model, attempt)
                     committed = False
                     cutoff = now + target.first_response_timeout_seconds
                     pending = []
@@ -528,6 +549,7 @@ class ModelProxy:
                                         committed = True
                                         timer.reschedule(None)
                                         first = time.monotonic()
+                                        tracking.first(first - started, first - now)
                                         stats.ttft_ms = round((first - now) * 1000)
                                         total.ttft_ms = round((first - started) * 1000)
                                         for item in pending:
@@ -540,11 +562,19 @@ class ModelProxy:
                                 "Empty response", status_code=502, code="empty_response"
                             )
                         # A stream admitted before a trip cannot reset its cooldown.
+                        recovery = None
                         if h.generation == generation:
+                            if probing and h.tripped_at is not None:
+                                recovery = time.monotonic() - h.tripped_at
+                            h.tripped_at = None
                             h.failures = h.until = 0
+                        tracking.success(attempt, recovery)
                         for metric in (stats, total):
                             metric.record_success(usage, time.monotonic() - first)
                         return
+                    except (asyncio.CancelledError, GeneratorExit):
+                        tracking.attempt_outcome = "cancelled"
+                        raise
                     except (OpenAIError, httpx.HTTPError, OSError, ValueError) as exc:
                         if (
                             isinstance(exc, TimeoutError)
@@ -593,6 +623,9 @@ class ModelProxy:
                         if probing or h.failures >= target.failure_threshold:
                             h.generation += 1
                             h.until = time.monotonic() + target.cooldown_seconds
+                            if h.tripped_at is None:
+                                h.tripped_at = time.monotonic()
+                            tracking.trip()
                             stats.trips += 1
                             total.trips += 1
                         if committed:
@@ -604,6 +637,7 @@ class ModelProxy:
                     finally:
                         if probing:
                             h.probing = False
+                        tracking.end_attempt(usage)
             headers = None
             if candidates and all(h.remaining() for _, h, _ in candidates):
                 headers = {
@@ -612,6 +646,9 @@ class ModelProxy:
             if not attempted:
                 total.error = "无可用目标"
             raise unavailable(headers)
+        except (asyncio.CancelledError, GeneratorExit):
+            tracking.outcome = "cancelled"
+            raise
         except TimeoutError as exc:
             total.error = "proxy_timeout"
             raise timeout() from exc
@@ -620,6 +657,7 @@ class ModelProxy:
                 total.error = exc.code
             raise
         finally:
+            tracking.end()
             try:
                 self.persist()
             except OSError:

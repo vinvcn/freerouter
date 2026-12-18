@@ -13,7 +13,10 @@ upstream and can consume provider quota.
 The router CLI stores configuration and cumulative statistics in
 `~/.local/share/nim-openai/model-proxy.json`. Override the path with
 `--model-proxy-file` or `NIM_MODEL_PROXY_FILE`. Restarting clears live
-circuit breakers. See [模型代理 V1](docs/model-proxy.md) for behavior and
+circuit breakers. The main Dashboard shows Proxied traffic separately from
+the global total. The router stores rolling numeric aggregates for up to
+48 hours alongside the configuration in `<model-proxy-file>.history.sqlite3`.
+History starts with the first recorded request after upgrade. See [模型代理 V1](docs/model-proxy.md) for behavior and
 acceptance cases.
 
 ## Isolated image provider (this worktree)
