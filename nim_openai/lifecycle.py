@@ -668,32 +668,26 @@ class LifecycleManager:
                 state["ever_ready"] = True
                 state["recovering"] = False
                 return "ready"
-            if not state.get("ever_ready"):
-                if blocked == len(nodes):
-                    return "blocked"
-                return "preparing"
-            if ready == 0:
-                state["recovering"] = True
-            else:
-                # One recovered node is enough to serve traffic again; the
-                # model only returns to "ready" once every node is healthy.
-                state["recovering"] = False
-            if state.get("recovering"):
-                return "unavailable"
-            if ready:
-                return "degraded"
             if blocked == len(nodes):
+                state["recovering"] = False
                 return "blocked"
-            if any(node.get("attempts") for node in nodes):
-                return "unavailable"
-            return "preparing"
+            if not state.get("ever_ready"):
+                return "preparing"
+            state["recovering"] = ready == 0
+            return "degraded" if ready else "unavailable"
 
     def _refresh_model_phase(self, public_id: str) -> None:
         phase = self._derive_phase(public_id)
         self._set_model_phase(public_id, phase)
         self._sync_router()
-        if phase in {"ready", "blocked"}:
-            self._finish_operation(public_id, message=phase)
+        with self.store.lock:
+            state = self.store.models[public_id]
+            # Degraded can be final when every remaining node needs manual retry.
+            if phase in {"ready", "blocked", "degraded"} and state["desired"] and all(
+                state["nodes"][node.id]["phase"] in {"ready", "blocked"}
+                for node in self.config.nodes
+            ):
+                self._finish_operation(public_id, message=phase)
 
     def _schedule_retry(
         self, public_id: str, spec: ModelSpec, node: NodeSpec,

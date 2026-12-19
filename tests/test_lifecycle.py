@@ -1208,3 +1208,32 @@ async def test_window_blocks_lifecycle_direct_writes(tmp_path, monkeypatch):
         response = await client.post(path, json={"action":"disable","model":"m"})
         assert response.status_code == 202
         manager.set_desired.assert_called_once_with("m", False)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_retry_finishes_when_remaining_nodes_block(tmp_path, monkeypatch, partial):
+    config = make_config(tmp_path)
+    manager = LifecycleManager(config, runtime=FakeRuntime(config))
+    monkeypatch.setattr(manager, "_sync_router", lambda: True)
+    state = manager.store.models[KIMI]
+    state.update(desired=True, ever_ready=True)
+    nodes = [state["nodes"][node.id] for node in config.nodes]
+    for node in nodes:
+        node["phase"] = "blocked"
+    operation = manager.retry(KIMI)
+    if partial:
+        nodes[0]["phase"] = "ready"
+    manager._refresh_model_phase(KIMI)
+    assert state["phase"] == ("degraded" if partial else "unavailable")
+    assert state["operation"]["active"]
+
+    for node in nodes:
+        if node["phase"] != "ready":
+            node["phase"] = "blocked"
+    manager._refresh_model_phase(KIMI)
+    assert state["phase"] == ("degraded" if partial else "blocked")
+    assert not state["recovering"]
+    assert state["operation"] is None
+    assert state["last_operation"]["id"] == operation["id"]
+    assert state["last_operation"]["message"] == state["phase"]
+    assert not state["last_operation"]["active"]
