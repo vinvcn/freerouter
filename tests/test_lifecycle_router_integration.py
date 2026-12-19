@@ -19,9 +19,10 @@ from test_router import (
 )
 
 
+@pytest.mark.parametrize("restore_timeout", [False, True])
 @pytest.mark.asyncio
 async def test_partial_recovery_restores_models_and_pinned_routing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_timeout: bool,
 ) -> None:
     """Real lifecycle publication must restore the real router data plane."""
     config = make_config(tmp_path)
@@ -82,9 +83,16 @@ async def test_partial_recovery_restores_models_and_pinned_routing(
         assert rejected.json()["error"]["code"] == "model_unavailable"
         assert fake.stream_calls == []
 
-        with manager.store.lock:
-            manager.store.models[KIMI]["nodes"]["thailand01"]["phase"] = "ready"
-        manager._refresh_model_phase(KIMI)
+        if restore_timeout:
+            for node in config.nodes:
+                manager._set_node(KIMI, node.id, phase="blocked", category="timeout")
+            manager.runtime.wrappers.add("kimi-k3.1-pro-thailand01")
+            manager.runtime.tabs.add("kimi-k3.1-pro-thailand01")
+            manager._reconcile_enabled(KIMI)
+            assert not manager.runtime.validation_calls
+        else:
+            manager._set_node(KIMI, "thailand01", phase="ready")
+            manager._refresh_model_phase(KIMI)
 
         control = backend.lifecycle_snapshot()[KIMI]
         assert control["state"] == "degraded"

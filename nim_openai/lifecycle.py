@@ -44,6 +44,9 @@ from .lifecycle_runtime import (
 
 log = logging.getLogger(__name__)
 
+# Request quality alone cannot establish that a local instance is broken.
+REQUEST_WARNINGS = frozenset({"timeout", "capacity", "upstream_5xx"})
+
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +206,7 @@ class LifecycleStore:
                 )
                 if ready == len(config.nodes):
                     state["phase"] = "ready"
-                elif state["ever_ready"] and ready:
+                elif ready:
                     state["phase"] = "degraded"
                 elif state["ever_ready"]:
                     state["phase"] = "unavailable"
@@ -308,6 +311,16 @@ class LifecycleManager:
                         "instance": self.config.instance_name(spec, node),
                         "port": spec.ports[node.id],
                     })
+                    if node_state.get("phase") == "ready":
+                        remote = self._router_failures.get(node_state["instance"]) or {}
+                        if (remote.get("category") in REQUEST_WARNINGS
+                                and remote.get("consecutive")
+                                and float(remote.get("last_failure_age_s") or 0) <= 600):
+                            node_state["request_warning"] = remote["category"]
+                        elif (node_state.get("category") in REQUEST_WARNINGS
+                              and float(remote.get("last_success_ts") or 0)
+                              <= float(node_state.get("last_validation_ts") or 0)):
+                            node_state["validation_warning"] = node_state["category"]
                     nodes.append(node_state)
                 models.append({
                     "id": spec.public_id,
@@ -668,32 +681,26 @@ class LifecycleManager:
                 state["ever_ready"] = True
                 state["recovering"] = False
                 return "ready"
-            if not state.get("ever_ready"):
-                if blocked == len(nodes):
-                    return "blocked"
-                return "preparing"
-            if ready == 0:
-                state["recovering"] = True
-            else:
-                # One recovered node is enough to serve traffic again; the
-                # model only returns to "ready" once every node is healthy.
-                state["recovering"] = False
-            if state.get("recovering"):
-                return "unavailable"
-            if ready:
-                return "degraded"
             if blocked == len(nodes):
+                state["recovering"] = False
                 return "blocked"
-            if any(node.get("attempts") for node in nodes):
-                return "unavailable"
-            return "preparing"
+            if not ready and not state.get("ever_ready"):
+                return "preparing"
+            state["recovering"] = ready == 0
+            return "degraded" if ready else "unavailable"
 
     def _refresh_model_phase(self, public_id: str) -> None:
         phase = self._derive_phase(public_id)
         self._set_model_phase(public_id, phase)
         self._sync_router()
-        if phase in {"ready", "blocked"}:
-            self._finish_operation(public_id, message=phase)
+        with self.store.lock:
+            state = self.store.models[public_id]
+            # Degraded can be final when every remaining node needs manual retry.
+            if phase in {"ready", "blocked", "degraded"} and state["desired"] and all(
+                state["nodes"][node.id]["phase"] in {"ready", "blocked"}
+                for node in self.config.nodes
+            ):
+                self._finish_operation(public_id, message=phase)
 
     def _schedule_retry(
         self, public_id: str, spec: ModelSpec, node: NodeSpec,
@@ -781,6 +788,36 @@ class LifecycleManager:
         self._set_node(public_id, node.id, phase="validating")
         self.runtime.validate_wrapper(spec, node)
 
+    def _admit_with_warning(
+        self, public_id: str, spec: ModelSpec, node: NodeSpec, category: str,
+    ) -> bool:
+        """Require fresh local evidence even when restoring a persisted block."""
+        if category not in REQUEST_WARNINGS:
+            return False
+        try:
+            if self.runtime.wrapper_health(spec, node).get("ok") is not True:
+                return False
+            if self.runtime.model_tab_health(spec, node).get("ok") is not True:
+                return False
+        except Exception:
+            log.exception("local health check failed for %s/%s", public_id, node.id)
+            return False
+        with self.store.lock:
+            state = self._node_state(public_id, node.id)
+            if not self._is_desired(public_id) or state["phase"] not in {
+                "validating", "blocked", "retry_wait",
+            }:
+                return False
+            checked = (time.time() if state["phase"] == "validating"
+                       else state.get("last_validation_ts"))
+            self._set_node(
+                public_id, node.id, phase="ready", category=category,
+                last_validation_ts=checked, error=None, signature=None,
+                attempts=0, capacity_retries=0, next_retry_ts=None,
+                observe_until=None, preserve_tab=False,
+            )
+        return True
+
     def _repair_node(
         self, public_id: str, spec: ModelSpec, node: NodeSpec,
     ) -> None:
@@ -835,6 +872,9 @@ class LifecycleManager:
                     )
 
             if failure is not None:
+                if self._admit_with_warning(public_id, spec, node, failure.category):
+                    self._refresh_model_phase(public_id)
+                    return
                 self._schedule_retry(
                     public_id, spec, node, failure,
                     preserve_tab=is_external_failure(failure),
@@ -897,9 +937,15 @@ class LifecycleManager:
             ) or {}
             signature = remote.get("signature")
             category = remote.get("category")
+            with self.store.lock:
+                if (node_state.get("phase") == "ready"
+                        and node_state.get("category") in REQUEST_WARNINGS
+                        and float(remote.get("last_success_ts") or 0)
+                        > float(node_state.get("last_validation_ts") or 0)):
+                    self._set_node(public_id, node.id, category=None)
             consecutive = int(remote.get("consecutive") or 0)
             last_failure_age = float(remote.get("last_failure_age_s") or 0)
-            if category in {"rate_limit", "upstream_4xx", "capacity"}:
+            if category in REQUEST_WARNINGS or category in {"rate_limit", "upstream_4xx"}:
                 # Upstream overload says nothing about this node's health.
                 # Removing nodes for it took the whole model offline during
                 # one capacity storm, and every retry then failed again.
@@ -957,6 +1003,11 @@ class LifecycleManager:
             phase = node_state.get("phase")
             now = time.time()
             if phase == "ready":
+                continue
+            if phase in {"blocked", "retry_wait"} and self._admit_with_warning(
+                public_id, spec, node, node_state.get("category") or "",
+            ):
+                self._refresh_model_phase(public_id)
                 continue
             if phase == "blocked":
                 continue

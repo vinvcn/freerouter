@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from nim_openai import lifecycle, lifecycle_runtime
+from nim_openai.errors import TokenUnavailable
 from nim_openai.failures import classify_failure
 from nim_openai.lifecycle import LifecycleManager, LifecycleStore
 from nim_openai.lifecycle_runtime import (
@@ -264,7 +265,7 @@ def test_shared_chrome_survives_model_disable(tmp_path, monkeypatch) -> None:
         manager.stop()
 
 
-def test_four_nodes_required_before_first_online(tmp_path) -> None:
+def test_first_ready_node_allows_degraded_service(tmp_path) -> None:
     config = make_config(tmp_path)
     manager = LifecycleManager(config, runtime=FakeRuntime(config))
     with manager.store.lock:
@@ -274,7 +275,7 @@ def test_four_nodes_required_before_first_online(tmp_path) -> None:
         state["nodes"]["ph01"]["phase"] = "ready"
         for node in config.nodes[1:]:
             state["nodes"][node.id]["phase"] = "preparing"
-    assert manager._derive_phase(KIMI) == "preparing"
+    assert manager._derive_phase(KIMI) == "degraded"
     with manager.store.lock:
         state = manager.store.models[KIMI]
         state["ever_ready"] = True
@@ -356,6 +357,8 @@ def test_node_failure_degrades_and_recovers(tmp_path, monkeypatch) -> None:
     try:
         manager.set_desired(KIMI, True)
         wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
+        # Initial startup now publishes degraded before the last node is ready.
+        payloads.clear()
         runtime.wrappers.discard("kimi-k3.1-pro-ph01")
         wait_until(
             lambda: any(
@@ -376,75 +379,85 @@ def test_node_failure_degrades_and_recovers(tmp_path, monkeypatch) -> None:
         manager.stop()
 
 
-def test_capacity_validation_failure_never_blocks_the_node(tmp_path, monkeypatch) -> None:
-    """Upstream overload during repair must not count as a failed repair.
-
-    Before this, three 529 responses blocked the node for a manual retry and
-    the model went offline even though the node itself was healthy.
-    """
+@pytest.mark.parametrize("category", ["capacity", "timeout", "upstream_5xx"])
+def test_validation_warning_keeps_local_service(tmp_path, monkeypatch, category):
     config = make_config(tmp_path)
     runtime = FakeRuntime(config)
-    runtime.capacity_validation.add("ph01")
+    if category == "capacity":
+        runtime.capacity_validation.update(NODE_IDS)
+    else:
+        def fail(model, node):
+            raise LifecycleFailure(classify_failure(
+                503, "ReadTimeout" if category == "timeout" else "backend busy",
+                stage="validation",
+            ))
+        monkeypatch.setattr(runtime, "validate_wrapper", fail)
+    payloads = install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    model = manager.snapshot()["models"][0]
+    assert model["phase"] == "ready"
+    assert model["operation"] is None
+    assert all(n["validation_warning"] == category for n in model["nodes"])
+    assert all(n["attempts"] == 0 for n in model["nodes"])
+    assert set(payloads[-1]["models"][KIMI]["nodes"].values()) == {"ready"}
+    manager._router_failures = {
+        n["instance"]: {"last_success_ts": time.time()} for n in model["nodes"]
+    }
+    monkeypatch.setattr(manager, "_read_router_failures", lambda: manager._router_failures)
+    manager._reconcile_enabled(KIMI)
+    manager._router_failures = {}
+    manager = LifecycleManager(config, runtime=runtime)
+    assert all("validation_warning" not in n
+               for n in manager.snapshot()["models"][0]["nodes"])
+
+
+def test_persisted_blocks_require_fresh_local_health(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
     install_router(monkeypatch)
     manager = LifecycleManager(config, runtime=runtime)
-    manager.start()
-    try:
-        manager.set_desired(KIMI, True)
-        # Observe distinct settled retries, not transient repair phases.
-        retry_counts = set()
-        deadline = time.monotonic() + 3.0
-        while len(retry_counts) < 3 and time.monotonic() < deadline:
-            node = manager.snapshot()["models"][0]["nodes"][0]
-            assert node["phase"] != "blocked"
-            assert node["attempts"] == 0
-            if node["phase"] == "retry_wait":
-                assert node["category"] == "capacity"
-                retry_counts.add(node["capacity_retries"])
-            time.sleep(0.001)
-        assert len(retry_counts) >= 3
-        # Once upstream has capacity again the node recovers on its own.
-        runtime.capacity_validation.clear()
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
-        node = manager.snapshot()["models"][0]["nodes"][0]
-        assert node["phase"] == "ready"
-        assert node["capacity_retries"] == 0
-    finally:
-        manager.stop()
+    manager.set_desired(KIMI, True)
+    for node, category in zip(config.nodes, ["timeout", "timeout", "timeout", "auth"]):
+        manager._set_node(KIMI, node.id, phase="blocked", category=category, attempts=3)
+        name = runtime.key(manager.models[KIMI], node)
+        if node.id != "vietnam01":
+            runtime.wrappers.add(name)
+        if node.id != "malaysia01":
+            runtime.tabs.add(name)
+    restored = LifecycleManager(config, runtime=runtime)
+    restored._reconcile_enabled(KIMI)
+    model = restored.snapshot()["models"][0]
+    assert model["phase"] == "degraded"
+    assert [n["phase"] for n in model["nodes"]] == [
+        "ready", "blocked", "blocked", "blocked",
+    ]
+    assert not runtime.validation_calls
+    restored.set_desired(KIMI, False)
+    assert restored._router_payload()["models"][KIMI]["state"] == "draining"
 
 
-def test_capacity_request_failures_do_not_remove_a_ready_node(
-    tmp_path, monkeypatch,
+@pytest.mark.parametrize("category", ["capacity", "timeout", "upstream_5xx"])
+def test_request_warnings_do_not_remove_a_ready_node(
+    tmp_path, monkeypatch, category,
 ) -> None:
-    """Business 529s must not demote a node: every node sees the same storm."""
     config = make_config(tmp_path)
     runtime = FakeRuntime(config)
-    install_router(monkeypatch)
+    install_router_failures(monkeypatch, {
+        "kimi-k3.1-pro-ph01": {
+            "signature": category, "category": category,
+            "consecutive": 3, "last_failure_age_s": 1,
+        }
+    })
     manager = LifecycleManager(config, runtime=runtime)
-    manager.start()
-    try:
-        manager.set_desired(KIMI, True)
-        wait_until(lambda: manager.snapshot()["models"][0]["phase"] == "ready")
-        now = time.time()
-        install_router_failures(monkeypatch, {
-            "kimi-k3.1-pro-ph01": {
-                "signature": "capacity",
-                "category": "capacity",
-                "detail": "upstream HTTP 529: Unknown status code [529]",
-                "consecutive": 3,
-                "last_failure_age_s": 1,
-                "failure_age_s": 5,
-                "last_failure_ts": now,
-            }
-        })
-        # The node stays routable instead of entering the repair loop.
-        deadline = time.time() + 2.0
-        while time.time() < deadline:
-            node = manager.snapshot()["models"][0]["nodes"][0]
-            assert node["phase"] == "ready"
-            assert manager.snapshot()["models"][0]["phase"] == "ready"
-            time.sleep(0.1)
-    finally:
-        manager.stop()
+    manager.set_desired(KIMI, True)
+    manager._reconcile_enabled(KIMI)
+    manager._reconcile_enabled(KIMI)
+    model = manager.snapshot()["models"][0]
+    assert model["phase"] == "ready"
+    assert model["nodes"][0]["request_warning"] == category
+    assert runtime.validation_calls["kimi-k3.1-pro-ph01"] == 1
 
 
 def test_repeated_validation_failure_blocks_and_manual_retry(tmp_path, monkeypatch) -> None:
@@ -1208,3 +1221,57 @@ async def test_window_blocks_lifecycle_direct_writes(tmp_path, monkeypatch):
         response = await client.post(path, json={"action":"disable","model":"m"})
         assert response.status_code == 202
         manager.set_desired.assert_called_once_with("m", False)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_retry_finishes_when_remaining_nodes_block(tmp_path, monkeypatch, partial):
+    config = make_config(tmp_path)
+    manager = LifecycleManager(config, runtime=FakeRuntime(config))
+    monkeypatch.setattr(manager, "_sync_router", lambda: True)
+    state = manager.store.models[KIMI]
+    state.update(desired=True, ever_ready=True)
+    nodes = [state["nodes"][node.id] for node in config.nodes]
+    for node in nodes:
+        node["phase"] = "blocked"
+    operation = manager.retry(KIMI)
+    if partial:
+        nodes[0]["phase"] = "ready"
+    manager._refresh_model_phase(KIMI)
+    assert state["phase"] == ("degraded" if partial else "unavailable")
+    assert state["operation"]["active"]
+
+    for node in nodes:
+        if node["phase"] != "ready":
+            node["phase"] = "blocked"
+    manager._refresh_model_phase(KIMI)
+    assert state["phase"] == ("degraded" if partial else "blocked")
+    assert not state["recovering"]
+    assert state["operation"] is None
+    assert state["last_operation"]["id"] == operation["id"]
+    assert state["last_operation"]["message"] == state["phase"]
+    assert not state["last_operation"]["active"]
+
+
+
+def test_empty_captcha_token_blocks_even_with_healthy_page(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    error = TokenUnavailable("hCaptcha returned an empty token")
+
+    def fail(model, node):
+        raise LifecycleFailure(classify_failure(
+            error.status_code, json.dumps(error.to_dict()), stage="validation",
+        ))
+
+    monkeypatch.setattr(runtime, "validate_wrapper", fail)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    for _ in range(3):
+        manager._reconcile_enabled(KIMI)
+    model = manager.snapshot()["models"][0]
+    assert model["phase"] == "blocked"
+    assert all(n["category"] == "captcha" for n in model["nodes"])
+    assert set(manager._router_payload()["models"][KIMI]["nodes"].values()) == {
+        "unavailable",
+    }

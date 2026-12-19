@@ -4307,7 +4307,7 @@ function renderImages(images) {
 
 // -- lifecycle controls ---------------------------------------------------
 const CONTROL_PHASES = {
-  disabled: "已停用", preparing: "准备中", ready: "4/4 可用",
+  disabled: "已停用", preparing: "准备中", ready: "本地可用",
   degraded: "降级运行", unavailable: "不可用 · 恢复中",
   draining: "停用中", blocked: "阻塞，等待人工重试",
 };
@@ -4322,20 +4322,25 @@ function controlSig(control) {
     m.id, m.enabled, m.phase,
     (m.operation || {}).id, (m.operation || {}).active,
     (m.operation || {}).message,
-    (m.nodes || []).map(n => [n.id, n.phase, n.error, n.next_retry_ts]),
+    (m.nodes || []).map(n => [n.id, n.phase, n.error, n.next_retry_ts, n.request_warning, n.validation_warning]),
   ]));
 }
 function modelControlHTML(model, globalError) {
   const op = model.operation || {};
   const active = Boolean(op.active);
-  const phase = CONTROL_PHASES[model.phase] || model.phase || "未知";
   const nodes = model.nodes || [];
+  const ready = nodes.filter(n => n.phase === "ready").length;
+  const phase = ["ready", "degraded"].includes(model.phase)
+    ? `本地可用 ${ready}/${nodes.length}` : CONTROL_PHASES[model.phase] || model.phase || "未知";
+  const warnings = {timeout: "超时", capacity: "容量不足", upstream_5xx: "上游 5xx"};
   const chips = nodes.map(node => {
     const cls = esc(node.phase || "waiting");
-    const label = NODE_PHASES[node.phase] || node.phase || "未知";
+    const warning = warnings[node.request_warning || node.validation_warning];
+    const label = warning ? `可用 · ${node.request_warning ? "近期请求" : "上次验证"}${warning}`
+      : NODE_PHASES[node.phase] || node.phase || "未知";
     const detail = node.error ? `${node.id}: ${node.error}` : `${node.id}: ${label}`;
     return `<span class="node-chip ${cls}" title="${esc(detail)}">
-      <span class="dot ${node.phase === "ready" ? "ok" :
+      <span class="dot ${warning ? "warn" : node.phase === "ready" ? "ok" :
         node.phase === "blocked" ? "down" :
         node.phase === "disabled" ? "" : "warn"}"></span>
       ${esc(node.label || node.id)} · ${esc(label)}</span>`;
