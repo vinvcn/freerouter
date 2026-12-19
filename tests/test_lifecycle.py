@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from nim_openai import lifecycle, lifecycle_runtime
+from nim_openai.errors import TokenUnavailable
 from nim_openai.failures import classify_failure
 from nim_openai.lifecycle import LifecycleManager, LifecycleStore
 from nim_openai.lifecycle_runtime import (
@@ -404,6 +405,10 @@ def test_validation_warning_keeps_local_service(tmp_path, monkeypatch, category)
     manager._router_failures = {
         n["instance"]: {"last_success_ts": time.time()} for n in model["nodes"]
     }
+    monkeypatch.setattr(manager, "_read_router_failures", lambda: manager._router_failures)
+    manager._reconcile_enabled(KIMI)
+    manager._router_failures = {}
+    manager = LifecycleManager(config, runtime=runtime)
     assert all("validation_warning" not in n
                for n in manager.snapshot()["models"][0]["nodes"])
 
@@ -1245,3 +1250,28 @@ def test_retry_finishes_when_remaining_nodes_block(tmp_path, monkeypatch, partia
     assert state["last_operation"]["id"] == operation["id"]
     assert state["last_operation"]["message"] == state["phase"]
     assert not state["last_operation"]["active"]
+
+
+
+def test_empty_captcha_token_blocks_even_with_healthy_page(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    runtime = FakeRuntime(config)
+    error = TokenUnavailable("hCaptcha returned an empty token")
+
+    def fail(model, node):
+        raise LifecycleFailure(classify_failure(
+            error.status_code, json.dumps(error.to_dict()), stage="validation",
+        ))
+
+    monkeypatch.setattr(runtime, "validate_wrapper", fail)
+    install_router(monkeypatch)
+    manager = LifecycleManager(config, runtime=runtime)
+    manager.set_desired(KIMI, True)
+    for _ in range(3):
+        manager._reconcile_enabled(KIMI)
+    model = manager.snapshot()["models"][0]
+    assert model["phase"] == "blocked"
+    assert all(n["category"] == "captcha" for n in model["nodes"])
+    assert set(manager._router_payload()["models"][KIMI]["nodes"].values()) == {
+        "unavailable",
+    }

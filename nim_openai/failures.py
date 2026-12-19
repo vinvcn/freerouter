@@ -52,7 +52,9 @@ def classify_failure(
     low = (text or "").lower()
     status = int(status_code or 0)
 
-    if "could not mint hcaptcha" in low or "captcha_challenge" in low:
+    if any(marker in low for marker in (
+        "could not mint hcaptcha", "captcha_challenge", "captcha_unavailable",
+    )):
         category = "captcha"
     elif "token is invalid" in low or "captcha required" in low:
         category = "captcha"
@@ -67,7 +69,7 @@ def classify_failure(
         or "widget" in low
     ):
         category = "tab"
-    elif "runtime.evaluate" in low or "cdp " in low or "browser unavailable" in low:
+    elif "runtime.evaluate" in low or "cdp " in low or "browser unavailable" in low or "browser_unavailable" in low:
         category = "browser"
     elif is_capacity_failure(status, low):
         # Before the timeout branch: the gateway's pool-acquire capacity

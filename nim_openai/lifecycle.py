@@ -937,6 +937,12 @@ class LifecycleManager:
             ) or {}
             signature = remote.get("signature")
             category = remote.get("category")
+            with self.store.lock:
+                if (node_state.get("phase") == "ready"
+                        and node_state.get("category") in REQUEST_WARNINGS
+                        and float(remote.get("last_success_ts") or 0)
+                        > float(node_state.get("last_validation_ts") or 0)):
+                    self._set_node(public_id, node.id, category=None)
             consecutive = int(remote.get("consecutive") or 0)
             last_failure_age = float(remote.get("last_failure_age_s") or 0)
             if category in REQUEST_WARNINGS or category in {"rate_limit", "upstream_4xx"}:
