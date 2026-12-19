@@ -587,21 +587,18 @@ Chrome, or drain before release.
 
 Rules:
 
-- The router does not list a model until all configured nodes pass a real streamed
-  request after enabling. A later single-node failure degrades the model; an
-  all-node outage takes it offline until at least one node recovers again.
-- Startable failures recover in the smallest scope: wrapper, one model
-  context/tab, then shared Chrome only when CDP itself is broken.
-- Request-response failure is the final health signal. Three consecutive
-  failures with the same normalized signature within 10 minutes trigger
-  recovery; auth/login failures block immediately. Three failed repair
-  attempts block the node for manual retry. Upstream **capacity** errors
-  (429/500/502/503/504/529 carrying a capacity marker) are excluded from this:
-  they mean the upstream model is overloaded, not that the node is broken, so
-  they never demote a ready node and never count toward a blocked repair. A
-  capacity failure during repair validation only schedules a short retry
-  (`capacity_retry_delays_s`, default 30/60/120 s) without incrementing the
-  repair attempt counter.
+- An enabled model is listed once one node is ready. Partial availability is
+  reported as degraded. Ready means locally routable, with no guarantee of
+  upstream capacity or response time.
+- Request timeouts, capacity errors and upstream 5xx responses are warnings.
+  They do not remove a healthy node. After such a validation failure or a
+  persisted block of these types, both wrapper and page health must pass
+  before admission. The dashboard distinguishes recent request errors from
+  the last validation warning. A later successful request clears the warning.
+- Authentication failures still block immediately. Local failures still
+  trigger repair and can block a node after three failed attempts. Repair
+  targets the wrapper or model tab first and only restarts shared Chrome
+  when CDP itself is broken.
 - Recovery reuses healthy tabs and wrappers. It never restarts all healthy
   nodes to satisfy one switch.
 - Disable removes the model from routing first, waits for all in-flight
