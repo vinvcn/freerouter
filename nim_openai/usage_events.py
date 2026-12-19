@@ -7,6 +7,8 @@ import time
 from collections import deque
 from typing import Any
 
+from .probe import proxy_attempt
+
 
 class UsageEventLog:
     """Assign one sequence number to each request's final upstream usage.
@@ -69,6 +71,8 @@ class UsageEventLog:
             ),
             "cached_tokens": max(0, int(details.get("cached_tokens") or 0)),
         }
+        if proxy_attempt.get():
+            event["proxied"] = True
         with self._lock:
             event["seq"] = self._next_seq
             self._next_seq += 1

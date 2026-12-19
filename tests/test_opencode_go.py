@@ -1461,3 +1461,34 @@ async def test_chat_error_body_read_timeout_returns_504(
     assert leaf.errors == 1 and leaf.inflight == 0
     await client.aclose()
     await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_proxied_go_stream_retains_only_provider_usage(tmp_path, monkeypatch):
+    response = FakeStreamResponse(200, (
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n',
+        b"data: [DONE]\n\n",
+    ))
+    backend, client, _ = await make_app(
+        tmp_path, monkeypatch, {OPENCODE_GO_UPSTREAM: response},
+    )
+    try:
+        alias = "proxied/go"
+        save = await client.post("http://localhost/control/model-proxy", json={
+            "action": "save", "config": {"id": alias, "targets": [{"model": GO_MODEL}]},
+        })
+        assert save.status_code == 200
+        result = await client.post("/v1/chat/completions", json={
+            "model": alias, "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        })
+        assert result.status_code == 200 and "[DONE]" in result.text
+        state = backend.opencode_go.snapshot()["models_state"][GO_MODEL]
+        leaf = next(iter(state["accounts"].values()))
+        assert leaf["requests_total"] == 1 and leaf["completion_tokens_total"] == 2
+        assert not any(leaf["direct"].values())
+        assert backend.usage_events.snapshot()["events"][0]["proxied"]
+    finally:
+        await client.aclose()
+        await backend.close()

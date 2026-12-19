@@ -21,6 +21,7 @@ from .config import Config
 from .drain import Barrier, evidence, tracked_task
 from .errors import InvalidRequest, OpenAIError
 from .metrics import Metrics
+from .model_proxy import ModelProxy, ProxyStream
 from .openapi import build_openapi
 from .probe import probe_credential_ttl, valid_probe_header
 from .sse import (
@@ -88,7 +89,7 @@ async def models_endpoint(request: Request) -> JSONResponse:
         _check_auth(request)
         backend: Backend = request.app.state.backend
         return JSONResponse(
-            {"object": "list", "data": await backend.models()},
+            {"object": "list", "data": await backend.models() + request.app.state.model_proxy.entries()},
             headers={"x-request-id": request_id},
         )
     except OpenAIError as exc:
@@ -242,9 +243,24 @@ async def _open_stream_until_disconnect(
                     )
 
 
+async def _cancel_proxy_open(operation):
+    operation.cancel()
+    result, = await asyncio.gather(operation, return_exceptions=True)
+    if isinstance(result, ProxyStream):
+        await result.close()
+
+
 async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
     request_id = _request_id(request)
     metrics: Metrics = request.app.state.metrics
+    # Only the local wrapper hop accepts origin metadata. It never bypasses
+    # admission, authentication, or the wrapper's full resource counters.
+    router = getattr(request.app.state.backend, "is_router", False)
+    proxied = bool(
+        not router and request.client and request.client.host in ("127.0.0.1", "::1")
+        and request.headers.get("x-nim-traffic-origin") == "proxied"
+    )
+    counters = (metrics,) if router or proxied else (metrics, request.app.state.direct_metrics)
     started = time.perf_counter()
     first_token_s: float | None = None
     is_stream = False
@@ -322,10 +338,11 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         )
         _log_release(final_status, usage, queue_wait_ms)
         if final_status == "cancelled":
-            metrics.record_cancel(
-                stream=is_stream,
-                duration_s=time.perf_counter() - started,
-            )
+            for counter in counters:
+                counter.record_cancel(
+                    stream=is_stream,
+                    duration_s=time.perf_counter() - started,
+                )
             return
         ptok, ctok, rtok = _usage_tokens(usage)
         router_stream = is_stream and getattr(backend, "is_router", False)
@@ -336,18 +353,19 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
         # streams recorded prompt/reasoning deltas; router streams did not.
         prompt_tokens = ptok if not is_stream or router_stream else 0
         reasoning_tokens = rtok if not is_stream or router_stream else 0
-        metrics.record_end(
-            stream=is_stream,
-            status=status,
-            duration_s=time.perf_counter() - started,
-            ttft_s=first_token_s if completed else None,
-            request_completion_tokens=ctok if completion_known else None,
-            usage_known=completion_known,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=ctok if not is_stream or router_stream else 0,
-            reasoning_tokens=reasoning_tokens,
-            error=error,
-        )
+        for counter in counters:
+            counter.record_end(
+                stream=is_stream,
+                status=status,
+                duration_s=time.perf_counter() - started,
+                ttft_s=first_token_s if completed else None,
+                request_completion_tokens=ctok if completion_known else None,
+                usage_known=completion_known,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=ctok if not is_stream or router_stream else 0,
+                reasoning_tokens=reasoning_tokens,
+                error=error, proxied=proxied,
+            )
 
     try:
         backend: Backend = request.app.state.backend
@@ -388,7 +406,8 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                 )
             request_counted = True
         elif not monitor_probe:
-            metrics.record_start(stream=is_stream)
+            for counter in counters:
+                counter.record_start(stream=is_stream)
             request_counted = True
 
         log.info(
@@ -402,20 +421,52 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
 
         if getattr(backend, "is_router", False):
             is_stream = bool(req.stream)
-            response = await backend.proxy_chat(
-                body,
+            options = dict(
                 started=started,
                 session=request.headers.get("x-opencode-session"),
                 race_canary=None if monitor_probe
                 else request.headers.get("x-nim-race-canary") == "1",
                 request_id=request_id,
             )
+            if req.model.startswith("proxied/"):
+                proxy = request.app.state.model_proxy
+                operation = tracked_task(proxy.chat(body, **options))
+                disconnected = False
+                try:
+                    while not operation.done():
+                        if await request.is_disconnected():
+                            disconnected = True
+                            break
+                        await asyncio.wait({operation}, timeout=_OPEN_STREAM_POLL_INTERVAL)
+                    if disconnected:
+                        await _cancel_proxy_open(operation)
+                        _finish("cancelled", completed=False)
+                        # The peer is gone. Finish ASGI normally so uvicorn does
+                        # not log an application failure for a client abort.
+                        return JSONResponse(None, status_code=499)
+                    response = await operation
+                except asyncio.CancelledError:
+                    await _cancel_proxy_open(operation)
+                    _finish("cancelled", completed=False)
+                    raise
+            else:
+                response = await backend.proxy_chat(body, **options)
             if is_stream:
                 if isinstance(response, StreamingResponse):
                     original_stream = response.body_iterator
+                    proxy_usage = getattr(response, "proxy_usage", None)
+                    settled = False
+
+                    def settle_undelivered():
+                        # Sending headers can fail before tracked_stream starts.
+                        if not settled:
+                            _finish("cancelled", completed=False)
+
+                    if isinstance(response, ProxyStream):
+                        response.on_close = settle_undelivered
 
                     async def tracked_stream():
-                        nonlocal first_token_s
+                        nonlocal first_token_s, settled
                         error_text = None
                         final_usage = None
                         completed = False
@@ -452,6 +503,10 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                             error_text = f"{type(exc).__name__}: {exc}"
                             raise
                         finally:
+                            if req.model.startswith("proxied/") and hasattr(original_stream, "aclose"):
+                                await original_stream.aclose()
+                                final_usage = proxy_usage or final_usage
+                            settled = True
                             _finish(
                                 "error" if error_text else "ok",
                                 usage=final_usage,
@@ -549,11 +604,12 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
                     return
                 ptok, ctok, rtok = _usage_tokens(handle.usage)
                 if (ptok, ctok, rtok) != (seen_ptok, seen_ctok, seen_rtok):
-                    metrics.record_tokens(
-                        prompt_delta=max(0, ptok - seen_ptok),
-                        completion_delta=max(0, ctok - seen_ctok),
-                        reasoning_delta=max(0, rtok - seen_rtok),
-                    )
+                    for counter in counters:
+                        counter.record_tokens(
+                            prompt_delta=max(0, ptok - seen_ptok),
+                            completion_delta=max(0, ctok - seen_ctok),
+                            reasoning_delta=max(0, rtok - seen_rtok),
+                        )
                     seen_ptok, seen_ctok, seen_rtok = ptok, ctok, rtok
 
             try:
@@ -734,6 +790,31 @@ def _router_for_settings(request: Request) -> Backend | JSONResponse:
         return JSONResponse({"ok": False, "error": "router backend required"}, 400)
     return backend
 
+
+
+async def model_proxy_endpoint(request: Request) -> JSONResponse:
+    denied = _maintenance_control_allowed(request)
+    if denied:
+        return JSONResponse({"error": denied}, 403)
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    try:
+        data = await request.json() if request.method == "POST" else None
+        if isinstance(data, dict) and data.get("action") == "test" and backend.maintenance.enabled:
+            return JSONResponse({"error": "维护期间无法测试"}, 503)
+        proxy = request.app.state.model_proxy
+        if request.method == "GET" and "window" in request.query_params:
+            result = await proxy.dashboard(int(request.query_params["window"]))
+        else:
+            result = await proxy.control(data)
+        return JSONResponse(result, headers={"cache-control": "no-store"})
+    except (ValueError, TypeError, KeyError) as exc:
+        return JSONResponse({"error": str(exc)}, 400)
+    except OSError:
+        return JSONResponse({"error": "无法保存代理配置"}, 500)
+    except OpenAIError as exc:
+        return _error_response(exc, _request_id(request))
 
 
 async def nim_settings_endpoint(request: Request) -> JSONResponse:
@@ -977,6 +1058,8 @@ async def metrics_endpoint(request: Request) -> JSONResponse:
     if getattr(backend, "is_router", False):
         payload["routing"] = backend.routing_metrics()
         payload["maintenance"] = backend.maintenance.snapshot()
+    else:
+        payload["direct"] = request.app.state.direct_metrics.snapshot()
     # Local wrapper admission state: slots in use and requests waiting for one.
     queue_snapshot = getattr(backend, "queue_snapshot", None)
     if callable(queue_snapshot):
@@ -1064,11 +1147,13 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                     await task
                 except asyncio.CancelledError:
                     pass
+            app.state.model_proxy.history.close()
             await backend.close()
 
     app = Starlette(
         routes=[
             Route("/", index_endpoint, methods=["GET"]),
+            Route("/control/model-proxy", model_proxy_endpoint, methods=["GET", "POST"]),
             Route("/v1/models", models_endpoint, methods=["GET"]),
             Route("/v1/chat/completions", chat_endpoint, methods=["POST"]),
             Route("/healthz", health_endpoint, methods=["GET"]),
@@ -1109,7 +1194,9 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
     app.add_middleware(Barrier, role=app.state.drain_role)
     app.state.cfg = cfg
     app.state.backend = backend
+    app.state.model_proxy = ModelProxy(backend, cfg.model_proxy_file if getattr(backend, "is_router", False) else None)
     app.state.metrics = Metrics()
+    app.state.direct_metrics = Metrics()
     app.state.probe_timings = {}
     app.state.openapi = build_openapi(cfg)
     return app

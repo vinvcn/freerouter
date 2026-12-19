@@ -19,7 +19,7 @@ from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
 from .nim_pool import _Leaf
 from .opencode_go_settings import OpenCodeGoSettings, public_model
-from .probe import empty_measurement, measure_stream, upstream_error_text
+from .probe import proxy_test, empty_measurement, measure_stream, upstream_error_text
 from .request_metrics import (
     add_request_metrics,
     request_metric_sample,
@@ -139,22 +139,13 @@ class OpenCodeGoBackend:
     # -- accounting ------------------------------------------------------
 
     def _record_usage(self, base: str, usage: Any) -> None:
-        if not isinstance(usage, dict):
-            return
-        prompt = int(usage.get("prompt_tokens") or 0)
-        completion = int(usage.get("completion_tokens") or 0)
-        details = usage.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or 0)
-        leaf = self._leaves[base]
-        leaf.prompt += prompt
-        leaf.completion += completion
-        leaf.cached += cached
+        self._leaves[base].record_usage(usage)
 
     def _commit_usage(
         self, base: str, usage: Any, *, started: float,
         first_token_s: float | None, stream: bool, status: str,
     ) -> None:
-        if not isinstance(usage, dict):
+        if proxy_test.get() or not isinstance(usage, dict):
             return
         self._record_usage(base, usage)
         if self.usage_events is not None:
@@ -178,14 +169,10 @@ class OpenCodeGoBackend:
         error: str | None,
         ttft_s: float | None = None,
     ) -> None:
+        if proxy_test.get():
+            return
         leaf = self._leaves[base]
-        if ok and ttft_s is not None:
-            leaf.ttft_ms_total += max(0.0, ttft_s) * 1000
-            leaf.ttft_samples += 1
-        if not ok:
-            leaf.errors += 1
-            leaf.last_error = error or "upstream error"
-            leaf.last_error_ts = time.time()
+        leaf.record_result(ok, error, ttft_s)
 
     # -- forwarding ------------------------------------------------------
 
@@ -242,6 +229,7 @@ class OpenCodeGoBackend:
 
     def _release(self, base: str) -> None:
         self._leaves[base].inflight = max(0, self._leaves[base].inflight - 1)
+        self._leaves[base].record_direct(inflight=-1)
 
     async def forward(
         self,
@@ -259,7 +247,9 @@ class OpenCodeGoBackend:
             started = time.perf_counter()
         leaf = self._leaves[base]
         leaf.inflight += 1
-        leaf.requests += 1
+        leaf.record_direct(inflight=1, requests_total=1)
+        if not proxy_test.get():
+            leaf.requests += 1
         public_model = str(body.get("model") or base)
         payload = dict(body)
         payload["model"] = base.removeprefix("opencode-go/")
@@ -507,6 +497,7 @@ class OpenCodeGoBackend:
         now = time.time()
         return {
             "inflight": leaf.inflight,
+            "direct": dict(leaf.direct),
             "prompt_tokens_total": leaf.prompt,
             "completion_tokens_total": leaf.completion,
             "cached_tokens_total": leaf.cached,

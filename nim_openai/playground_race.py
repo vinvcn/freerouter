@@ -15,7 +15,8 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .drain import tracked_task
 from .completion import SseCompletionAggregator
 from .errors import OpenAIError, upstream_timeout_error
-from .sse import SseTokenDetector, complete_sse_events, observe_sse_event
+from .probe import wrapper_origin_headers
+from .sse import SseTokenDetector, complete_sse_events, observe_sse_event, sse_done
 
 log = logging.getLogger(__name__)
 
@@ -314,10 +315,10 @@ class PlaygroundRace:
             lane.cm = self.router._get_client().stream(
                 "POST", lane.inst["url"] + "/v1/chat/completions",
                 json=self.payload,
-                headers=(
-                    {"x-request-id": self.request_id}
-                    if self.request_id else None
-                ),
+                headers={
+                    **wrapper_origin_headers(),
+                    **({"x-request-id": self.request_id} if self.request_id else {}),
+                } or None,
             )
             lane.closed = False
             try:
@@ -621,12 +622,14 @@ class PlaygroundRace:
         observed = b""
 
         def observe(chunk: bytes, *, final: bool = False) -> None:
-            nonlocal observed, error_text
+            nonlocal observed, error_text, completed
             events, observed = complete_sse_events(observed + chunk)
             if final and observed:
                 events.append(observed)
                 observed = b""
             for event in events:
+                if sse_done(event):
+                    completed = True
                 sse_error, usage = observe_sse_event(event)
                 if usage is not None:
                     self._observe_usage(usage)
@@ -651,8 +654,9 @@ class PlaygroundRace:
                 observe(b"", final=True)
                 completed = True
             except (GeneratorExit, asyncio.CancelledError):
-                client_cancelled = True
-                self.router._race_client_cancelled(self.model)
+                if not completed:
+                    client_cancelled = True
+                    self.router._race_client_cancelled(self.model)
                 raise
             except Exception as exc:
                 # This exception is re-raised into _race_track_stream, which

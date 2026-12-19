@@ -1473,3 +1473,22 @@ async def test_window_blocks_text_before_body(tmp_path, monkeypatch, router):
             else:
                 assert (await client.get("/metrics")).json()["drain"]["closed"]
         assert (await client.post("/v1/chat/completions")).status_code != 503
+
+
+@pytest.mark.asyncio
+async def test_wrapper_keeps_proxy_load_out_of_direct_samples():
+    client, _ = make_client()
+    body = {
+        "model": "playground/moonshotai/kimi-k3.1-pro",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    async with client:
+        for headers in ({"x-nim-traffic-origin": "proxied"}, {}):
+            result = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert result.status_code == 200
+        m = (await client.get("/metrics")).json()
+        events = (await client.get("/request-metric-events")).json()["events"]
+    assert m["requests_total"] == 2 and m["direct"]["requests_total"] == 1
+    assert m["direct"]["completion_tokens_total"] == 2
+    assert [e.get("proxied", False) for e in events] == [True, False]

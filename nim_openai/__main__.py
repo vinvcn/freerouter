@@ -54,6 +54,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dashboard-managed OpenCode Go configuration JSON (never an env key)",
     )
     r.add_argument(
+        "--model-proxy-file",
+        default=os.environ.get(
+            "NIM_MODEL_PROXY_FILE", "~/.local/share/nim-openai/model-proxy.json",
+        ),
+        help="Dashboard-managed model proxy configuration and totals",
+    )
+    r.add_argument(
         "--playground-race-settings-file",
         default=os.environ.get(
             "NIM_PLAYGROUND_RACE_SETTINGS_FILE",
@@ -235,6 +242,7 @@ def main() -> None:
         router_lifecycle_state=args.router_lifecycle_state,
         router_maintenance_state=args.router_maintenance_state,
         opencode_go_settings_file=args.opencode_go_settings_file,
+        model_proxy_file=args.model_proxy_file,
         playground_race_settings_file=args.playground_race_settings_file,
         nim_provider_settings_file=args.nim_provider_settings_file,
         nim_rate_limit_state_file=args.nim_rate_limit_state_file,

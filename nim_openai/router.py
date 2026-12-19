@@ -42,7 +42,8 @@ from .opencode_go_settings import (
 from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
-from .probe import measure_stream, probe_headers
+from .sse import complete_sse_events, sse_done
+from .probe import measure_stream, probe_headers, proxy_attempt, proxy_test, wrapper_origin_headers
 
 log = logging.getLogger(__name__)
 
@@ -200,6 +201,8 @@ class RouterBackend:
         self._routes_total = 0
         self._sticky_routes = 0
         self._overflow_routes = 0
+        self._direct_overflow = 0
+        self._direct_prompt = self._direct_cached = 0
         self.playground_race_settings = PlaygroundRaceSettings(
             getattr(cfg, "playground_race_settings_file", "")
         )
@@ -1039,7 +1042,7 @@ class RouterBackend:
         skew where business is balanced; overflow accounting uses ``_load``.
         ``avoid`` skips nodes a race already placed a lane on.
         """
-        sticky = self._affinity.get(key, (None, 0.0))[0]
+        sticky = None if proxy_test.get() else self._affinity.get(key, (None, 0.0))[0]
         pool = [
             name for name in candidates if not avoid or name not in avoid
         ]
@@ -1062,10 +1065,13 @@ class RouterBackend:
                 and self._load(sticky) >= self._capacity(sticky)
             ):
                 self._overflow_routes += 1
+                if not proxy_attempt.get():
+                    self._direct_overflow += 1
         self._inflight[chosen] = self._inflight.get(chosen, 0) + 1
         self._note_reservation(chosen)
-        self._affinity[key] = (chosen, now)
-        self._routes_total += 1
+        if not proxy_test.get():
+            self._affinity[key] = (chosen, now)
+            self._routes_total += 1
         return chosen
 
     def _wake_waiter(self, model: str | None = None) -> None:
@@ -1653,18 +1659,24 @@ class RouterBackend:
             return 0
 
     def _record_usage(self, payload: Any) -> None:
+        if proxy_test.get():
+            return
         usage = payload.get("usage") if isinstance(payload, dict) else None
         if not isinstance(usage, dict):
             return
-        self._prompt_tokens_total += self._token_count(usage.get("prompt_tokens"))
+        prompt = self._token_count(usage.get("prompt_tokens"))
+        self._prompt_tokens_total += prompt
+        if not proxy_attempt.get():
+            self._direct_prompt += prompt
         self._completion_tokens_total += self._token_count(
             usage.get("completion_tokens")
         )
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict):
-            self._cached_tokens_total += self._token_count(
-                details.get("cached_tokens")
-            )
+            cached = self._token_count(details.get("cached_tokens"))
+            self._cached_tokens_total += cached
+            if not proxy_attempt.get():
+                self._direct_cached += cached
 
     def _observe_sse(self, chunk: bytes) -> str | None:
         error: str | None = None
@@ -1746,6 +1758,11 @@ class RouterBackend:
             "routes_total": self._routes_total,
             "sticky_routes": self._sticky_routes,
             "overflow_routes": self._overflow_routes,
+            "direct": {
+                "overflow_routes": self._direct_overflow,
+                "prompt_tokens_total": self._direct_prompt,
+                "cached_tokens_total": self._direct_cached,
+            },
             "queued_now": self._queued_now,
             "queue_waits_total": self._queue_waits_total,
             "queue_wait_samples_total": self._queue_wait_samples_total,
@@ -1976,7 +1993,15 @@ class RouterBackend:
                 payload["stream_options"] = stream_options
             if payload.get("stream"):
                 try:
-                    cm = client.stream("POST", url, json=payload)
+                    options = {}
+                    if proxy_attempt.get():
+                        options["headers"] = wrapper_origin_headers()
+                    if proxy_test.get() and inst.get("probe_key"):
+                        options["headers"] = probe_headers(
+                            inst["probe_key"], uuid.uuid4().hex,
+                            timeout=self.cfg.nim_probe_timeout_s,
+                        )
+                    cm = client.stream("POST", url, json=payload, **options)
                     upstream = await cm.__aenter__()
                 except BaseException as exc:
                     if isinstance(exc, httpx.TimeoutException):
@@ -2058,13 +2083,18 @@ class RouterBackend:
                 async def stream():
                     error_text = None
                     completed = False
+                    pending = b""
                     try:
                         async for chunk in upstream.aiter_bytes():
                             if "@" in model:
                                 chunk = _restore_stream_model(chunk, model)
-                            sse_error = self._observe_sse(chunk)
-                            if sse_error and error_text is None:
-                                error_text = sse_error
+                            events, pending = complete_sse_events(pending + chunk)
+                            for event in events:
+                                sse_error = self._observe_sse(event)
+                                if sse_error and error_text is None:
+                                    error_text = sse_error
+                                if sse_done(event):
+                                    completed = True
                             yield chunk
                         completed = True
                     except asyncio.CancelledError:
@@ -2264,6 +2294,8 @@ class RouterBackend:
         before: tuple[dict[tuple[str, str], tuple[str, float]], int, int, int],
         selected: list[str],
     ) -> None:
+        if not proxy_attempt.get():
+            self._direct_overflow -= self._overflow_routes - before[3]
         self._affinity, self._routes_total, self._sticky_routes, self._overflow_routes = before
         for name in selected:
             # A rollback restores tentative reservations; it does not free
@@ -2296,9 +2328,19 @@ class RouterBackend:
         return chosen, self.instances[chosen]
 
     async def _race_track_stream(self, model: str, stream: Any, status_code: int):
+        pending = b""
+        done = False
         try:
             async for chunk in stream:
+                frames, pending = complete_sse_events(pending + chunk)
+                done = done or any(sse_done(frame) for frame in frames)
                 yield chunk
+        except GeneratorExit as exc:
+            if done:
+                self._race_finish_status(model, status_code)
+            else:
+                self._race_finish_exception(model, exc)
+            raise
         except BaseException as exc:
             self._race_finish_exception(model, exc)
             raise
@@ -2306,6 +2348,8 @@ class RouterBackend:
             self._race_finish_status(model, status_code)
         finally:
             self._race_end(model)
+            if hasattr(stream, "aclose"):
+                await stream.aclose()
 
     def _race_begin(self, model: str) -> None:
         metrics = self._race_model_metrics(model)
@@ -2411,6 +2455,8 @@ class RouterBackend:
             lane.sticky = False
         if lane.overflow:
             self._overflow_routes -= 1
+            if not proxy_attempt.get():
+                self._direct_overflow -= 1
             lane.overflow = False
         if lane.route_counted:
             lane.route_counted = False

@@ -125,6 +125,7 @@ class Metrics:
         usage_known: bool = True,
         error: str | None = None,
         counted: bool = True,
+        proxied: bool = False,
     ) -> None:
         """Finish a previously received request; never increment its count.
 
@@ -167,6 +168,7 @@ class Metrics:
                 )
                 if usage_known:
                     add_request_metrics(self._request_metrics, request_sample)
+                    request_sample["proxied"] = proxied
                     self._request_metric_events.record(request_sample, end_ts=now)
             self._events.append(
                 {

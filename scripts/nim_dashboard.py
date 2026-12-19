@@ -102,6 +102,7 @@ smoke_manager = SmokeJobManager(
 )
 # Load the chart asset once: the overview is served on every refresh and a
 # missing asset should fail at startup, not as an empty HTTP response.
+PROXY_CHARTS = Path(__file__).with_name("proxy_charts.js").read_text(encoding="utf-8")
 TTFT_CHARTS = Path(__file__).with_name("ttft_charts.js").read_text(encoding="utf-8")
 REQUEST_METRIC_CHARTS = Path(__file__).with_name(
     "request_metric_charts.js"
@@ -455,6 +456,28 @@ def record_usage_event(event: dict) -> None:
         return
     _api_usage_events.append(dict(event))
     prune_usage_events(float(event["end_ts"]))
+
+
+def record_traffic(scope, now, sample, uptime, *, wrapper=False, baseline=True):
+    """Keep the provider's full load and the overview's direct traffic separate."""
+    for prefix, values in (("", sample), ("direct:", sample.get("direct"))):
+        if values is None:
+            continue
+        record_scope_sample(
+            prefix + scope, now,
+            {
+                "prompt_tokens": values.get("prompt_tokens_total"),
+                "completion_tokens": values.get("completion_tokens_total"),
+                "cached_tokens": values.get("cached_tokens_total"),
+                "requests": values.get("requests_total"),
+                "errors": values.get("errors_total"),
+                "ttft_ms_total": values.get("ttft_ms_total"),
+                "ttft_samples_total": values.get("ttft_samples_total"),
+                **(request_metrics_totals(values) if wrapper else {}),
+            },
+            int(values.get("active_streams" if wrapper else "inflight") or 0),
+            source_uptime=uptime, baseline=baseline,
+        )
 
 
 def record_scope_sample(
@@ -1487,6 +1510,13 @@ def router_poll_loop() -> None:
                     "requests": routing.get("routes_total"),
                     "errors": 0,
                 }, None, source_uptime=metrics.get("uptime_s"))
+                direct = routing.get("direct")
+                if direct is not None:
+                    record_scope_sample("direct:playground", now, {
+                        "prompt_tokens": direct.get("prompt_tokens_total"),
+                        "cached_tokens": direct.get("cached_tokens_total"),
+                        "requests": direct.get("overflow_routes"),
+                    }, None, source_uptime=uptime)
                 api_providers = (
                     ("nim", routing.get("nim") or {}),
                     ("opencode-go", routing.get("opencode_go") or {}),
@@ -1501,20 +1531,9 @@ def router_poll_loop() -> None:
                         for label, st in (
                             model_state.get("accounts") or {}
                         ).items():
-                            record_scope_sample(
-                                f"{provider_id}|{model}|{label}", now,
-                                {
-                                    "prompt_tokens": st.get("prompt_tokens_total"),
-                                    "completion_tokens": st.get("completion_tokens_total"),
-                                    "cached_tokens": st.get("cached_tokens_total"),
-                                    "requests": st.get("requests_total"),
-                                    "errors": st.get("errors_total"),
-                                    "ttft_ms_total": st.get("ttft_ms_total"),
-                                    "ttft_samples_total": st.get("ttft_samples_total"),
-                                },
-                                int(st.get("inflight") or 0),
-                                source_uptime=metrics.get("uptime_s"),
-                                baseline=baseline_round,
+                            record_traffic(
+                                f"{provider_id}|{model}|{label}", now, st,
+                                metrics.get("uptime_s"), baseline=baseline_round,
                             )
                 baseline_round = False
             else:
@@ -1765,31 +1784,18 @@ def poll_loop(cfg: dict[str, str]) -> None:
             if metrics and metrics.get("ok"):
                 entry["metrics"] = metrics
                 entry["last_success"] = now
-                wins = metrics.get("windows") or {}
+                direct = metrics.get("direct", metrics)
+                wins = direct.get("windows") or {}
                 entry["history"].append(
                     [
                         now,
                         float(wins.get("tps_1s") or 0.0),
                         float(wins.get("tps_10s") or 0.0),
                         float(wins.get("tps_60s") or 0.0),
-                        int(metrics.get("active_streams") or 0),
+                        int(direct.get("active_streams") or 0),
                     ]
                 )
-                record_scope_sample(
-                    scope, now,
-                    {
-                        "prompt_tokens": metrics.get("prompt_tokens_total"),
-                        "completion_tokens": metrics.get("completion_tokens_total"),
-                        "cached_tokens": 0,
-                        "requests": metrics.get("requests_total"),
-                        "errors": metrics.get("errors_total"),
-                        "ttft_ms_total": metrics.get("ttft_ms_total"),
-                        "ttft_samples_total": metrics.get("ttft_samples_total"),
-                        **request_metrics_totals(metrics),
-                    },
-                    int(metrics.get("active_streams") or 0),
-                    source_uptime=metrics.get("uptime_s"),
-                )
+                record_traffic(scope, now, metrics, metrics.get("uptime_s"), wrapper=True)
         time.sleep(POLL_INTERVAL_S)
 
 
@@ -2197,6 +2203,29 @@ def global_tps_history(instances: list[dict], now: float) -> list[list[float]]:
     return timeline
 
 
+def direct_history(history, *, split=False):
+    """Use the same window functions for the aggregate, including P90 and TPS.
+
+    Older sources without a direct series predate the split. Replace each
+    upgraded source as a unit, even when no direct events have arrived yet.
+    """
+    direct = list(history)
+    for index in (0, 1, 2, 5, 6, 9, 10):
+        rows = history[index]
+        direct[index] = {
+            scope.removeprefix("direct:"): values
+            for scope, values in rows.items()
+            if scope.startswith("direct:") or "direct:" + scope not in history[2]
+        }
+    for index in (7, 11):
+        direct[index] = tuple(e for e in history[index] if not e.get("proxied"))
+    if split:
+        # Old wrapper events have no origin marker, including those retained
+        # across an upgrade. Never infer direct traffic from those samples.
+        direct[11] = tuple(e for e in direct[11] if e.get("proxied") is False)
+    return tuple(direct)
+
+
 def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     now = time.time()
     window = window if window in WINDOW_OPTIONS else DEFAULT_WINDOW_S
@@ -2260,11 +2289,19 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     total_tps_10s = 0.0
     total_tps_60s = 0.0
     total_active = 0
-    for inst in instances:
-        wins = (inst["metrics"] or {}).get("windows") or {}
+    split = "direct" in (routing or {}) or "direct:playground" in history[2]
+    unclassified = {
+        inst["name"] for inst in instances
+        if split and inst["metrics"] and "direct" not in inst["metrics"]
+    }
+    classified = [inst for inst in instances if inst["name"] not in unclassified]
+    for inst in classified:
+        raw = inst["metrics"] or {}
+        direct = raw.get("direct", raw)
+        wins = direct.get("windows") or {}
         total_tps_10s += float(wins.get("tps_10s") or 0.0)
         total_tps_60s += float(wins.get("tps_60s") or 0.0)
-        total_active += int((inst["metrics"] or {}).get("active_streams") or 0)
+        total_active += int(direct.get("active_streams") or 0)
 
     # Cache identical scope groups (Playground model/provider share one).
     (
@@ -2494,8 +2531,20 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     # providers' own cached tokens (node rows carry cached_tokens = 0, so
     # they must stay out of the denominator).
     global_cache_from = api_scopes + ["playground"]
-    global_scopes = pg_scopes + api_scopes
-    global_metrics = payload(global_scopes, global_cache_from)["metrics"]
+    direct_pg = [s for s in pg_scopes if not split or "direct:" + s in scope_started]
+    global_scopes = direct_pg + api_scopes
+    overview = direct_history(history, split=split)
+    _usage_events = overview[7]
+
+    def direct_window(scopes, cache_from=None):
+        return scope_window(scopes, now, window, cache_from=cache_from, history=overview)
+
+    global_metrics = direct_window(global_scopes, global_cache_from)
+    direct_providers = {
+        "nim": direct_window(nim_scopes),
+        "opencode-go": direct_window(go_scopes),
+        "playground": direct_window(direct_pg, ["playground"]),
+    }
     total_tps_10s += _usage_window(api_scopes, now - 10, now, _usage_events) / 10
     total_tps_60s += _usage_window(api_scopes, now - 60, now, _usage_events) / 60
     coverage_scopes = [
@@ -2505,8 +2554,13 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     global_metrics["coverage_s"] = min(window, max(0.0, now - min(
         (scope_started[scope] for scope in coverage_scopes), default=now,
     )))
-    global_metrics["overflow_routes"] = pg_metrics["overflow_routes"]
-    global_metrics["series"]["overflow"] = pg_metrics["series"]["overflow"]
+    if "direct:playground" in scope_rows:
+        # Router direct cache samples carry the direct overflow counter.
+        slots = _scope_buckets(["playground"], now, window, overview[0], overview[1])
+        overflow_series = [[ts, cell["sums"][3]] for ts, cell in sorted(slots.items())]
+    for summary in (global_metrics, direct_providers["playground"]):
+        summary["overflow_routes"] = sum(value for _, value in overflow_series)
+        summary["series"]["overflow"] = overflow_series
 
     providers: list[dict] = []
     if nim_state.get("configured"):
@@ -2560,6 +2614,8 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
         ]),
         "models": pg_models,
     })
+    for provider in providers:
+        provider["direct_metrics"] = direct_providers[provider["id"]]
     global_probe_metrics = aggregate_probe_metrics([
         provider["probe_metrics"] for provider in providers
     ])
@@ -2574,6 +2630,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "seconds": int(window), "label": WINDOW_OPTIONS[window],
             "bucket_s": int(chart_bucket_s(window)),
             "coverage_s": global_metrics["coverage_s"],
+            "unclassified_nodes": len(unclassified),
         },
         "totals": {
             "tps_10s": round(total_tps_10s, 3),
@@ -2587,7 +2644,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             ),
         },
         "instances": instances,
-        "global_tps_history": global_tps_history(instances, now),
+        "global_tps_history": global_tps_history(classified, now),
         "router": routing,
         "control": control,
         "race_settings": race_settings,
@@ -2787,6 +2844,16 @@ PAGE = """
                  margin-right: 5px; border-radius: 3px; }
   /* providers → models → accounts/nodes */
   .provider { margin-top: 28px; }
+  .proxy-head,.proxy-detail summary { padding: 12px 16px; overflow-wrap: anywhere; }
+  .proxy-head { display:flex; gap:6px 18px; justify-content:space-between; flex-wrap:wrap;
+                border-bottom:1px solid #30363d; font-weight:600; }
+  .proxy-head span { font-size:13px; font-weight:400; }
+  .proxy-detail summary { cursor:pointer; font-size:14px; }
+  .proxy-detail summary:hover { background:#1a2330; }
+  .proxy-detail .provider-summary { margin:6px 0 0 16px; }
+  .proxy-detail .provider-summary span { white-space:nowrap; }
+  .proxy-detail .proxy-detail { border-top:1px solid #30363d; margin-left:14px; }
+  #proxy-rows > .proxy-detail { background:#10161f; border:1px solid #30363d; border-radius:8px; margin-top:12px; }
   .provider-heading { display: flex; align-items: flex-start; justify-content: space-between;
                       gap: 16px; flex-wrap: wrap; }
   .provider-heading > div:first-child p { margin: 2px 0 0; }
@@ -2962,6 +3029,9 @@ PAGE = """
   }
   @media (max-width: 650px) {
     th, td { padding: 8px 6px; font-size: 12px; }
+    .proxy-detail .metrics { grid-template-columns:minmax(0,1fr); padding:8px; }
+    .proxy-detail .proxy-detail { margin-left:4px; }
+    .proxy-detail .provider-summary { margin-left:0; gap:4px 12px; }
     .metrics, .aggregate-trends .metrics { grid-template-columns: 1fr; }
     .metrics { gap: 12px; padding: 0 12px 14px; }
     .metrics > div { padding: 12px; }
@@ -3079,6 +3149,9 @@ PAGE = """
     </a>
     <span class="nav-section-label">服务</span>
     <div id="provider-nav"></div>
+    <a class="nav-link" href="/model-proxy.html" title="模型代理">
+      <span class="nav-icon">P</span><span class="nav-label">模型代理</span>
+    </a>
     <span class="nav-section-label">图片 Provider</span>
     <a class="nav-link" href="/images" title="Playground Images">
       <span class="nav-icon" aria-hidden="true">I</span><span class="nav-label">Playground Images</span>
@@ -3116,7 +3189,8 @@ PAGE = """
   </div>
 </div>
 <main>
-  <div id="overview" style="display:flex; justify-content:flex-end; margin-bottom:8px;">
+  <div id="overview" style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+    <span class="sub">全局聚合仅统计直连请求 · <a href="#section-proxied">查看模型代理统计</a></span>
     <button class="expand" id="aggregate-toggle" type="button" aria-expanded="false"
             aria-controls="aggregate-trends">展开指标 ▾</button>
   </div>
@@ -3136,8 +3210,17 @@ PAGE = """
   </section>
   <p class="hint">同一会话尽量走同一节点 / 账号；活动节点有空位时优先，满后才唤醒冻结节点；
     NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
-    上游错误原样返回，Provider、账号与节点之间都不自动转移。</p>
+    直接调用沿用原路由，proxied/ 模型按配置顺序切换目标。</p>
   <div id="providers"></div>
+  <section class="provider" id="section-proxied" aria-label="Proxied 模型代理">
+    <div class="provider-heading">
+      <div><h2>Proxied · 模型代理</h2><p class="sub" id="proxy-summary" role="status">正在读取代理状态…</p></div>
+      <div class="provider-actions"><a class="expand" href="/model-proxy.html">管理模型代理</a></div>
+    </div>
+    <p class="sub">代理请求及其所有底层尝试均不计入全局聚合。仅统计业务流量，按结束时间归属，输出按生成区间回填。</p>
+    <div id="proxy-rows" hidden></div>
+  </section>
+
   <section class="provider image-provider" id="section-image-provider" aria-label="图片 Provider">
     <div class="provider-heading">
       <div><h2>图片 Provider</h2><p class="sub">独立 Images API；不折算为文本 TPS、缓存命中率或 Tokens</p></div>
@@ -3166,6 +3249,7 @@ PAGE = """
 </div>
 </div>
 <script>
+__PROXY_CHARTS__
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
       GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",
       NIM_TTFT_COLOR = "#b392f0", PG_TTFT_COLOR = "#e2c9ff",
@@ -4019,18 +4103,20 @@ function drawCells(panel, cells) {
   cells.forEach((c, i) => {
     const cv = canvases[i];
     if (!cv) return;
-    const bucketS = (DATA.window || {}).bucket_s || 1;
-    const chartStart = Math.floor((DATA.now - windowSeconds()) / bucketS) * bucketS;
+    const bucketS = c.bucketS || (DATA.window || {}).bucket_s || 1;
+    const now = c.asOf ?? DATA.now;
+    const chartStart = Math.floor((now - windowSeconds()) / bucketS) * bucketS;
+    const chartEnd = c.liveBucket ? Math.floor(now / bucketS) * bucketS + bucketS : chartStart + windowSeconds();
     const opts = {fixedMax: c.fixedMax, emptyText: c.empty, currentFmt: c.currentFmt,
                   cumulative: c.cumulative,
-                  windowStart: chartStart, windowEnd: chartStart + windowSeconds()};
+                  windowStart: chartStart, windowEnd: chartEnd};
     const lines = (c.lines || [{name: "TPS", values: c.points || [], color: c.color || BLUE}])
       .map(l => ({...l, values: (l.values || []).filter(p =>
-                  p[1] != null && p[0] >= chartStart && p[0] < chartStart + windowSeconds()),
+                  p[1] != null && p[0] >= chartStart && p[0] < chartEnd),
                   alwaysVisible: c.allowSingle}));
     const enough = c.allowSingle ? 1 : 2;
     const ttftSamplePoints = Array.isArray(c.ttftPoints) &&
-      c.ttftPoints.length && !Array.isArray(c.ttftPoints[0])
+      c.ttftPoints.length && Array.isArray(c.ttftPoints[0])
       ? c.ttftPoints
       : (c.ttftPoints || []).flatMap(series => series.values || []);
     const comboHasPoints = c.chartType === "ttftCombo" && (
@@ -4545,6 +4631,7 @@ function aggRow(name, sub, m, showOverflow) {
 function aggregateProviders(data) {
   return (data.providers || []).filter(p => p.metrics).map(p => ({
     ...p,
+    metrics: p.direct_metrics || p.metrics,
     short: providerShort(p.label),
     style: PROVIDER_STYLE[p.id] || PROVIDER_STYLE.playground,
   }));
@@ -4572,7 +4659,7 @@ function renderAggregate(data) {
         p.metrics, false);
     }).join("");
     document.getElementById("aggregate-rows").innerHTML =
-      aggRow("全局", "所有提供者", g, true) +
+      aggRow("全局", "仅直连请求", g, true) +
       apiRows +
       aggRow("Playground", `${(pg.models || []).length} 个模型 · ${(data.totals || {}).instances || 0} 个节点`,
         pg.metrics || {}, true);
@@ -4625,11 +4712,7 @@ function renderAggregate(data) {
      chartType: "ttftCombo", ttftPoints,
      chartLabel: `${trendLabel()} · 柱：TPS（左轴）· 线：TTFT（右轴 ms / s，无样本不补零）`},
     {label: "上游流", value: cellHeadline("active", g, providers),
-     sub: "wrapper active_streams；Playground 客户端竞速请求与 lane 见各模型卡片"
-       + (providerPath ? ` · ${providerPath}` : "")
-       + (((data.router || {}).queued_now || 0) > 0
-         ? ` · router 排队 ${data.router.queued_now}` : "")
-       + wrapperQueueBadge(data.router),
+     sub: "仅直连上游流 · " + providerPath,
      lines: lines("active"), legend,
      chartLabel: `${trendLabel()} · 桶末各节点 wrapper 流之和（非请求数）`},
     {label: "缓存命中率", value: cellHeadline("cache", g, providers), sub: "全局按缓存输入量加权",
@@ -4991,8 +5074,11 @@ function update(data) {
       : w.coverage_s + 1 < w.seconds
         ? `本次进程已积累 ${formatCoverage(w.coverage_s)}，未积累部分不计为零`
         : `已覆盖完整 ${w.label}`;
+  if (w.unclassified_nodes) document.getElementById("window-coverage").textContent +=
+    ` · ${w.unclassified_nodes} 个节点未区分直连流量，已从全局聚合排除`;
   document.querySelectorAll("[data-window-label]").forEach(el => { el.textContent = w.label; });
   renderAggregate(data);
+  refreshProxySummary(data);
   renderTopology(data);
   renderImages(data.images || {});
   renderControl(data.control || {});
@@ -5522,6 +5608,7 @@ setInterval(tick, 1000);
 def overview_page() -> str:
     return (
         PAGE.replace("__TTFT_CHARTS__", TTFT_CHARTS)
+        .replace("__PROXY_CHARTS__", PROXY_CHARTS)
         .replace("__REQUEST_METRIC_CHARTS__", REQUEST_METRIC_CHARTS)
         .replace("__ROUTER_V1__", ROUTER_V1)
         .replace("__ROUTER_BASE__", f"http://127.0.0.1:{ROUTER_PORT}")
@@ -5706,6 +5793,7 @@ NIM_UPSTREAM_TO_PUBLIC = {
     upstream: public for public, (upstream, _) in NIM_SETTINGS_ROUTES.items()
 }
 PROTECTED_POST_ROUTES = {
+    "/api/model-proxy",
     "/api/playground-race/settings",
     "/api/smoke",
     "/api/smoke/cancel",
@@ -6023,6 +6111,24 @@ class Handler(BaseHTTPRequestHandler):
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
+        elif path == "/model-proxy.html":
+            body = (NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_bytes()
+            ctype = "text/html; charset=utf-8"
+        elif path == "/api/model-proxy":
+            endpoint = "/control/model-proxy"
+            params = urllib.parse.parse_qs(split.query)
+            if "window" in params:
+                try:
+                    window = int(params["window"][0])
+                except ValueError:
+                    window = 0
+                if window not in WINDOW_OPTIONS:
+                    self.send_error(400)
+                    return
+                endpoint += f"?window={window}"
+            status, result = _router_settings_action(None, endpoint, 10)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
         elif path == "/api/nim/settings":
             status, result = nim_settings_action(None)
             body = json.dumps(result).encode("utf-8")
@@ -6103,6 +6209,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 (stdlib API)
         path = urllib.parse.urlsplit(self.path).path
         if path not in {
+            "/api/model-proxy",
             "/api/control/models",
             "/api/playground-race/settings",
             "/api/smoke",
@@ -6164,7 +6271,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if path == "/api/playground-race/settings":
+                if path == "/api/model-proxy":
+                    status, result = _router_settings_action(payload, "/control/model-proxy", 300)
+                elif path == "/api/playground-race/settings":
                     status, result = playground_race_action(
                         payload, "/control/playground-race/settings",
                     )
