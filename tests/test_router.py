@@ -2973,7 +2973,7 @@ async def test_probes_use_unified_models_without_business_counters(
     monkeypatch.setattr(backend.nim_pool, "_auto_select", select_nim)
 
     async def fake_measure(
-        _, *, url, payload, headers, timeout, skip_error_body=False,
+        _, *, url, payload, headers, timeout, skip_error_body=False, outer_deadline=False,
     ):
         capacity_samples.append((
             sum(backend._probe_inflight.values()),
@@ -4158,3 +4158,53 @@ async def test_playground_error_body_read_timeout_returns_504(
     assert backend._inflight["kimi-k3.1-pro-ph01"] == 0
     await client.aclose()
     await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_nim_probe_timeout_releases_only_pool_slot(tmp_path, monkeypatch):
+    """A second cancellation during HTTP/1.1 cleanup strands an ACTIVE connection."""
+    import httpcore
+
+    router, app_client, _ = make_router_app(tmp_path, monkeypatch, {}, api_keys="k1")
+    router.cfg.nim_probe_timeout_s = 0.2
+    model = "nim/z-ai/glm-5.3-flash"
+    received = asyncio.Event()
+
+    async def upstream(reader, writer):
+        try:
+            line = await reader.readline()
+            if line.startswith(b"POST"):
+                received.set()
+                await reader.read()  # stall before headers until client disconnects
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+        finally:
+            writer.close()
+
+    # Widen the normal scheduling gap between selection and transport, then
+    # keep cleanup pending across the second deadline on the old code.
+    select = router.nim_pool._auto_select
+    close = httpcore.AsyncHTTP11Connection._response_closed
+
+    async def slow_select(*args, **kwargs):
+        await asyncio.sleep(0.04)
+        return await select(*args, **kwargs)
+
+    async def slow_close(self):
+        await asyncio.sleep(0.08)
+        await close(self)
+
+    monkeypatch.setattr(router.nim_pool, "_auto_select", slow_select)
+    monkeypatch.setattr(httpcore.AsyncHTTP11Connection, "_response_closed", slow_close)
+    server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    monkeypatch.setattr(nim_pool, "NIM_UPSTREAM", url)
+    async with server, app_client, httpx.AsyncClient(
+        trust_env=False, limits=httpx.Limits(max_connections=1),
+    ) as client:
+        monkeypatch.setattr(NimKeyPool, "_get_client", lambda self: client)
+        await router._probe_model("nim", model)
+        assert received.is_set()
+        assert (await client.get(url, timeout=0.5)).status_code == 200
+    await router.close()

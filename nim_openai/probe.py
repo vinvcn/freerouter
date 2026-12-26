@@ -231,6 +231,7 @@ async def measure_stream(
     headers: dict[str, str],
     timeout: float,
     skip_error_body: bool = False,
+    outer_deadline: bool = False,
 ) -> dict[str, Any]:
     """Run one streaming request and return its probe measurement.
 
@@ -275,7 +276,10 @@ async def measure_stream(
                 done = _consume_event(buffer, result, started) or done
 
     try:
-        async with asyncio.timeout(timeout) as deadline:
+        # Router probes already time out selection and streaming together.
+        # A second cancellation can interrupt HTTP/1.1 cleanup and strand
+        # an ACTIVE pool slot. Standalone probes still need a total deadline.
+        async with asyncio.timeout(None if outer_deadline else timeout) as deadline:
             await consume_response()
         result["ok"] = done and result.get("error") is None
         if not done and result["error"] is None:
