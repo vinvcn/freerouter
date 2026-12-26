@@ -14,8 +14,10 @@ from pathlib import Path
 import httpx
 
 from .errors import OpenAIError
+from .nim_provider_settings import NIM_MODELS_URL
+from .opencode_go_settings import OPENCODE_GO_CATALOG_URL
 
-TEST_URL = "https://integrate.api.nvidia.com/v1/models"
+TEST_URLS = {"nim": NIM_MODELS_URL, "opencode-go": OPENCODE_GO_CATALOG_URL}
 
 
 def validate_url(value):
@@ -60,7 +62,9 @@ class ProxyClient:
         self.active += 1
         try:
             yield self.client
-        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+        except httpx.ConnectTimeout:
+            raise httpx.ConnectTimeout("proxy route connection timed out") from None
+        except (httpx.ProxyError, httpx.ConnectError):
             raise OpenAIError(
                 "代理出口连接失败，请检查代理地址、凭据及上游可达性",
                 status_code=502, error_type="upstream_error", code="egress_proxy_failed",
@@ -142,7 +146,10 @@ class NetworkProxy:
                 raise ValueError("请先填写代理地址")
             ensure_proxy_support(url)
             if action == "test":
-                return await self.test(url)
+                provider = payload.get("provider")
+                if not isinstance(provider, str) or provider not in TEST_URLS:
+                    raise ValueError("请选择要测试的 Provider")
+                return await self.test(url, TEST_URLS[provider])
         elif action == "clear":
             url, models = None, set()
         elif action in ("model", "provider"):
@@ -176,12 +183,12 @@ class NetworkProxy:
         return self.snapshot()
 
     @staticmethod
-    async def test(url):
+    async def test(url, target):
         started = time.perf_counter()
         try:
             async with asyncio.timeout(8), httpx.AsyncClient(
                 proxy=url, trust_env=False,
-            ) as client, client.stream("GET", TEST_URL) as response:
+            ) as client, client.stream("GET", target) as response:
                 status = response.status_code
         except (httpx.HTTPError, TimeoutError):
             raise OpenAIError(

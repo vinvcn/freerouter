@@ -159,3 +159,38 @@ async def test_missing_socks_support_preserves_current_proxy(tmp_path, monkeypat
             await settings.update({"action": action, "url": "socks5://localhost:1080"}, PROVIDERS)
         assert exc.value.code == "egress_socks_unavailable"
         assert settings.snapshot() == before
+
+
+@pytest.mark.asyncio
+async def test_proxy_connect_timeout_retains_timeout_type(tmp_path):
+    settings = NetworkProxy(str(tmp_path / "nim.json"), Config())
+    await configure(settings)
+    try:
+        with pytest.raises(httpx.ConnectTimeout, match="proxy route connection timed out"):
+            async with settings.for_model(NIM).lease():
+                raise httpx.ConnectTimeout("sensitive proxy failure")
+    finally:
+        await settings.close()
+
+
+@pytest.mark.asyncio
+async def test_proxy_connectivity_tests_selected_provider(tmp_path, monkeypatch):
+    settings = NetworkProxy(str(tmp_path / "nim.json"), Config())
+    await configure(settings)
+    calls = []
+
+    async def fake_test(url, target):
+        calls.append((url.host, target))
+
+    monkeypatch.setattr(settings, "test", fake_test)
+    await settings.update({"action": "test", "provider": "nim"}, PROVIDERS)
+    await settings.update({
+        "action": "test", "provider": "opencode-go", "url": "http://draft:7890",
+    }, PROVIDERS)
+    assert calls == [
+        ("localhost", "https://integrate.api.nvidia.com/v1/models"),
+        ("draft", "https://opencode.ai/inference/go/v1/models"),
+    ]
+    assert settings.snapshot()["endpoint"] == "http://localhost:7890"
+    with pytest.raises(ValueError, match="请选择要测试的 Provider"):
+        await settings.update({"action": "test", "provider": "https://arbitrary.invalid"}, PROVIDERS)

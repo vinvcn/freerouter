@@ -3218,6 +3218,11 @@ PAGE = """
       <input id="network-proxy-url" type="password" autocomplete="new-password"
              placeholder="http://127.0.0.1:7890">
       <button class="expand" type="submit">保存地址</button>
+      <label for="network-proxy-test-provider">测试 Provider</label>
+      <select id="network-proxy-test-provider">
+        <option value="nim">NVIDIA NIM</option>
+        <option value="opencode-go">OpenCode Go</option>
+      </select>
       <button class="expand" type="button" data-network-action="test">测试连接</button>
       <button class="expand" type="button" data-network-action="clear">清除代理并关闭全部</button>
     </form>
@@ -4185,7 +4190,7 @@ function renderNetworkProxy() {
       button.setAttribute("aria-pressed", String(on));
     }
   }
-  for (const button of document.querySelectorAll("#network-proxy-form button")) {
+  for (const button of document.querySelectorAll("#network-proxy-form button, #network-proxy-form select")) {
     button.disabled = networkProxyPending;
   }
 }
@@ -4214,18 +4219,21 @@ async function changeNetworkProxy(payload) {
   if (networkProxyPending) return;
   networkProxyPending = true;
   networkProxyRevision++;
+  const testContext = payload.action === "test"
+    ? `${payload.url ? "未保存的地址" : "已保存的地址"} · ${payload.provider === "nim" ? "NVIDIA NIM" : "OpenCode Go"} · `
+    : "";
   renderNetworkProxy();
   try {
     const result = await requestNetworkProxy(payload);
     if (payload.action === "test") {
-      showNetworkProxyStatus(`连接成功 · ${result.latency_ms} ms · HTTP ${result.status}`);
+      showNetworkProxyStatus(`${testContext}连接成功 · ${result.latency_ms} ms · HTTP ${result.status}`);
     } else {
       networkProxy = result;
       if (["save", "clear"].includes(payload.action)) networkProxyInput.value = "";
       showNetworkProxyStatus("已保存");
     }
   } catch (error) {
-    showNetworkProxyStatus(error.message);
+    showNetworkProxyStatus(testContext + error.message);
     document.getElementById("network-proxy").open = true;
   } finally {
     networkProxyPending = false;
@@ -4243,7 +4251,11 @@ document.addEventListener("click", event => {
   if (!button) return;
   const {networkAction, networkModel, networkBatch, networkProvider} = button.dataset;
   if (networkAction === "test") {
-    changeNetworkProxy({action: "test", url: networkProxyInput.value.trim() || null});
+    changeNetworkProxy({
+      action: "test",
+      url: networkProxyInput.value.trim() || null,
+      provider: document.getElementById("network-proxy-test-provider").value,
+    });
   } else if (networkAction === "clear") {
     if (window.confirm("清除代理地址并关闭所有模型的代理？")) changeNetworkProxy({action: "clear"});
   } else if (networkModel) {

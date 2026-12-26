@@ -1291,7 +1291,8 @@ directory.
   on `127.0.0.1:8011` under `default.target`, `Restart=on-failure`.
   API-provider calls ignore inherited proxy environment variables. The
   Dashboard’s **网络代理** panel saves and tests one HTTP, HTTPS or SOCKS5
-  proxy address. Enable it per NIM or OpenCode Go model, or use the
+  proxy address against the selected Provider. Enable it per NIM or OpenCode Go
+  model, or use the
   Provider-level buttons to update all its models. New requests and
   model probes pick up the saved settings immediately. A failed proxy
   connection returns an error. Final usage events include the selected
