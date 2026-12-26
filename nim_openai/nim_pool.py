@@ -691,6 +691,7 @@ class NimKeyPool:
         session: str,
         timeout: float,
         max_tokens: int,
+        outer_deadline: bool = False,
         pinned: int | None = None,
         account_test: bool = False,
     ) -> tuple[str, dict[str, Any]]:
@@ -756,6 +757,7 @@ class NimKeyPool:
                 payload=payload,
                 headers={"authorization": f"Bearer {key}"},
                 timeout=timeout,
+                outer_deadline=outer_deadline,
                 skip_error_body=skip_error_body,
             )
             if not account_test:

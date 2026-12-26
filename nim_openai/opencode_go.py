@@ -468,6 +468,7 @@ class OpenCodeGoBackend:
         session: str,
         timeout: float,
         max_tokens: int,
+        outer_deadline: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         """Measure one automatic route without touching business counters."""
         if not self.configured or model not in self.public_models:
@@ -486,6 +487,7 @@ class OpenCodeGoBackend:
                 payload=payload,
                 headers=self._headers(session),
                 timeout=timeout,
+                outer_deadline=outer_deadline,
             )
             return _ACCOUNT_LABEL, result
         finally:

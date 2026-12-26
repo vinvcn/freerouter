@@ -1418,6 +1418,7 @@ class RouterBackend:
                         session=nonce,
                         timeout=self.cfg.nim_probe_timeout_s,
                         max_tokens=self.cfg.nim_probe_max_tokens,
+                        outer_deadline=True,
                     )
                     target = f"@{account}"
                 elif provider == "opencode_go":
@@ -1427,6 +1428,7 @@ class RouterBackend:
                         session=f"ses_probe_{nonce}",
                         timeout=self.cfg.nim_probe_timeout_s,
                         max_tokens=self.cfg.nim_probe_max_tokens,
+                        outer_deadline=True,
                     )
                     target = f"@{account}"
                 else:
@@ -1443,6 +1445,7 @@ class RouterBackend:
                             timeout=self.cfg.nim_probe_timeout_s,
                         ),
                         timeout=self.cfg.nim_probe_timeout_s,
+                        outer_deadline=True,
                     )
             ok = bool(result.get("ok"))
             state = self._empty_probe_state(
