@@ -1,0 +1,196 @@
+"""Dashboard-managed egress for external text models."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import time
+from contextlib import asynccontextmanager
+from importlib.util import find_spec
+from pathlib import Path
+
+import httpx
+
+from .errors import OpenAIError
+
+TEST_URL = "https://integrate.api.nvidia.com/v1/models"
+
+
+def validate_url(value):
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value):
+        raise ValueError("请输入有效的代理地址")
+    try:
+        url = httpx.URL(value)
+        if (
+            url.scheme not in {"http", "https", "socks5", "socks5h"}
+            or not url.host or url.path != "/" or url.query or url.fragment
+            or (url.port is not None and not 1 <= url.port <= 65535)
+        ):
+            raise ValueError()
+        httpx.Proxy(url)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("代理地址须为 HTTP、HTTPS 或 SOCKS5 URL") from None
+    return url
+
+
+def ensure_proxy_support(url):
+    if url.scheme in {"socks5", "socks5h"} and find_spec("socksio") is None:
+        raise OpenAIError(
+            "Router 缺少 SOCKS 支持，请安装 requirements.txt 中的依赖",
+            status_code=503, error_type="server_error", code="egress_socks_unavailable",
+        )
+
+
+class ProxyClient:
+    def __init__(self, url, timeout):
+        ensure_proxy_support(url)
+        self.client = httpx.AsyncClient(proxy=url, trust_env=False, timeout=timeout)
+        self.active = 0
+        self.retired = False
+
+    async def retire(self):
+        self.retired = True
+        if not self.active:
+            await self.client.aclose()
+
+    @asynccontextmanager
+    async def lease(self):
+        self.active += 1
+        try:
+            yield self.client
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+            raise OpenAIError(
+                "代理出口连接失败，请检查代理地址、凭据及上游可达性",
+                status_code=502, error_type="upstream_error", code="egress_proxy_failed",
+            ) from None
+        finally:
+            self.active -= 1
+            if self.retired and not self.active:
+                await self.client.aclose()
+
+    @asynccontextmanager
+    async def stream(self, *args, **kwargs):
+        async with self.lease() as client, client.stream(*args, **kwargs) as response:
+            yield response
+
+    async def post(self, *args, **kwargs):
+        async with self.lease() as client:
+            return await client.post(*args, **kwargs)
+
+
+class NetworkProxy:
+    def __init__(self, settings_file, cfg):
+        self.path = (
+            Path(f"{settings_file}.network-proxy.json").expanduser()
+            if settings_file else None
+        )
+        self.timeout = httpx.Timeout(
+            cfg.read_timeout, connect=cfg.connect_timeout, pool=cfg.connect_timeout,
+        )
+        self.url = None
+        self.models = set()
+        self.pool = None
+        if self.path:
+            try:
+                data = json.loads(self.path.read_text())
+            except FileNotFoundError:
+                return
+            if data["url"] is not None:
+                self.url = validate_url(data["url"])
+                self.models = set(data["models"])
+
+    def snapshot(self):
+        endpoint = None
+        if self.url is not None:
+            endpoint = str(self.url.copy_with(username=None, password=None)).rstrip("/")
+        return {"configured": self.url is not None, "endpoint": endpoint, "models": sorted(self.models)}
+
+    def for_model(self, model):
+        if model not in self.models:
+            return None
+        if self.pool is None:
+            self.pool = ProxyClient(self.url, self.timeout)
+        return self.pool
+
+    async def close(self):
+        if self.pool is not None:
+            pool, self.pool = self.pool, None
+            await pool.retire()
+
+    def save(self, url, models):
+        if self.path is None:
+            raise OSError("network proxy persistence is disabled")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".network-proxy-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump({"url": str(url) if url else None, "models": sorted(models)}, out)
+            os.replace(name, self.path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    async def update(self, payload, providers):
+        action = payload.get("action")
+        url, models = self.url, self.models.copy()
+        if action in ("save", "test"):
+            raw_url = payload.get("url")
+            if raw_url is not None:
+                url = validate_url(raw_url)
+            elif action == "save" or url is None:
+                raise ValueError("请先填写代理地址")
+            ensure_proxy_support(url)
+            if action == "test":
+                return await self.test(url)
+        elif action == "clear":
+            url, models = None, set()
+        elif action in ("model", "provider"):
+            provider, enabled = payload.get("provider"), payload.get("enabled")
+            if not isinstance(provider, str) or provider not in providers or type(enabled) is not bool:
+                raise ValueError("无效的 Provider 或代理开关")
+            selected = set(providers[provider])
+            if action == "model":
+                model = payload.get("model")
+                if not isinstance(model, str) or model not in selected:
+                    raise ValueError("模型不存在")
+                selected = {model}
+            if enabled:
+                if url is None:
+                    raise ValueError("请先保存代理地址")
+                ensure_proxy_support(url)
+                models.update(selected)
+            else:
+                if action == "provider":
+                    selected = {model for model in models if model.startswith(f"{provider}/")}
+                models.difference_update(selected)
+        else:
+            raise ValueError("无效的代理操作")
+        self.save(url, models)
+        old_pool = None
+        if url != self.url:
+            old_pool, self.pool = self.pool, None
+        self.url, self.models = url, models
+        if old_pool is not None:
+            await old_pool.retire()
+        return self.snapshot()
+
+    @staticmethod
+    async def test(url):
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(8), httpx.AsyncClient(
+                proxy=url, trust_env=False,
+            ) as client, client.stream("GET", TEST_URL) as response:
+                status = response.status_code
+        except (httpx.HTTPError, TimeoutError):
+            raise OpenAIError(
+                "代理连通性测试失败，请检查代理地址和凭据",
+                status_code=502, code="egress_proxy_test_failed",
+            ) from None
+        if status not in {200, 401, 403}:
+            raise OpenAIError(
+                f"代理测试目标返回 HTTP {status}",
+                status_code=502, code="egress_proxy_test_failed",
+            )
+        return {"latency_ms": round((time.perf_counter() - started) * 1000), "status": status}

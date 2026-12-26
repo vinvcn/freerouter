@@ -40,6 +40,7 @@ class UsageEventLog:
         stream: bool,
         status: str,
         usage: Any,
+        egress: str | None = None,
     ) -> None:
         """Commit a request once; never sum cumulative per-chunk usage."""
         if not isinstance(usage, dict):
@@ -71,6 +72,8 @@ class UsageEventLog:
             ),
             "cached_tokens": max(0, int(details.get("cached_tokens") or 0)),
         }
+        if egress is not None:
+            event["egress"] = egress
         if proxy_attempt.get():
             event["proxied"] = True
         with self._lock:
