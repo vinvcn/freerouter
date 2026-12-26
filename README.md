@@ -24,6 +24,21 @@ their count during an upgrade. The router stores rolling numeric aggregates for 
 History starts with the first recorded request after upgrade. See [模型代理 V1](docs/model-proxy.md) for behavior and
 acceptance cases.
 
+## OpenAI provider (ChatGPT OAuth)
+
+The unified router includes an optional `openai/` provider backed by one
+dashboard-managed official ChatGPT OAuth account (Plus/Pro quota). It exposes
+`openai/<model>` (and `openai/<alias>`) IDs through the existing
+`/v1/models` and `/v1/chat/completions` endpoints, translates requests to the
+ChatGPT Codex Responses protocol, and never falls back to NIM, Playground,
+OpenCode Go or a platform API key. Configure it from the dashboard at
+`/openai-settings.html`: OAuth login/logout/re-authorization, model sync,
+aliases, capabilities, independent concurrency/rate-limit/timeout limits and
+a quota-warning minimal test prompt. Credentials and settings live under
+`~/.local/share/nim-openai/` with mode `0600`; official quota is unknown and
+never estimated. See [OpenAI provider](docs/openai-provider.md) for behavior,
+defaults and acceptance cases.
+
 ## Isolated image provider (this worktree)
 
 The Images worktrees include a separate Playground Images API,

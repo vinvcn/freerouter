@@ -39,6 +39,18 @@ from .opencode_go_settings import (
     fetch_catalog,
     normalize_model_id,
 )
+from .openai_oauth import (
+    OPENAI_OAUTH_AUTHORIZE_URL,
+    OPENAI_OAUTH_CLIENT_ID,
+    OPENAI_OAUTH_REDIRECT_URI,
+    OPENAI_OAUTH_REVOKE_URL,
+    OPENAI_OAUTH_SCOPES,
+    OPENAI_OAUTH_TOKEN_URL,
+    OpenAIOAuthConfig,
+    OpenAIOAuthManager,
+)
+from .openai_provider import OpenAIProviderBackend
+from .openai_provider_settings import OpenAIProviderSettings
 from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
@@ -266,6 +278,31 @@ class RouterBackend:
         )
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
+        self.openai_settings = OpenAIProviderSettings(
+            getattr(cfg, "openai_provider_settings_file", "")
+        )
+        oauth_config = OpenAIOAuthConfig(
+            client_id=getattr(cfg, "openai_oauth_client_id", OPENAI_OAUTH_CLIENT_ID),
+            authorize_url=getattr(
+                cfg, "openai_oauth_authorize_url", OPENAI_OAUTH_AUTHORIZE_URL
+            ),
+            token_url=getattr(cfg, "openai_oauth_token_url", OPENAI_OAUTH_TOKEN_URL),
+            revoke_url=getattr(cfg, "openai_oauth_revoke_url", OPENAI_OAUTH_REVOKE_URL),
+            redirect_uri=getattr(
+                cfg, "openai_oauth_redirect_uri", OPENAI_OAUTH_REDIRECT_URI
+            ),
+            scopes=getattr(cfg, "openai_oauth_scopes", OPENAI_OAUTH_SCOPES),
+        )
+        self.openai_oauth = OpenAIOAuthManager(
+            getattr(cfg, "openai_provider_credentials_file", ""),
+            self.openai_settings,
+            oauth_config,
+        )
+        self.openai_provider = OpenAIProviderBackend(
+            cfg, self.openai_settings, self.openai_oauth, self.usage_events
+        )
+        if self.openai_provider.configured:
+            log.info("OpenAI provider: loaded signed-in ChatGPT account")
 
     def _assert_race_loopback(self) -> None:
         if not any(entry["enabled"] for entry in self.playground_race_settings.models.values()):
@@ -686,6 +723,76 @@ class RouterBackend:
             "latency_ms": round((time.perf_counter() - started) * 1000, 1),
             "usage": usage if isinstance(usage, dict) else {},
         }
+
+    def openai_settings_snapshot(self) -> dict[str, Any]:
+        settings = self.openai_settings.snapshot()
+        provider = self.openai_provider.snapshot()
+        settings.update({
+            "configured": provider["configured"],
+            "active": provider["active"],
+            "account": self.openai_oauth.account_snapshot(),
+            "usage": provider["usage"],
+            "redirect_uri": self.openai_oauth.config.redirect_uri,
+        })
+        return settings
+
+    async def update_openai_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist and activate one dashboard settings mutation."""
+        action = payload.get("action")
+        if action == "sync_models":
+            sync = await self.openai_provider.sync_models()
+            snapshot = self.openai_settings_snapshot()
+            snapshot["sync"] = sync
+            return snapshot
+        self.openai_settings.update(payload)
+        return self.openai_settings_snapshot()
+
+    async def test_openai_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self.openai_provider.test_model(payload)
+
+    async def start_openai_oauth(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        result = self.openai_oauth.begin_login()
+        result["listener"] = await self.openai_oauth.start_listener()
+        return result
+
+    async def complete_openai_oauth(self, payload: dict[str, Any]) -> dict[str, Any]:
+        callback_url = payload.get("callback_url")
+        code = payload.get("code")
+        state = payload.get("state")
+        if callback_url is not None and not isinstance(callback_url, str):
+            raise OpenAIError(
+                "callback_url must be a string", status_code=400,
+                code="oauth_callback_invalid",
+            )
+        if code is not None and not isinstance(code, str):
+            raise OpenAIError(
+                "code must be a string", status_code=400, code="oauth_code_missing",
+            )
+        if state is not None and not isinstance(state, str):
+            raise OpenAIError(
+                "state must be a string", status_code=400, code="oauth_state_invalid",
+            )
+        await self.openai_oauth.complete_login(
+            callback_url=callback_url, code=code, state=state,
+        )
+        self.openai_provider.notify_login()
+        return self.openai_settings_snapshot()
+
+    async def complete_openai_oauth_callback(
+        self, params: dict[str, str],
+    ) -> dict[str, Any]:
+        from urllib.parse import urlencode
+
+        callback_url = (
+            "http://localhost/oauth/openai/callback?" + urlencode(params)
+        )
+        await self.openai_oauth.complete_login(callback_url=callback_url)
+        self.openai_provider.notify_login()
+        return self.openai_settings_snapshot()
+
+    async def logout_openai(self) -> dict[str, Any]:
+        await self.openai_oauth.logout()
+        return self.openai_settings_snapshot()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -1647,6 +1754,7 @@ class RouterBackend:
             self._probe_task = asyncio.create_task(
                 self._probe_loop(), name="nim-model-probes"
             )
+        await self.openai_provider.startup()
 
     @staticmethod
     def _token_count(value: Any) -> int:
@@ -1791,6 +1899,11 @@ class RouterBackend:
                     if model in self.opencode_go.public_models
                     and self.opencode_go.configured
                 },
+                **{
+                    model: leaf.inflight
+                    for model, leaf in self.openai_provider._leaves.items()
+                    if model in self.openai_provider.public_models()
+                },
             },
             "probe_inflight": {
                 name: count
@@ -1811,6 +1924,7 @@ class RouterBackend:
             },
             "nim": self.nim_pool.snapshot(),
             "opencode_go": self.opencode_go.snapshot(),
+            "openai": self.openai_provider.snapshot(),
             "playground_race": self.playground_race_metrics(),
         }
 
@@ -1849,6 +1963,7 @@ class RouterBackend:
                 })
         entries.extend(self.nim_pool.model_entries())
         entries.extend(self.opencode_go.model_entries())
+        entries.extend(self.openai_provider.model_entries())
         return entries
 
     async def health(self) -> dict[str, Any]:
@@ -1875,6 +1990,7 @@ class RouterBackend:
             "inactive_instance_count": len(inactive),
             "nim": self.nim_pool.health(),
             "opencode_go": self.opencode_go.health(),
+            "openai": self.openai_provider.health(),
         }
 
     async def refresh(self) -> None:
@@ -1920,6 +2036,12 @@ class RouterBackend:
     ) -> JSONResponse | StreamingResponse:
         """Forward one validated body; pinned names become wrapper names."""
         model = str(body.get("model") or "")
+        # The openai/ prefix is exclusive: failures never fall through to
+        # NIM, OpenCode Go or Playground.
+        if model == "openai" or model.startswith("openai/"):
+            return await self.openai_provider.forward(
+                body, started=started, session=session,
+            )
         nim_target = self.nim_pool.resolve(model)
         if nim_target is not None:
             base, pinned = nim_target
@@ -2613,6 +2735,7 @@ class RouterBackend:
             self._probe_attempts.clear()
             await self.nim_pool.close()
             await self.opencode_go.close()
+            await self.openai_provider.close()
             if self._client is not None:
                 await self._client.aclose()
                 self._client = None

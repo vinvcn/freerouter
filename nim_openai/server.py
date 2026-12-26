@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -391,7 +392,7 @@ async def chat_endpoint(request: Request) -> JSONResponse | StreamingResponse:
             req = ChatRequest.model_validate(body)
         except ValidationError as exc:
             raise InvalidRequest(f"invalid request: {exc.errors()}") from exc
-        validate_request(req)
+        validate_request(req, allow_structured=req.model.startswith("openai/"))
         request_model = req.model
         monitor_probe = backend_probe(request)
         is_stream = bool(req.stream)
@@ -958,6 +959,140 @@ async def opencode_go_test_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(result, headers={"cache-control": "no-store"})
 
 
+async def _json_object_or_error(
+    request: Request,
+) -> dict[str, Any] | JSONResponse:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "object required"}, 400)
+    return payload
+
+
+async def openai_settings_endpoint(request: Request) -> JSONResponse:
+    """Read or mutate dashboard-managed OpenAI provider settings."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    if request.method == "GET":
+        return JSONResponse(
+            backend.openai_settings_snapshot(),
+            headers={"cache-control": "no-store"},
+        )
+    payload = await _json_object_or_error(request)
+    if isinstance(payload, JSONResponse):
+        return payload
+    try:
+        snapshot = await backend.update_openai_settings(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    except OSError:
+        log.exception("cannot persist OpenAI provider settings")
+        exc = OpenAIError(
+            "cannot persist OpenAI provider settings; previous configuration retained",
+            status_code=500,
+            code="settings_persistence_failed",
+        )
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
+async def openai_test_endpoint(request: Request) -> JSONResponse:
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    payload = await _json_object_or_error(request)
+    if isinstance(payload, JSONResponse):
+        return payload
+    try:
+        result = await backend.test_openai_model(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(result, headers={"cache-control": "no-store"})
+
+
+async def openai_oauth_start_endpoint(request: Request) -> JSONResponse:
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    if request.method == "POST":
+        raw = await request.body()
+        if raw.strip():
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse({"ok": False, "error": "invalid JSON"}, 400)
+            if not isinstance(payload, dict):
+                return JSONResponse({"ok": False, "error": "object required"}, 400)
+    try:
+        result = await backend.start_openai_oauth()
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(result, headers={"cache-control": "no-store"})
+
+
+async def openai_oauth_complete_endpoint(request: Request) -> JSONResponse:
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    payload = await _json_object_or_error(request)
+    if isinstance(payload, JSONResponse):
+        return payload
+    try:
+        snapshot = await backend.complete_openai_oauth(payload)
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    except OSError:
+        log.exception("cannot persist OpenAI credentials")
+        exc = OpenAIError(
+            "cannot persist OpenAI credentials",
+            status_code=500,
+            code="oauth_persistence_failed",
+        )
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
+async def openai_oauth_logout_endpoint(request: Request) -> JSONResponse:
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    try:
+        snapshot = await backend.logout_openai()
+    except OpenAIError as exc:
+        return _error_response(exc, uuid.uuid4().hex)
+    return JSONResponse(snapshot, headers={"cache-control": "no-store"})
+
+
+def _oauth_callback_html(ok: bool, message: str) -> HTMLResponse:
+    title = "OpenAI 登录成功" if ok else "OpenAI 登录失败"
+    body = (
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        f"<title>{title}</title></head>"
+        "<body style=\"font-family:sans-serif;padding:32px;background:#0d1117;"
+        "color:#e6edf3\"><h1>" + title + "</h1><p>" + html.escape(message)
+        + "</p><p>请返回看板设置页查看状态。</p></body></html>"
+    )
+    return HTMLResponse(body, status_code=200 if ok else 400)
+
+
+async def openai_oauth_callback_endpoint(request: Request) -> HTMLResponse:
+    """Browser redirect target when the callback URL goes through intercept."""
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return _oauth_callback_html(False, "router backend required")
+    try:
+        await backend.complete_openai_oauth_callback(dict(request.query_params))
+    except OpenAIError as exc:
+        return _oauth_callback_html(False, exc.message)
+    except Exception:  # noqa: BLE001 - callback page must stay readable
+        log.exception("OpenAI OAuth callback failed")
+        return _oauth_callback_html(False, "OpenAI login failed")
+    return _oauth_callback_html(True, "OpenAI 账号已登录，可关闭此窗口。")
+
+
 async def index_endpoint(request: Request) -> JSONResponse:
     cfg: Config = request.app.state.cfg
     return JSONResponse(
@@ -977,6 +1112,12 @@ async def index_endpoint(request: Request) -> JSONResponse:
                 "/control/nim/test-key",
                 "/control/opencode-go/settings",
                 "/control/opencode-go/test",
+                "/control/openai/settings",
+                "/control/openai/test",
+                "/control/openai/oauth/start",
+                "/control/openai/oauth/complete",
+                "/control/openai/oauth/logout",
+                "/oauth/openai/callback",
                 "/control/playground-race/settings",
                 "/openapi.json",
                 "/docs",
@@ -1178,6 +1319,32 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                 "/control/opencode-go/test",
                 opencode_go_test_endpoint,
                 methods=["POST"],
+            ),
+            Route(
+                "/control/openai/settings",
+                openai_settings_endpoint,
+                methods=["GET", "POST"],
+            ),
+            Route("/control/openai/test", openai_test_endpoint, methods=["POST"]),
+            Route(
+                "/control/openai/oauth/start",
+                openai_oauth_start_endpoint,
+                methods=["POST"],
+            ),
+            Route(
+                "/control/openai/oauth/complete",
+                openai_oauth_complete_endpoint,
+                methods=["POST"],
+            ),
+            Route(
+                "/control/openai/oauth/logout",
+                openai_oauth_logout_endpoint,
+                methods=["POST"],
+            ),
+            Route(
+                "/oauth/openai/callback",
+                openai_oauth_callback_endpoint,
+                methods=["GET"],
             ),
             Route(
                 "/control/playground-race/settings",
