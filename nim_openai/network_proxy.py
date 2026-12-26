@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 import time
@@ -18,6 +19,14 @@ from .nim_provider_settings import NIM_MODELS_URL
 from .opencode_go_settings import OPENCODE_GO_CATALOG_URL
 
 TEST_URLS = {"nim": NIM_MODELS_URL, "opencode-go": OPENCODE_GO_CATALOG_URL}
+
+
+def _hide_socks_auth_trace(record: logging.LogRecord) -> bool:
+    # HTTP Core writes the raw auth tuple in this DEBUG event.
+    return not record.getMessage().startswith("setup_socks5_connection.started")
+
+
+logging.getLogger("httpcore.socks").addFilter(_hide_socks_auth_trace)
 
 
 def validate_url(value):
@@ -99,11 +108,20 @@ class NetworkProxy:
         if self.path:
             try:
                 data = json.loads(self.path.read_text())
+                models = data["models"]
+                if not isinstance(models, list) or not all(isinstance(model, str) for model in models):
+                    raise ValueError("invalid saved proxy models")
+                if data["url"] is not None:
+                    self.url = validate_url(data["url"])
+                    self.models = set(models)
+                elif models:
+                    raise ValueError("enabled proxy models require a saved URL")
             except FileNotFoundError:
                 return
-            if data["url"] is not None:
-                self.url = validate_url(data["url"])
-                self.models = set(data["models"])
+            except (OSError, TypeError, KeyError, ValueError):
+                raise RuntimeError(
+                    f"cannot load proxy settings from {self.path}; repair the file before restarting"
+                ) from None
 
     def snapshot(self):
         endpoint = None
@@ -131,6 +149,8 @@ class NetworkProxy:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
                 json.dump({"url": str(url) if url else None, "models": sorted(models)}, out)
+                out.flush()
+                os.fsync(out.fileno())
             os.replace(name, self.path)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -178,8 +198,20 @@ class NetworkProxy:
         if url != self.url:
             old_pool, self.pool = self.pool, None
         self.url, self.models = url, models
-        if old_pool is not None:
-            await old_pool.retire()
+        try:
+            directory_fd = os.open(self.path.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            raise OpenAIError(
+                "代理设置已生效，但无法确认持久化到磁盘",
+                status_code=500, error_type="server_error", code="egress_proxy_sync_failed",
+            ) from None
+        finally:
+            if old_pool is not None:
+                await old_pool.retire()
         return self.snapshot()
 
     @staticmethod

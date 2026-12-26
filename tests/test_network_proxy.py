@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import os
 import stat
 
 import httpx
@@ -194,3 +196,22 @@ async def test_proxy_connectivity_tests_selected_provider(tmp_path, monkeypatch)
     assert settings.snapshot()["endpoint"] == "http://localhost:7890"
     with pytest.raises(ValueError, match="请选择要测试的 Provider"):
         await settings.update({"action": "test", "provider": "https://arbitrary.invalid"}, PROVIDERS)
+
+
+def test_authenticated_socks_debug_trace_is_filtered(caplog):
+    logger = logging.getLogger("httpcore.socks")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        logger.debug("setup_socks5_connection.started auth=(b'test-user', b'test-password')")
+        logger.debug("setup_socks5_connection.complete")
+    assert "test-password" not in caplog.text
+    assert "setup_socks5_connection.complete" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_proxy_file_and_parent_are_synced(tmp_path, monkeypatch):
+    settings = NetworkProxy(str(tmp_path / "nim.json"), Config())
+    synced = []
+    monkeypatch.setattr("nim_openai.network_proxy.os.fsync", lambda fd: synced.append(os.fstat(fd)))
+    await configure(settings)
+    assert len(synced) == 4
+    assert [stat.S_ISDIR(entry.st_mode) for entry in synced] == [False, True, False, True]
