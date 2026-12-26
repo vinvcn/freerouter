@@ -1,6 +1,7 @@
 starlette>=1.0
 uvicorn>=0.30
-httpx[socks]>=0.28
+httpx>=0.28
+httpx-socks[anyio]>=0.13.1,<0.14
 pydantic>=2
 psutil>=5.9
 PyYAML>=6

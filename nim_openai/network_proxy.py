@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
+import ssl
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from importlib.util import find_spec
 from pathlib import Path
 
+import anyio
 import httpx
 
 from .errors import OpenAIError
@@ -19,14 +19,24 @@ from .nim_provider_settings import NIM_MODELS_URL
 from .opencode_go_settings import OPENCODE_GO_CATALOG_URL
 
 TEST_URLS = {"nim": NIM_MODELS_URL, "opencode-go": OPENCODE_GO_CATALOG_URL}
+SOCKS_SCHEMES = {"socks5", "socks5h"}
 
+try:
+    from httpx_socks import AsyncProxyTransport
+    from python_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError, ProxyType
+except ImportError:
+    AsyncProxyTransport = None
+    SOCKS_CONNECT_ERRORS = ()
+    SOCKS_TIMEOUT_ERRORS = ()
+else:
+    SOCKS_CONNECT_ERRORS = (ProxyConnectionError, ProxyError)
+    SOCKS_TIMEOUT_ERRORS = (ProxyTimeoutError,)
 
-def _hide_socks_auth_trace(record: logging.LogRecord) -> bool:
-    # HTTP Core writes the raw auth tuple in this DEBUG event.
-    return not record.getMessage().startswith("setup_socks5_connection.started")
-
-
-logging.getLogger("httpcore.socks").addFilter(_hide_socks_auth_trace)
+PROXY_CONNECTION_ERRORS = (
+    httpx.ProxyError, httpx.ConnectError, ssl.SSLError,
+    anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream,
+) + SOCKS_CONNECT_ERRORS
+PROXY_TIMEOUT_ERRORS = (httpx.ConnectTimeout,) + SOCKS_TIMEOUT_ERRORS
 
 
 def validate_url(value):
@@ -43,11 +53,19 @@ def validate_url(value):
         httpx.Proxy(url)
     except (ValueError, httpx.InvalidURL):
         raise ValueError("代理地址须为 HTTP、HTTPS 或 SOCKS5 URL") from None
+    if url.scheme in SOCKS_SCHEMES:
+        username, password = url.username, url.password
+        if bool(username) != bool(password):
+            raise ValueError("SOCKS5 认证须同时提供用户名和密码")
+        if max(len(username.encode("utf-8")), len(password.encode("utf-8"))) > 255:
+            raise ValueError("SOCKS5 用户名和密码各自最多 255 字节")
+        if not username.isascii() or not password.isascii():
+            raise ValueError("SOCKS5 用户名和密码须使用 ASCII 字符")
     return url
 
 
 def ensure_proxy_support(url):
-    if url.scheme in {"socks5", "socks5h"} and find_spec("socksio") is None:
+    if url.scheme in SOCKS_SCHEMES and AsyncProxyTransport is None:
         raise OpenAIError(
             "Router 缺少 SOCKS 支持，请安装 requirements.txt 中的依赖",
             status_code=503, error_type="server_error", code="egress_socks_unavailable",
@@ -57,7 +75,16 @@ def ensure_proxy_support(url):
 class ProxyClient:
     def __init__(self, url, timeout):
         ensure_proxy_support(url)
-        self.client = httpx.AsyncClient(proxy=url, trust_env=False, timeout=timeout)
+        if url.scheme in SOCKS_SCHEMES:
+            # python-socks bounds negotiation and reads complete protocol replies.
+            username, password = httpx.Proxy(url).auth or (None, None)
+            transport = AsyncProxyTransport(
+                proxy_type=ProxyType.SOCKS5, proxy_host=url.host, proxy_port=url.port or 1080,
+                username=username, password=password, rdns=True, trust_env=False,
+            )
+            self.client = httpx.AsyncClient(transport=transport, trust_env=False, timeout=timeout)
+        else:
+            self.client = httpx.AsyncClient(proxy=url, trust_env=False, timeout=timeout)
         self.active = 0
         self.retired = False
 
@@ -71,9 +98,9 @@ class ProxyClient:
         self.active += 1
         try:
             yield self.client
-        except httpx.ConnectTimeout:
+        except PROXY_TIMEOUT_ERRORS:
             raise httpx.ConnectTimeout("proxy route connection timed out") from None
-        except (httpx.ProxyError, httpx.ConnectError):
+        except PROXY_CONNECTION_ERRORS:
             raise OpenAIError(
                 "代理出口连接失败，请检查代理地址、凭据及上游可达性",
                 status_code=502, error_type="upstream_error", code="egress_proxy_failed",
@@ -217,16 +244,17 @@ class NetworkProxy:
     @staticmethod
     async def test(url, target):
         started = time.perf_counter()
+        proxy = ProxyClient(url, httpx.Timeout(8))
         try:
-            async with asyncio.timeout(8), httpx.AsyncClient(
-                proxy=url, trust_env=False,
-            ) as client, client.stream("GET", target) as response:
+            async with asyncio.timeout(8), proxy.stream("GET", target) as response:
                 status = response.status_code
-        except (httpx.HTTPError, TimeoutError):
+        except (httpx.HTTPError, TimeoutError, OpenAIError):
             raise OpenAIError(
                 "代理连通性测试失败，请检查代理地址和凭据",
                 status_code=502, code="egress_proxy_test_failed",
             ) from None
+        finally:
+            await proxy.retire()
         if status not in {200, 401, 403}:
             raise OpenAIError(
                 f"代理测试目标返回 HTTP {status}",
