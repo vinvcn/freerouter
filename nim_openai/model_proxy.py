@@ -50,6 +50,10 @@ class Alias(BaseModel):
             n.startswith("proxied/") for n in names
         ):
             raise ValueError("禁止重复目标或引用其他代理")
+        # OpenAI models must never sit in a multi-target failover list: a
+        # failed OpenAI request may not silently switch to another provider.
+        if any(n == "openai" or n.startswith("openai/") for n in names):
+            raise ValueError("禁止将 openai/ 模型加入模型代理回退目标")
         return self
 
 

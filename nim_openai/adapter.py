@@ -45,10 +45,12 @@ UNSUPPORTED_FIELDS = {
 }
 
 
-def validate_request(req: ChatRequest) -> None:
+def validate_request(req: ChatRequest, *, allow_structured: bool = False) -> None:
     if req.n is not None and req.n != 1:
         raise UnsupportedFeature("n > 1 is not supported")
     for field_name, message in UNSUPPORTED_FIELDS.items():
+        if allow_structured and field_name == "response_format":
+            continue
         value = getattr(req, field_name, None)
         if value not in (None, False):
             raise UnsupportedFeature(message)

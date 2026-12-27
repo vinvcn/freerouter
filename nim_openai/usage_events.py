@@ -40,6 +40,7 @@ class UsageEventLog:
         stream: bool,
         status: str,
         usage: Any,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """Commit a request once; never sum cumulative per-chunk usage."""
         if not isinstance(usage, dict):
@@ -73,6 +74,10 @@ class UsageEventLog:
         }
         if proxy_attempt.get():
             event["proxied"] = True
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if key not in event and key not in {"seq"}:
+                    event[key] = value
         with self._lock:
             event["seq"] = self._next_seq
             self._next_seq += 1

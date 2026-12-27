@@ -132,6 +132,10 @@ OPENCODE_GO_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]
     / "reports" / "router" / "opencode-go-settings.html"
 )
+OPENAI_SETTINGS_PAGE = (
+    Path(__file__).resolve().parents[1]
+    / "reports" / "router" / "openai-settings.html"
+)
 NIM_SETTINGS_PAGE = (
     Path(__file__).resolve().parents[1]
     / "reports" / "router" / "nim-settings.html"
@@ -296,7 +300,7 @@ _api_usage_generation: str | None = None
 
 
 def _is_api_scope(scope: str) -> bool:
-    return scope.startswith(("nim|", "opencode-go|"))
+    return scope.startswith(("nim|", "opencode-go|", "openai|"))
 
 
 def _api_scopes(scopes: list[str]) -> list[str]:
@@ -450,7 +454,7 @@ def record_usage_event(event: dict) -> None:
     """Keep one final usage event for later interval-average aggregation."""
     if not isinstance(event, dict):
         return
-    if event.get("provider") not in ("nim", "opencode-go"):
+    if event.get("provider") not in ("nim", "opencode-go", "openai"):
         return
     if _usage_interval(event) is None:
         return
@@ -1520,6 +1524,7 @@ def router_poll_loop() -> None:
                 api_providers = (
                     ("nim", routing.get("nim") or {}),
                     ("opencode-go", routing.get("opencode_go") or {}),
+                    ("openai", routing.get("openai") or {}),
                 )
                 for provider_id, provider in api_providers:
                     if not provider.get("configured"):
@@ -2469,7 +2474,50 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     go_metrics = payload(go_scopes)["metrics"]
     go_metrics["routes_total"] = go_state.get("routes_total")
     go_metrics["sticky_routes"] = go_state.get("sticky_routes")
-    api_scopes = nim_scopes + go_scopes
+
+    openai_state = (routing or {}).get("openai") or {}
+    openai_models: list[dict] = []
+    openai_scopes: list[str] = []
+    openai_models_state = openai_state.get("models_state") or {}
+    for model in openai_state.get("models") or sorted(openai_models_state):
+        accounts_state = (
+            openai_models_state.get(model) or {}
+        ).get("accounts") or {}
+        leaves = []
+        model_scopes = []
+        for label, st in accounts_state.items():
+            scope = f"openai|{model}|{label}"
+            model_scopes.append(scope)
+            openai_scopes.append(scope)
+            leaves.append({
+                "id": label,
+                "kind": "account",
+                "scope": scope,
+                "state": {
+                    "inflight": int(st.get("inflight") or 0),
+                    "routes_total": st.get("routes_total"),
+                    "sticky_routes": st.get("sticky_routes"),
+                    "last_error": st.get("last_error"),
+                    "last_error_age_s": st.get("last_error_age_s"),
+                    "errors_by_category": st.get("errors_by_category") or {},
+                    "usage_pending": int(st.get("usage_pending") or 0),
+                },
+                **payload([scope]),
+            })
+        openai_models.append({
+            "id": model,
+            "label": (openai_state.get("labels") or {}).get(model, model),
+            "scope": f"openai|{model}",
+            "account_kind": "credential",
+            "probe": model_probe(model),
+            "probe_metrics": model_probe_metrics(model),
+            **payload(model_scopes),
+            "leaves": leaves,
+        })
+    openai_metrics = payload(openai_scopes)["metrics"]
+    openai_metrics["routes_total"] = openai_state.get("routes_total")
+    openai_metrics["sticky_routes"] = openai_state.get("sticky_routes")
+    api_scopes = nim_scopes + go_scopes + openai_scopes
 
     pg_scopes: list[str] = []
     pg_groups: dict[str, list[dict]] = {}
@@ -2543,6 +2591,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
     direct_providers = {
         "nim": direct_window(nim_scopes),
         "opencode-go": direct_window(go_scopes),
+        "openai": direct_window(openai_scopes),
         "playground": direct_window(direct_pg, ["playground"]),
     }
     total_tps_10s += _usage_window(api_scopes, now - 10, now, _usage_events) / 10
@@ -2587,6 +2636,22 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
                 model["probe_metrics"] for model in go_models
             ]),
             "models": go_models,
+        })
+    if openai_state.get("configured"):
+        providers.append({
+            "id": "openai",
+            "label": "OpenAI",
+            "configured": True,
+            "accounts": openai_state.get("accounts") or 0,
+            "account_kind": "credential",
+            "metrics": openai_metrics,
+            "probe_metrics": aggregate_probe_metrics([
+                model["probe_metrics"] for model in openai_models
+            ]),
+            "models": openai_models,
+            "usage": openai_state.get("usage") or {},
+            "limits": openai_state.get("limits") or {},
+            "account": openai_state.get("account") or {},
         })
     pg_models = []
     for model, leaves in sorted(pg_groups.items()):
@@ -2641,6 +2706,7 @@ def api_stats(window: int = DEFAULT_WINDOW_S) -> dict:
             "api_accounts": (
                 (nim_state.get("accounts") or 0)
                 + (go_state.get("accounts") or 0)
+                + (openai_state.get("accounts") or 0)
             ),
         },
         "instances": instances,
@@ -3163,6 +3229,9 @@ PAGE = """
     <a class="nav-link" href="/opencode-go-settings.html" title="OpenCode Go 设置">
       <span class="nav-icon" aria-hidden="true">Go</span><span class="nav-label">OpenCode Go</span>
     </a>
+    <a class="nav-link" href="/openai-settings.html" title="OpenAI 设置">
+      <span class="nav-icon" aria-hidden="true">O</span><span class="nav-label">OpenAI</span>
+    </a>
     <span class="nav-section-label">接入</span>
     <a class="nav-link" href="#connection-guide" title="连接和使用">
       <span class="nav-icon" aria-hidden="true">接</span><span class="nav-label">连接和使用</span>
@@ -3251,6 +3320,9 @@ PAGE = """
 <script>
 __PROXY_CHARTS__
 const GLOBAL_COLOR = "#ff9f43", NIM_COLOR = "#22d3ee", PG_COLOR = "#a3e635",
+      OPENAI_COLOR = "#10a37f", OPENAI_TTFT_COLOR = "#34d399",
+      OPENAI_INPUT_COLOR = "#5eead4", OPENAI_OUTPUT_COLOR = "#0f766e",
+      OPENAI_SUCCESS_COLOR = "#10a37f", OPENAI_ERR_COLOR = "#ff5c7a",
       GO_COLOR = "#d29922", GO_TTFT_COLOR = "#f0b72f",
       NIM_TTFT_COLOR = "#b392f0", PG_TTFT_COLOR = "#e2c9ff",
       ERR_COLOR = "#ff5c7a", BLUE = "#58a6ff", CACHE_COLOR = "#a3e635",
@@ -3266,11 +3338,14 @@ const PROVIDER_STYLE = {
         success: SUCCESS_COLOR, error: ERR_COLOR, ttft: NIM_TTFT_COLOR},
   "opencode-go": {color: GO_COLOR, input: GO_INPUT_COLOR, output: GO_OUTPUT_COLOR,
                   success: GO_SUCCESS_COLOR, error: GO_ERR_COLOR, ttft: GO_TTFT_COLOR},
+  openai: {color: OPENAI_COLOR, input: OPENAI_INPUT_COLOR, output: OPENAI_OUTPUT_COLOR,
+           success: OPENAI_SUCCESS_COLOR, error: OPENAI_ERR_COLOR, ttft: OPENAI_TTFT_COLOR},
   playground: {color: PG_COLOR, input: PG_INPUT_COLOR, output: PG_OUTPUT_COLOR,
                success: PG_SUCCESS_COLOR, error: PG_ERR_COLOR, ttft: PG_TTFT_COLOR},
 };
 function providerShort(label) {
-  return label === "NIM API" ? "NIM" : label === "OpenCode Go" ? "Go" : label;
+  return label === "NIM API" ? "NIM" : label === "OpenCode Go" ? "Go"
+    : label === "OpenAI" ? "OA" : label;
 }
 const fmt = v => v == null ? "–" : Number(v).toFixed(2);
 const fmtInt = v => v == null ? "–" : String(Math.round(v));
@@ -4147,7 +4222,8 @@ function renderProviderNav(providers) {
     const modelLinks = p.models.map((m, i) =>
       navLink(sectionId("model", m.scope), m.label, i + 1, true)
     ).join("");
-    const icon = p.id === "nim" ? "N" : p.id === "opencode-go" ? "G" : "P";
+    const icon = p.id === "nim" ? "N" : p.id === "opencode-go" ? "G"
+      : p.id === "openai" ? "O" : "P";
     return `<div>${navLink(sectionId("provider", p.id), p.label, icon)}
       <div class="model-nav">${modelLinks}</div></div>`;
   }).join("");
@@ -4161,7 +4237,9 @@ function providerHTML(p) {
     ? `${p.models.length} 个模型 · ${p.accounts} 个 API 账号`
     : p.id === "opencode-go"
       ? `${p.models.length} 个模型 · ${p.accounts} 个 API 凭据`
-      : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
+      : p.id === "openai"
+        ? `${p.models.length} 个模型 · ${p.accounts} 个 OAuth 凭据 · 待回填 ${(p.usage || {}).pending ?? 0} · 延迟事件 ${(p.usage || {}).delayed_events_total ?? 0}`
+        : `${p.models.length} 个模型 · ${count} ${isNode ? "个节点" : "个账号"}`;
   return `<article class="provider ${collapsed ? "is-collapsed" : ""}" id="${sectionId("provider", p.id)}" data-provider="${p.id}">
     <div class="provider-heading">
       <div><h2>${p.label}</h2><p class="sub">${sub}</p></div>
@@ -4179,6 +4257,7 @@ function providerHTML(p) {
       <div class="provider-actions">
         ${p.id === "nim" ? `<a class="expand provider-settings-link" href="/nim-settings.html">Provider 设置</a>` : ""}
         ${p.id === "opencode-go" ? `<a class="expand provider-settings-link" href="/opencode-go-settings.html">Provider 设置</a>` : ""}
+        ${p.id === "openai" ? `<a class="expand provider-settings-link" href="/openai-settings.html">Provider 设置</a>` : ""}
         <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
                 data-provider-toggle="${p.id}">${collapsed ? "展开 provider ▸" : "收起 provider ▴"}</button>
       </div>
@@ -4221,8 +4300,8 @@ function modelHTML(m, providerId) {
     <div class="model-header">
       <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : `个${accountWord}`}` : "受管模型"}</p></div>
       <div>
-        <div class="model-smoke" data-model-smoke="${esc(m.id)}"
-             data-smoke-provider="${esc(providerId || "")}"></div>
+        ${providerId === "openai" ? "" : `<div class="model-smoke" data-model-smoke="${esc(m.id)}"
+             data-smoke-provider="${esc(providerId || "")}"></div>`}
         ${hasLeaves ? `<button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
                 data-metrics-toggle="${m.scope}">${metricsOpen ? "收起指标 ▴" : "展开指标 ▾"}</button>
         <button class="expand accounts-toggle" type="button" aria-expanded="${!accountsCollapsed}"
@@ -5789,6 +5868,39 @@ def opencode_go_settings_action(
     return _router_settings_action(payload, path, 30)
 
 
+OPENAI_POST_ROUTES = {
+    "/api/openai/settings": "/control/openai/settings",
+    "/api/openai/test": "/control/openai/test",
+    "/api/openai/oauth/start": "/control/openai/oauth/start",
+    "/api/openai/oauth/complete": "/control/openai/oauth/complete",
+    "/api/openai/oauth/logout": "/control/openai/oauth/logout",
+}
+_OPENAI_CONTROL_TIMEOUTS = {
+    "/control/openai/settings": 60,
+    "/control/openai/test": 60,
+    "/control/openai/oauth/start": 20,
+    "/control/openai/oauth/complete": 45,
+    "/control/openai/oauth/logout": 25,
+}
+
+
+def openai_settings_action(
+    payload: dict | None,
+    path: str = "/control/openai/settings",
+) -> tuple[int, dict]:
+    """Forward OpenAI provider controls to the loopback router only."""
+    timeout = _OPENAI_CONTROL_TIMEOUTS.get(path)
+    if timeout is None:
+        return 404, {
+            "error": {
+                "message": "unknown OpenAI control endpoint",
+                "type": "invalid_request_error",
+                "code": "unknown_endpoint",
+            },
+        }
+    return _router_settings_action(payload, path, timeout)
+
+
 NIM_SETTINGS_ROUTES = {
     "/api/nim/settings": ("/control/nim/settings", 45),
     "/api/nim/test": ("/control/nim/test", 300),
@@ -5804,6 +5916,7 @@ PROTECTED_POST_ROUTES = {
     "/api/smoke/cancel",
     "/api/opencode-go/settings",
     "/api/opencode-go/test",
+    *OPENAI_POST_ROUTES,
     *NIM_SETTINGS_ROUTES,
 }
 
@@ -6116,6 +6229,10 @@ class Handler(BaseHTTPRequestHandler):
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
             ctype = "application/json"
+        elif path == "/api/openai/settings":
+            status, result = openai_settings_action(None)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
         elif path == "/model-proxy.html":
             body = (NIM_SETTINGS_PAGE.parent / "model-proxy.html").read_bytes()
             ctype = "text/html; charset=utf-8"
@@ -6188,6 +6305,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = b"<h1>opencode-go-settings.html not found</h1>"
             ctype = "text/html; charset=utf-8"
+        elif path == "/openai-settings.html":
+            if OPENAI_SETTINGS_PAGE.is_file():
+                body = OPENAI_SETTINGS_PAGE.read_bytes()
+            else:
+                body = b"<h1>openai-settings.html not found</h1>"
+            ctype = "text/html; charset=utf-8"
         elif path == "/nim-settings.html":
             if NIM_SETTINGS_PAGE.is_file():
                 body = NIM_SETTINGS_PAGE.read_bytes()
@@ -6221,6 +6344,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/smoke/cancel",
             "/api/opencode-go/settings",
             "/api/opencode-go/test",
+            *OPENAI_POST_ROUTES,
             *NIM_SETTINGS_ROUTES,
             *IMAGE_POST_ROUTES,
         }:
@@ -6291,6 +6415,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/opencode-go/test":
                     status, result = opencode_go_settings_action(
                         payload, "/control/opencode-go/test",
+                    )
+                elif path in OPENAI_POST_ROUTES:
+                    status, result = openai_settings_action(
+                        payload, OPENAI_POST_ROUTES[path],
                     )
                 elif path in NIM_SETTINGS_ROUTES:
                     upstream_path, _ = NIM_SETTINGS_ROUTES[path]

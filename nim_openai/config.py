@@ -102,6 +102,37 @@ class Config:
     opencode_go_settings_file: str = os.environ.get(
         "NIM_OPENCODE_GO_SETTINGS_FILE", ""
     )
+    # Dashboard-owned OpenAI provider settings and OAuth credentials.
+    openai_provider_settings_file: str = os.environ.get(
+        "NIM_OPENAI_PROVIDER_SETTINGS_FILE", ""
+    )
+    openai_provider_credentials_file: str = os.environ.get(
+        "NIM_OPENAI_PROVIDER_CREDENTIALS_FILE", ""
+    )
+    # Official ChatGPT OAuth client defaults; overridable for tests/proxies.
+    openai_oauth_client_id: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"
+    )
+    openai_oauth_authorize_url: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_AUTHORIZE_URL",
+        "https://auth.openai.com/oauth/authorize",
+    )
+    openai_oauth_token_url: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_TOKEN_URL",
+        "https://auth.openai.com/oauth/token",
+    )
+    openai_oauth_revoke_url: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_REVOKE_URL",
+        "https://auth.openai.com/oauth/revoke",
+    )
+    openai_oauth_redirect_uri: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_REDIRECT_URI",
+        "http://localhost:1455/auth/callback",
+    )
+    openai_oauth_scopes: str = os.environ.get(
+        "NIM_OPENAI_OAUTH_SCOPES",
+        "openid profile email offline_access",
+    )
     model_proxy_file: str = os.environ.get("NIM_MODEL_PROXY_FILE", "")
     # Per-model manual Playground request-racing settings.
     playground_race_settings_file: str = os.environ.get(

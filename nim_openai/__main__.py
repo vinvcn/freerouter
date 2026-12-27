@@ -14,6 +14,7 @@ from .config import (
 )
 from .models import model_by_public_id
 from .nim_provider_settings import DEFAULT_SETTINGS_FILE
+from .openai_oauth import SensitiveAccessLogFilter
 from .server import create_app
 
 
@@ -52,6 +53,22 @@ def build_parser() -> argparse.ArgumentParser:
             "~/.local/share/nim-openai/opencode-go-settings.json",
         ),
         help="Dashboard-managed OpenCode Go configuration JSON (never an env key)",
+    )
+    r.add_argument(
+        "--openai-provider-settings-file",
+        default=os.environ.get(
+            "NIM_OPENAI_PROVIDER_SETTINGS_FILE",
+            "~/.local/share/nim-openai/openai-provider-settings.json",
+        ),
+        help="Dashboard-managed OpenAI provider settings JSON",
+    )
+    r.add_argument(
+        "--openai-provider-credentials-file",
+        default=os.environ.get(
+            "NIM_OPENAI_PROVIDER_CREDENTIALS_FILE",
+            "~/.local/share/nim-openai/openai-provider-credentials.json",
+        ),
+        help="OpenAI ChatGPT OAuth credentials JSON (mode 0600, never in a release directory)",
     )
     r.add_argument(
         "--model-proxy-file",
@@ -174,6 +191,9 @@ def main() -> None:
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # OAuth callbacks carry a one-time code/state in the query string; keep
+    # them out of plaintext access logs.
+    logging.getLogger("uvicorn.access").addFilter(SensitiveAccessLogFilter())
 
     registry_model = (
         model_by_public_id(args.public_model) if args.public_model else None
@@ -242,6 +262,8 @@ def main() -> None:
         router_lifecycle_state=args.router_lifecycle_state,
         router_maintenance_state=args.router_maintenance_state,
         opencode_go_settings_file=args.opencode_go_settings_file,
+        openai_provider_settings_file=args.openai_provider_settings_file,
+        openai_provider_credentials_file=args.openai_provider_credentials_file,
         model_proxy_file=args.model_proxy_file,
         playground_race_settings_file=args.playground_race_settings_file,
         nim_provider_settings_file=args.nim_provider_settings_file,
