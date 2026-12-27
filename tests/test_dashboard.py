@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import subprocess
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
 import urllib.error
@@ -370,16 +371,23 @@ Date.now = () => now;
 const clock = {}, totals = {};
 const elements = {
   "local-clock": clock, totals,
+  "network-proxy-form": {addEventListener() {}},
+  "network-proxy-status": {},
   "window-selector": {options: [], addEventListener() {}},
   "dashboard-shell": {classList: {toggle() {}}},
   "sidebar-toggle": {setAttribute() {}},
 };
 const window = {addEventListener() {}};
-const document = {getElementById: id => elements[id], addEventListener() {}};
+const document = {
+  getElementById: id => elements[id], addEventListener() {}, querySelectorAll: () => [],
+};
 const timers = new Map();
 function setInterval(fn, ms) { timers.set(ms, fn); }
 let requests = 0, rejectPoll;
-function fetch() {
+function fetch(url) {
+  if (url === "/api/network-proxy") {
+    return Promise.resolve({ok: true, json: async () => ({configured: false, models: []})});
+  }
   requests++;
   return new Promise((_, reject) => { rejectPoll = reject; });
 }
@@ -3509,3 +3517,31 @@ def test_split_router_excludes_unclassified_wrappers_from_overview(dash):
     assert data["metrics"]["requests_window"] == 0
     assert data["providers"][-1]["metrics"]["requests_window"] == 6
     assert data["providers"][-1]["direct_metrics"]["requests_window"] == 0
+
+
+def test_proxy_control_ignores_inherited_http_proxy(dash, monkeypatch):
+    class LocalRouter(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path == "/control/network-proxy"
+            assert received == {"action": "save", "url": "http://test:password@localhost:7890"}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"configured":true}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalRouter) as router:
+        monkeypatch.setattr(dash, "ROUTER_BASE", f"http://127.0.0.1:{router.server_port}")
+        monkeypatch.setattr(urllib.request, "_opener", None)
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("no_proxy", "")
+        thread = threading.Thread(target=router.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, result = dash._router_settings_action(
+                {"action": "save", "url": "http://test:password@localhost:7890"},
+                "/control/network-proxy", 1,
+            )
+            assert (status, result) == (200, {"configured": True})
+        finally:
+            router.shutdown()
+            thread.join()

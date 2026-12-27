@@ -79,6 +79,7 @@ class OpenCodeGoBackend:
         self.cfg = cfg
         self.settings = settings
         self.usage_events = usage_events
+        self.network_proxy = None
         self._client: httpx.AsyncClient | None = None
         # Deleted models keep their counters until active streams finish, but
         # are not listed or selectable for new requests.
@@ -100,6 +101,10 @@ class OpenCodeGoBackend:
     def ensure_models(self) -> None:
         for model in self.public_models:
             self._leaves.setdefault(model, _Leaf())
+
+    def _model_client(self, model):
+        proxy = self.network_proxy.for_model(model) if self.network_proxy else None
+        return proxy or self._get_client(), "proxy" if proxy else "direct"
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -144,6 +149,7 @@ class OpenCodeGoBackend:
     def _commit_usage(
         self, base: str, usage: Any, *, started: float,
         first_token_s: float | None, stream: bool, status: str,
+        egress: str | None = None,
     ) -> None:
         if proxy_test.get() or not isinstance(usage, dict):
             return
@@ -152,7 +158,7 @@ class OpenCodeGoBackend:
             self.usage_events.record(
                 provider="opencode-go", model=base, account=_ACCOUNT_LABEL,
                 started=started, first_token_s=first_token_s, stream=stream,
-                status=status, usage=usage,
+                status=status, usage=usage, egress=egress,
             )
         if status == "ok" and "completion_tokens" in usage:
             add_request_metrics(self._leaves[base].request_metrics, request_metric_sample(
@@ -245,6 +251,7 @@ class OpenCodeGoBackend:
         self.resolve(base)
         if started is None:
             started = time.perf_counter()
+        client, egress = self._model_client(base)
         leaf = self._leaves[base]
         leaf.inflight += 1
         leaf.record_direct(inflight=1, requests_total=1)
@@ -254,7 +261,6 @@ class OpenCodeGoBackend:
         payload = dict(body)
         payload["model"] = base.removeprefix("opencode-go/")
         headers = self._headers(session_id(session, body))
-        client = self._get_client()
 
         aggregate = not payload.get("stream") and timeout is None
         if aggregate:
@@ -300,6 +306,7 @@ class OpenCodeGoBackend:
                         base, collector.usage, started=started,
                         first_token_s=collector.first_token_s, stream=False,
                         status="ok",
+                        egress=egress,
                     )
                     self._record_end(base, ok=True, error=None)
                     event_status = "ok"
@@ -328,6 +335,7 @@ class OpenCodeGoBackend:
                             base, collector.usage, started=started,
                             first_token_s=collector.first_token_s, stream=False,
                             status=event_status,
+                            egress=egress,
                         )
 
             async def stream():
@@ -386,6 +394,7 @@ class OpenCodeGoBackend:
                         base, final_usage, started=started,
                         first_token_s=first_token_s, stream=True,
                         status=event_status,
+                        egress=egress,
                     )
                     if error_text is not None:
                         self._record_end(base, ok=False, error=error_text)
@@ -415,6 +424,7 @@ class OpenCodeGoBackend:
                 base, result.get("usage"), started=started,
                 first_token_s=None, stream=False,
                 status="ok" if ok else "error",
+                egress=egress,
             )
             self._record_end(
                 base,
@@ -482,7 +492,7 @@ class OpenCodeGoBackend:
         self._probe_inflight += 1
         try:
             result = await measure_stream(
-                self._get_client(),
+                self._model_client(model)[0],
                 url=OPENCODE_GO_UPSTREAM,
                 payload=payload,
                 headers=self._headers(session),

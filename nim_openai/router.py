@@ -42,6 +42,7 @@ from .opencode_go_settings import (
 from .playground_race import Lane, race_playground
 from .playground_race_settings import PlaygroundRaceSettings
 from .usage_events import UsageEventLog
+from .network_proxy import NetworkProxy
 from .sse import complete_sse_events, sse_done
 from .probe import measure_stream, probe_headers, proxy_attempt, proxy_test, wrapper_origin_headers
 
@@ -264,6 +265,9 @@ class RouterBackend:
         self.opencode_go = OpenCodeGoBackend(
             cfg, self.opencode_go_settings, self.usage_events
         )
+        self.network_proxy = NetworkProxy(cfg.nim_provider_settings_file, cfg)
+        self.nim_pool.network_proxy = self.network_proxy
+        self.opencode_go.network_proxy = self.network_proxy
         if self.opencode_go.configured:
             log.info("OpenCode Go provider: loaded dashboard settings")
 
@@ -2611,6 +2615,7 @@ class RouterBackend:
             if attempts:
                 await asyncio.gather(*attempts, return_exceptions=True)
             self._probe_attempts.clear()
+            await self.network_proxy.close()
             await self.nim_pool.close()
             await self.opencode_go.close()
             if self._client is not None:

@@ -1289,8 +1289,16 @@ directory.
   `--router-instances-dir`.
 - `nim-router.service` (installed + enabled by `nim-systemd.sh`) runs
   on `127.0.0.1:8011` under `default.target`, `Restart=on-failure`.
-  It needs no browser or proxy; `trust_env=False` and **no inherited HTTP
-  proxy** apply to API-provider calls. NIM credentials come from the provider
+  API-provider calls ignore inherited proxy environment variables. The
+  Dashboard’s **网络代理** panel saves and tests one HTTP, HTTPS or SOCKS5
+  proxy address against the selected Provider. Enable it per NIM or OpenCode Go
+  model, or use the
+  Provider-level buttons to update all its models. New requests and
+  model probes pick up the saved settings immediately. A failed proxy
+  connection returns an error. Final usage events include the selected
+  `egress` (`direct` or `proxy`). The credential-bearing settings file
+  uses the NIM Provider settings path with `.network-proxy.json` appended
+  and mode `0600`. NIM credentials come from the provider
   console settings file after its first save; before that, the initial import
   reads `NIM_API_KEYS` from `NIM_ROUTER_API_KEYS_FILE` (default `./.env`).
   OpenCode Go credentials remain dashboard-owned. The repository includes a

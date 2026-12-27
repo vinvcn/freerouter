@@ -3211,6 +3211,23 @@ PAGE = """
   <p class="hint">同一会话尽量走同一节点 / 账号；活动节点有空位时优先，满后才唤醒冻结节点；
     NIM API 账号按最少占用分配并粘连 5 分钟；OpenCode Go 使用单凭据并透传稳定会话 ID；
     直接调用沿用原路由，proxied/ 模型按配置顺序切换目标。</p>
+  <details class="provider" id="network-proxy">
+    <summary>网络代理</summary>
+    <form id="network-proxy-form" autocomplete="off">
+      <label for="network-proxy-url">代理地址</label>
+      <input id="network-proxy-url" type="password" autocomplete="new-password"
+             placeholder="http://127.0.0.1:7890">
+      <button class="expand" type="submit">保存地址</button>
+      <label for="network-proxy-test-provider">测试 Provider</label>
+      <select id="network-proxy-test-provider">
+        <option value="nim">NVIDIA NIM</option>
+        <option value="opencode-go">OpenCode Go</option>
+      </select>
+      <button class="expand" type="button" data-network-action="test">测试连接</button>
+      <button class="expand" type="button" data-network-action="clear">清除代理并关闭全部</button>
+    </form>
+    <p class="sub" id="network-proxy-status" role="status"></p>
+  </details>
   <div id="providers"></div>
   <section class="provider" id="section-proxied" aria-label="Proxied 模型代理">
     <div class="provider-heading">
@@ -4152,6 +4169,129 @@ function renderProviderNav(providers) {
       <div class="model-nav">${modelLinks}</div></div>`;
   }).join("");
 }
+function supportsNetworkProxy(provider) {
+  return provider === "nim" || provider === "opencode-go";
+}
+
+let networkProxy = null;
+let networkProxyPending = false;
+let networkProxyReading = false;
+let networkProxyRevision = 0;
+const networkProxyInput = document.getElementById("network-proxy-url");
+const networkProxyStatus = document.getElementById("network-proxy-status");
+
+function renderNetworkProxy() {
+  const enabled = new Set(networkProxy?.models || []);
+  for (const button of document.querySelectorAll("[data-network-model], [data-network-batch]")) {
+    button.disabled = networkProxyPending || !networkProxy?.configured;
+    if (button.dataset.networkModel) {
+      const on = enabled.has(button.dataset.networkModel);
+      button.textContent = networkProxy ? (on ? "代理 · 开启" : "代理 · 关闭") : "代理 · 状态未知";
+      button.setAttribute("aria-pressed", String(on));
+    }
+  }
+  for (const button of document.querySelectorAll("#network-proxy-form button, #network-proxy-form select")) {
+    button.disabled = networkProxyPending;
+  }
+}
+
+async function requestNetworkProxy(payload) {
+  const options = payload ? {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify(payload),
+  } : {};
+  const response = await fetch("/api/network-proxy", options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error?.message || result.error || "代理操作失败");
+  return result;
+}
+
+function showNetworkProxyStatus(message = "") {
+  const endpoint = networkProxy?.endpoint;
+  networkProxyStatus.textContent = [
+    !networkProxy ? "代理设置不可用" : endpoint ? "已配置 " + endpoint : "未配置代理",
+    message,
+  ].filter(Boolean).join(" · ");
+}
+
+async function changeNetworkProxy(payload) {
+  if (networkProxyPending) return;
+  networkProxyPending = true;
+  networkProxyRevision++;
+  const testContext = payload.action === "test"
+    ? `${payload.url ? "未保存的地址" : "已保存的地址"} · ${payload.provider === "nim" ? "NVIDIA NIM" : "OpenCode Go"} · `
+    : "";
+  renderNetworkProxy();
+  try {
+    const result = await requestNetworkProxy(payload);
+    if (payload.action === "test") {
+      showNetworkProxyStatus(`${testContext}连接成功 · ${result.latency_ms} ms · HTTP ${result.status}`);
+    } else {
+      networkProxy = result;
+      if (["save", "clear"].includes(payload.action)) networkProxyInput.value = "";
+      showNetworkProxyStatus("已保存");
+    }
+  } catch (error) {
+    showNetworkProxyStatus(testContext + error.message);
+    document.getElementById("network-proxy").open = true;
+  } finally {
+    networkProxyPending = false;
+    renderNetworkProxy();
+  }
+}
+
+document.getElementById("network-proxy-form").addEventListener("submit", event => {
+  event.preventDefault();
+  changeNetworkProxy({action: "save", url: networkProxyInput.value.trim()});
+});
+
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-network-action], [data-network-model], [data-network-batch]");
+  if (!button) return;
+  const {networkAction, networkModel, networkBatch, networkProvider} = button.dataset;
+  if (networkAction === "test") {
+    changeNetworkProxy({
+      action: "test",
+      url: networkProxyInput.value.trim() || null,
+      provider: document.getElementById("network-proxy-test-provider").value,
+    });
+  } else if (networkAction === "clear") {
+    if (window.confirm("清除代理地址并关闭所有模型的代理？")) changeNetworkProxy({action: "clear"});
+  } else if (networkModel) {
+    changeNetworkProxy({action: "model", provider: networkProvider, model: networkModel,
+                        enabled: !networkProxy?.models.includes(networkModel)});
+  } else {
+    changeNetworkProxy({action: "provider", provider: networkProvider, enabled: networkBatch === "on"});
+  }
+});
+
+async function refreshNetworkProxy() {
+  if (networkProxyPending || networkProxyReading) return;
+  networkProxyReading = true;
+  const revision = networkProxyRevision;
+  try {
+    const snapshot = await requestNetworkProxy();
+    if (revision === networkProxyRevision && JSON.stringify(snapshot) !== JSON.stringify(networkProxy)) {
+      networkProxy = snapshot;
+      showNetworkProxyStatus();
+      renderNetworkProxy();
+    }
+  } catch (error) {
+    if (revision === networkProxyRevision) {
+      networkProxy = null;
+      showNetworkProxyStatus(error.message);
+      renderNetworkProxy();
+    }
+  } finally {
+    networkProxyReading = false;
+  }
+}
+refreshNetworkProxy();
+setInterval(() => {
+  if (!document.hidden) refreshNetworkProxy();
+}, 10000);
+
 function providerHTML(p) {
   const collapsed = state.collapsedProviders.has(p.id);
   const isNode = p.models.length && p.models[0].leaves.length &&
@@ -4177,6 +4317,9 @@ function providerHTML(p) {
         <span class="probe-summary">检测 TPS / TTFT · <span data-window-label>5min</span><strong data-ps="probe-tps">–</strong><span class="sub"> / </span><strong data-ps="probe-ttft">–</strong></span>
       </div>
       <div class="provider-actions">
+        ${supportsNetworkProxy(p.id) && p.models.length ? `
+          <button class="expand" type="button" data-network-batch="on" data-network-provider="${p.id}">全部开启代理</button>
+          <button class="expand" type="button" data-network-batch="off" data-network-provider="${p.id}">全部关闭代理</button>` : ""}
         ${p.id === "nim" ? `<a class="expand provider-settings-link" href="/nim-settings.html">Provider 设置</a>` : ""}
         ${p.id === "opencode-go" ? `<a class="expand provider-settings-link" href="/opencode-go-settings.html">Provider 设置</a>` : ""}
         <button class="expand provider-toggle" type="button" aria-expanded="${!collapsed}"
@@ -4221,6 +4364,8 @@ function modelHTML(m, providerId) {
     <div class="model-header">
       <div><h3>${m.label}</h3><p class="sub">${m.id} · ${hasLeaves ? `${m.leaves.length} ${isNode ? "个节点" : `个${accountWord}`}` : "受管模型"}</p></div>
       <div>
+        ${supportsNetworkProxy(providerId) ? `<button class="expand" type="button"
+          data-network-model="${esc(m.id)}" data-network-provider="${providerId}">代理</button>` : ""}
         <div class="model-smoke" data-model-smoke="${esc(m.id)}"
              data-smoke-provider="${esc(providerId || "")}"></div>
         ${hasLeaves ? `<button class="expand metric-toggle" type="button" aria-expanded="${metricsOpen}"
@@ -4258,6 +4403,7 @@ function renderTopology(data) {
   state.topology = sig;
   root.innerHTML = data.providers.map(providerHTML).join("");
   renderProviderNav(data.providers);
+  renderNetworkProxy();
 }
 
 // -- independent Images summary ------------------------------------------
@@ -5761,8 +5907,12 @@ def _router_settings_action(
         headers={"content-type": "application/json"},
         method="GET" if data is None else "POST",
     )
+    open_request = (
+        _NETWORK_PROXY_CONTROL_OPENER.open if path == "/control/network-proxy"
+        else urllib.request.urlopen
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout=timeout) as response:
             return response.status, json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -5804,6 +5954,7 @@ PROTECTED_POST_ROUTES = {
     "/api/smoke/cancel",
     "/api/opencode-go/settings",
     "/api/opencode-go/test",
+    "/api/network-proxy",
     *NIM_SETTINGS_ROUTES,
 }
 
@@ -5883,12 +6034,15 @@ def _rewrite_image_urls(result: dict) -> dict:
     return result
 
 
-class _ImageNoRedirect(urllib.request.HTTPRedirectHandler):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-_IMAGE_OPENER = urllib.request.build_opener(_ImageNoRedirect)
+_IMAGE_OPENER = urllib.request.build_opener(_NoRedirect)
+_NETWORK_PROXY_CONTROL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect,
+)
 
 
 def _image_unavailable() -> tuple[int, str, bytes]:
@@ -6112,6 +6266,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        elif path == "/api/network-proxy":
+            status, result = _router_settings_action(None, "/control/network-proxy", 12)
+            body = json.dumps(result).encode("utf-8")
+            ctype = "application/json"
         elif path == "/api/opencode-go/settings":
             status, result = opencode_go_settings_action(None)
             body = json.dumps(result).encode("utf-8")
@@ -6222,6 +6380,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/opencode-go/settings",
             "/api/opencode-go/test",
             *NIM_SETTINGS_ROUTES,
+            "/api/network-proxy",
             *IMAGE_POST_ROUTES,
         }:
             self.send_error(404)
@@ -6286,6 +6445,8 @@ class Handler(BaseHTTPRequestHandler):
                     status, result = smoke_action(payload)
                 elif path == "/api/smoke/cancel":
                     status, result = smoke_cancel_action(payload)
+                elif path == "/api/network-proxy":
+                    status, result = _router_settings_action(payload, "/control/network-proxy", 12)
                 elif path == "/api/opencode-go/settings":
                     status, result = opencode_go_settings_action(payload)
                 elif path == "/api/opencode-go/test":

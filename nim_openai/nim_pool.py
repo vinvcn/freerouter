@@ -224,6 +224,7 @@ class NimKeyPool:
         self.labels = dict(NIM_MODEL_LABELS if labels is None else labels)
         self.generation = 0
         self.usage_events = usage_events
+        self.network_proxy = None
         self.accounts = account_labels(len(self.keys))
         self._client: httpx.AsyncClient | None = None
         self._select_lock = asyncio.Lock()
@@ -426,6 +427,10 @@ class NimKeyPool:
             self._selection_cursor.clear()
             self._probe_selection_cursor.clear()
         self._save_state()
+
+    def _model_client(self, model):
+        proxy = self.network_proxy.for_model(model) if self.network_proxy else None
+        return proxy or self._get_client(), "proxy" if proxy else "direct"
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -752,7 +757,7 @@ class NimKeyPool:
                     "error": "NIM configuration changed before probe dispatch",
                 }
             result = await measure_stream(
-                self._get_client(),
+                self._model_client(model)[0],
                 url=NIM_UPSTREAM,
                 payload=payload,
                 headers={"authorization": f"Bearer {key}"},
@@ -860,7 +865,7 @@ class NimKeyPool:
             request_epoch = leaf.rate_limit_epoch
             request_success_generation = leaf.success_generation
             result = await measure_stream(
-                self._get_client(),
+                self._model_client(model)[0],
                 url=NIM_UPSTREAM,
                 payload=payload,
                 headers={"authorization": f"Bearer {api_key}"},
@@ -936,6 +941,7 @@ class NimKeyPool:
     def _commit_usage(
         self, model: str, index: int, usage: Any, *, started: float,
         first_token_s: float | None, stream: bool, status: str,
+        egress: str | None = None,
         leaf: _Leaf | None = None, account: str | None = None,
     ) -> None:
         if proxy_test.get() or not isinstance(usage, dict):
@@ -946,7 +952,7 @@ class NimKeyPool:
                 provider="nim", model=model,
                 account=account or self.accounts[index],
                 started=started, first_token_s=first_token_s, stream=stream,
-                status=status, usage=usage,
+                status=status, usage=usage, egress=egress,
             )
         if status == "ok" and "completion_tokens" in usage:
             add_request_metrics(self._leaf(model, index).request_metrics, request_metric_sample(
@@ -1094,6 +1100,7 @@ class NimKeyPool:
                 index = await self._auto_select(base, self._session(body), count=not proxy_test.get())
             else:
                 index = pinned
+            client, egress = self._model_client(base)
             leaf = self._leaf(base, index)
             generation = self.generation
             account = self.accounts[index]
@@ -1108,7 +1115,6 @@ class NimKeyPool:
         payload = dict(body)
         payload["model"] = base.removeprefix("nim/")
         headers = {"authorization": f"Bearer {api_key}"}
-        client = self._get_client()
         aggregate = not payload.get("stream")
         if aggregate:
             payload["stream"] = True
@@ -1210,6 +1216,7 @@ class NimKeyPool:
                         base, index, collector.usage, started=started,
                         first_token_s=collector.first_token_s, stream=False,
                         status="ok", leaf=leaf, account=account,
+                        egress=egress,
                     )
                     self._record_success(
                         base, index, leaf=leaf, generation=generation,
@@ -1242,6 +1249,7 @@ class NimKeyPool:
                             base, index, collector.usage, started=started,
                             first_token_s=collector.first_token_s, stream=False,
                             status=event_status, leaf=leaf, account=account,
+                            egress=egress,
                         )
 
             async def stream():
@@ -1301,6 +1309,7 @@ class NimKeyPool:
                         base, index, final_usage, started=started,
                         first_token_s=first_token_s, stream=True,
                         status=event_status, leaf=leaf, account=account,
+                        egress=egress,
                     )
                     if saw_done and event_status == "ok" and stream_error is None:
                         self._record_success(

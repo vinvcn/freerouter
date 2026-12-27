@@ -817,6 +817,37 @@ async def model_proxy_endpoint(request: Request) -> JSONResponse:
         return _error_response(exc, _request_id(request))
 
 
+async def network_proxy_endpoint(request: Request) -> JSONResponse:
+    denied = _maintenance_control_allowed(request)
+    if denied:
+        return JSONResponse({"error": denied}, 403)
+    backend = _router_for_settings(request)
+    if isinstance(backend, JSONResponse):
+        return backend
+    settings = backend.network_proxy
+    try:
+        if request.method == "GET":
+            result = settings.snapshot()
+        else:
+            try:
+                payload = await request.json()
+            except (ValueError, UnicodeError):
+                return JSONResponse({"error": "无效的 JSON"}, 400)
+            if not isinstance(payload, dict):
+                return JSONResponse({"error": "需要 JSON 对象"}, 400)
+            result = await settings.update(payload, {
+                "nim": backend.nim_pool.models,
+                "opencode-go": backend.opencode_go.public_models,
+            })
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, 400)
+    except OSError:
+        return JSONResponse({"error": "无法保存代理配置"}, 500)
+    except OpenAIError as exc:
+        return _error_response(exc, _request_id(request))
+    return JSONResponse(result, headers={"cache-control": "no-store"})
+
+
 async def nim_settings_endpoint(request: Request) -> JSONResponse:
     """Read or mutate NIM provider settings; snapshots never include keys."""
     backend = _router_for_settings(request)
@@ -1166,6 +1197,7 @@ def create_app(cfg: Config, backend: Backend | None = None) -> Starlette:
                 "/control/maintenance", maintenance_control_endpoint,
                 methods=["GET", "POST"],
             ),
+            Route("/control/network-proxy", network_proxy_endpoint, methods=["GET", "POST"]),
             Route("/control/nim/settings", nim_settings_endpoint, methods=["GET", "POST"]),
             Route("/control/nim/test", nim_test_endpoint, methods=["POST"]),
             Route("/control/nim/test-key", nim_test_key_endpoint, methods=["POST"]),
