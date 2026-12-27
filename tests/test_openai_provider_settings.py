@@ -211,6 +211,12 @@ def test_settings_rollback_and_invalid_load(tmp_path) -> None:
     with pytest.raises(OpenAIError):
         settings.update({"action": "update_limits", "limits": {"max_concurrency": 0}})
     assert settings.snapshot() == before
+    empty_path = tmp_path / "empty-settings.json"
+    empty = OpenAIProviderSettings(str(empty_path))
+    empty.record_sync_error("catalog unavailable")
+    reloaded_empty = OpenAIProviderSettings(str(empty_path))
+    assert reloaded_empty.catalog == {}
+    assert reloaded_empty.last_sync["ok"] is False
     path.write_text("{bad", encoding="utf-8")
     with pytest.raises(RuntimeError):
         OpenAIProviderSettings(str(path))
@@ -242,6 +248,27 @@ def test_catalog_from_upstream_parses_shapes_and_conservative_defaults() -> None
         "context": 10, "output": 5,
     }}]})
     assert catalog2["gpt-x"]["context"] == 10
+    codex = catalog_from_upstream({"models": [{
+        "slug": "gpt-6.3-astra",
+        "display_name": "GPT-6.3-Astra",
+        "context_window": 272000,
+        "max_context_window": 872000,
+        "input_modalities": ["text", "image"],
+        "tool_mode": "code_mode_only",
+        "supports_parallel_tool_calls": True,
+        "supported_reasoning_levels": [
+            {"effort": "low"}, {"effort": "high"},
+        ],
+        "default_reasoning_level": "medium",
+    }]})
+    model = codex["gpt-6.3-astra"]
+    assert model["name"] == "GPT-6.3-Astra"
+    assert model["context"] == 272000
+    assert model["output"] is None
+    assert model["capabilities"] == {
+        "streaming": True, "multi_turn": True, "images": True,
+        "tools": True, "structured_output": False, "reasoning": True,
+    }
     for bad in ({"data": []}, {"data": "nope"}, [], {"data": [{"id": "bad id"}]}):
         with pytest.raises(OpenAIError) as exc:
             catalog_from_upstream(bad)

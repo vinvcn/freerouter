@@ -52,6 +52,8 @@ def test_openai_settings_page_and_dashboard_nav_expose_required_controls(dash) -
         'action: "sync_models"',
         'action: "update_limits"',
         'action: "add_alias"',
+        'action: "set_model_capabilities"',
+        'data-capability-key',
         "该测试会向 OpenAI 发送一次真实请求，可能消耗你的 ChatGPT Plus/Pro 额度。",
         "官方额度未知",
         'href="/#section-provider-openai"',

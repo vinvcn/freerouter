@@ -203,21 +203,43 @@ def catalog_from_upstream(payload: Any) -> dict[str, dict[str, Any]]:
         except OpenAIError:
             continue
         limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
-        context = item.get("context", item.get("context_window", limit.get("context")))
+        context = item.get(
+            "context",
+            item.get("context_window", limit.get("context", item.get("max_context_window"))),
+        )
         output = item.get("output", item.get("max_output_tokens", limit.get("output")))
         entry: dict[str, Any] = {
             "id": model_id,
-            "name": item.get("name") or item.get("display_name") or model_id,
+            "name": item.get("display_name") or item.get("name") or model_id,
             "context": context if isinstance(context, int) and not isinstance(context, bool) else None,
             "output": output if isinstance(output, int) and not isinstance(output, bool) else None,
         }
-        capabilities = item.get("capabilities")
-        if isinstance(capabilities, dict):
-            entry["capabilities"] = {
-                name: capabilities[name]
-                for name in CAPABILITIES
-                if isinstance(capabilities.get(name), bool)
-            }
+        capabilities: dict[str, bool] = {}
+        explicit = item.get("capabilities")
+        if isinstance(explicit, dict):
+            for name in CAPABILITIES:
+                if isinstance(explicit.get(name), bool):
+                    capabilities[name] = explicit[name]
+        # The ChatGPT Codex model catalog exposes capability facts in its own
+        # fields (input modalities, tool mode, reasoning levels). Only derive
+        # what those fields state explicitly; anything unmentioned stays on
+        # the conservative default (streaming + multi_turn only).
+        modalities = item.get("input_modalities")
+        if isinstance(modalities, list):
+            capabilities.setdefault("images", "image" in modalities)
+        if "tool_mode" in item or "supports_parallel_tool_calls" in item:
+            capabilities.setdefault(
+                "tools",
+                bool(item.get("tool_mode")) or item.get("supports_parallel_tool_calls") is True,
+            )
+        levels = item.get("supported_reasoning_levels")
+        if isinstance(levels, list) or isinstance(item.get("default_reasoning_level"), str):
+            capabilities.setdefault(
+                "reasoning",
+                bool(levels) or isinstance(item.get("default_reasoning_level"), str),
+            )
+        if capabilities:
+            entry["capabilities"] = capabilities
         entries.append(entry)
     if not entries:
         raise _sync_error("OpenAI returned an empty model catalog")
@@ -271,7 +293,12 @@ class OpenAIProviderSettings:
                 raise ValueError("enabled must be a boolean")
             catalog: dict[str, dict[str, Any]] = {}
             if "catalog" in raw:
-                catalog = catalog_from_entries(raw["catalog"])
+                stored_catalog = raw["catalog"]
+                if not isinstance(stored_catalog, list):
+                    raise ValueError("catalog must be a list")
+                # An empty catalog is valid before the first successful sync.
+                if stored_catalog:
+                    catalog = catalog_from_entries(stored_catalog)
             model_enabled: dict[str, bool] = {}
             stored_enabled = raw.get("model_enabled", {})
             if not isinstance(stored_enabled, dict):

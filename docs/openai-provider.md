@@ -61,11 +61,13 @@ back to NVIDIA NIM, Playground, OpenCode Go or a platform API key.
 - Settings live at `~/.local/share/nim-openai/openai-provider-settings.json`
   (mode 0600; override `NIM_OPENAI_PROVIDER_SETTINGS_FILE` or
   `--openai-provider-settings-file`). Credentials are stored separately.
-- Catalog sync calls `https://chatgpt.com/backend-api/codex/models` with the
-  account bearer token. The catalog runs automatically after login when the
-  router loop is running, periodically per `auto_sync_interval_s` (default
-  6 h), and on demand via `{"action": "sync_models"}`. Failed syncs keep the
-  previous catalog and persist `last_sync` with `ok=false` and the error.
+- Catalog sync calls
+  `https://chatgpt.com/backend-api/codex/models?client_version=1.0.0`
+  (override with `NIM_OPENAI_MODELS_CLIENT_VERSION`) with the account bearer
+  token. The catalog runs automatically after login when the router loop is
+  running, periodically per `auto_sync_interval_s` (default 6 h), and on
+  demand via `{"action": "sync_models"}`. Failed syncs keep the previous
+  catalog and persist `last_sync` with `ok=false` and the error.
   Sync and `/v1/models` never spend inference quota.
 - New models default to enabled; known models keep their enable/disable flag
   across syncs. Delisted models leave the catalog; aliases remain visible with
@@ -76,8 +78,11 @@ back to NVIDIA NIM, Playground, OpenCode Go or a platform API key.
   capability changes take effect for new requests immediately.
 - Capability metadata (`streaming`, `multi_turn`, `images`, `tools`,
   `structured_output`, `reasoning`) comes from the synced catalog entry when
-  present; otherwise only `streaming` and `multi_turn` are enabled. Declare
-  verified capabilities with:
+  present or is derived from its explicit fields (`input_modalities`,
+  `tool_mode`, `supports_parallel_tool_calls`, `supported_reasoning_levels`);
+  anything not stated (`structured_output` by default) stays disabled on the
+  conservative default (`streaming` + `multi_turn`). The settings page
+  capability chips toggle declarations, or call:
   `{"action": "set_model_capabilities", "model": "gpt-x", "capabilities": {"tools": true}}`.
 - Unsupported capabilities return `400 invalid_request_error` with code
   `unsupported_capability`; unsupported parameters/extra fields return `400`
@@ -142,7 +147,8 @@ Limits are stored with the provider settings; updates apply to new requests.
 - Standalone settings page: `/openai-settings.html` (served by the dashboard;
   source `reports/router/openai-settings.html`). It covers the provider switch,
   OAuth login/logout/manual callback, model sync and enable/disable, alias
-  add/delete/toggle, limits form, capability chips, minimal test confirmation
+  add/delete/toggle, clickable capability declarations, limits form,
+  minimal test confirmation
   and usage/error markers. The main dashboard shows an OpenAI provider card
   with its settings link when signed in; Smoke is not offered for OpenAI models.
 - Router control endpoints: `GET/POST /control/openai/settings` (actions

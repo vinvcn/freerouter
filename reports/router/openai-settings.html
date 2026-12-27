@@ -96,6 +96,9 @@
   .model-meta { margin-top: 5px; color: #8b949e; font-size: 12px; }
   .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
   .chip { display: inline-flex; padding: 1px 7px; border: 1px solid #30363d; border-radius: 999px; background: #161b22; color: #79c0ff; font-size: 11px; line-height: 1.6; }
+  button.chip { cursor: pointer; font-family: inherit; }
+  button.chip:hover:not(:disabled) { border-color: #58a6ff; }
+  button.chip:disabled { cursor: not-allowed; opacity: .55; }
   .chip.off { color: #6e7681; border-color: #21262d; background: transparent; }
   .model-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
   .empty-models { margin-top: 16px; padding: 20px 16px; border: 1px dashed #30363d; border-radius: 6px; text-align: center; color: #8b949e; font-size: 13px; }
@@ -274,6 +277,7 @@
           </div>
         </div>
         <p class="sub sync-status" id="sync-status">尚未同步</p>
+        <p class="sub">能力标签可点击声明或取消（仅按实际验证结果设置）；未声明为支持的能力会明确返回 400。</p>
         <ul class="model-list" id="model-list"></ul>
         <div class="empty-models" id="empty-models" hidden>尚未同步模型；登录后点击“同步最新模型”。</div>
       </section>
@@ -541,7 +545,7 @@ function renderModels(snapshot, account) {
   syncButton.title = signedIn ? "从 OpenAI 拉取账号可用的最新模型目录" : "登录 OpenAI 账号后可同步模型";
   byId("model-list").innerHTML = models.map(model => {
     const caps = CAPABILITIES.map(([key, label]) =>
-      `<span class="chip${model.capabilities?.[key] ? "" : " off"}">${esc(label)}</span>`).join("");
+      `<button class="chip${model.capabilities?.[key] ? "" : " off"}" type="button" data-capability-model="${esc(model.id)}" data-capability-key="${esc(key)}" aria-pressed="${model.capabilities?.[key] ? "true" : "false"}" title="点击切换该模型声明的能力（按实际验证结果设置）" ${state.busy ? "disabled" : ""}>${esc(label)}</button>`).join("");
     return `<li class="model-row">
       <div class="model-info">
         <h3>${esc(model.name || model.id)}</h3>
@@ -741,6 +745,23 @@ byId("sync-models").addEventListener("click", () => runBusy(async () => {
   }
 }));
 byId("model-list").addEventListener("click", event => {
+  const capabilityButton = event.target.closest("[data-capability-key]");
+  if (capabilityButton) {
+    const id = capabilityButton.dataset.capabilityModel;
+    const key = capabilityButton.dataset.capabilityKey;
+    const model = (state.snapshot?.models || []).find(item => item.id === id);
+    if (!model) return;
+    const next = !(model.capabilities && model.capabilities[key]);
+    runBusy(async () => {
+      const snapshot = await requestSettings({
+        action: "set_model_capabilities", model: id,
+        capabilities: {[key]: next},
+      });
+      applySettings(snapshot, {resetLimits: false});
+      note(`${model.name || model.id} 能力 ${key} 已${next ? "声明为支持" : "声明为不支持"}`);
+    });
+    return;
+  }
   const button = event.target.closest("[data-model-toggle]");
   if (!button) return;
   const id = button.dataset.modelToggle;

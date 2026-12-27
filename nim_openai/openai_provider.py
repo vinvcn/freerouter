@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from collections import deque
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
@@ -41,6 +43,9 @@ log = logging.getLogger(__name__)
 
 OPENAI_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 OPENAI_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
+OPENAI_MODELS_CLIENT_VERSION = os.environ.get(
+    "NIM_OPENAI_MODELS_CLIENT_VERSION", "1.0.0",
+)
 OPENAI_ORIGINATOR = "codex_cli_rs"
 OPENAI_USER_AGENT = "nim-openai-router/1.0"
 TEST_PROMPT = "Reply with exactly OK."
@@ -1058,8 +1063,10 @@ class OpenAIProviderBackend:
         return headers
 
     async def _fetch_models(self, token: str) -> httpx.Response:
+        query = urlencode({"client_version": OPENAI_MODELS_CLIENT_VERSION})
+        separator = "&" if "?" in OPENAI_MODELS_URL else "?"
         return await self._get_client().get(
-            OPENAI_MODELS_URL,
+            f"{OPENAI_MODELS_URL}{separator}{query}",
             headers=self._headers(token, accept="application/json"),
             timeout=self._http_timeout(
                 min(self._total_timeout(), 60.0),

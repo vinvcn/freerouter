@@ -1121,6 +1121,7 @@ async def test_sync_models_manual_failure_keeps_catalog_and_auto_hook(
             "action": "sync_models",
         })
         assert synced.status_code == 200, synced.text
+        assert "client_version=1.0.0" in _provider_client.get_calls[0][0]
         payload = synced.json()
         assert payload["sync"]["catalog_count"] == 2
         assert set(payload["sync"]["removed_models"]) == set()
